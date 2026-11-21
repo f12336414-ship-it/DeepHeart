@@ -664,7 +664,7 @@ class TaskQueue:
             if task.pause_version != pause_version:
                 raise TaskConflict("The pause version does not match the attended DeepSeek task")
             receipt = self._attended_event(conn, task_id, pause_version, kind)
-            if receipt is not None:
+            if receipt is not None and _read_json(receipt["body"]).get("source") == body.get("source"):
                 return _event(receipt)
             if not attended_pending(task, pause_version):
                 raise TaskConflict("The task is not waiting for an attended DeepSeek handoff")
@@ -691,26 +691,27 @@ class TaskQueue:
             "source": "operator_confirmation", "operator_signed_in": True,
         })
 
-    def record_attended_navigation(self, task_id: str, *, pause_version: int,
-                                   status: Literal["paired", "opened"]) -> TaskEvent:
+    def record_attended_navigation(self, task_id: str, *, pause_version: int, status: Literal["paired", "opened"],
+                                   source: Literal["browser_extension", "playwright"] = "browser_extension") -> TaskEvent:
         if status not in {"paired", "opened"}:
             raise ValueError("An attended navigation receipt must be paired or opened")
         return self._record_attended(task_id, pause_version, f"browser_{status}", {
-            "source": "browser_extension", "status": status,
+            "source": source, "status": status,
         })
 
     def claim_attended_chat(self, task_id: str, *, pause_version: int) -> TaskEvent:
         """Allow one attempt to send. A claim conveys no evidence of delivery."""
         with self._db.write() as conn:
             task = _task(self._get(conn, task_id))
+            opened = self._attended_event(conn, task_id, pause_version, "browser_opened")
             if (
                 not attended_pending(task, pause_version) or task.payload.get("chat_check") is not True
-                or self._attended_event(conn, task_id, pause_version, "browser_opened") is None
+                or opened is None or _read_json(opened["body"]).get("source") != "playwright"
                 or self._attended_event(conn, task_id, pause_version, "browser_chat_claimed") is not None
             ):
                 raise TaskConflict("This DeepSeek chat check has no new send attempt available")
             receipt = self._insert_attended_event(conn, task_id, pause_version, "browser_chat_claimed", {
-                "source": "browser_extension", "status": "claimed",
+                "source": "playwright", "status": "claimed",
             })
             return _event(receipt)
 

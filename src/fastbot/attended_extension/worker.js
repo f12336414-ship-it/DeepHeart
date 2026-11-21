@@ -1,5 +1,3 @@
-importScripts("chat_check.js");
-
 const source = new URL("https://chat.deepseek.com/");
 const signIn = new URL("/sign_in", source);
 const menu = "fastbot-attended-selection";
@@ -25,7 +23,7 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.action.onClicked.addListener(tab => openToolbar(tab).catch(() => {}));
 chrome.tabs.onRemoved.addListener(id => {
   signInReports.delete(id);
-  return storage.remove([bindingKey(id), previewKey(id), chatStateKey(id)]);
+  return storage.remove([bindingKey(id), previewKey(id)]);
 });
 
 class TransientHandoffError extends Error {}
@@ -135,9 +133,8 @@ async function reportSignIn(details) {
     }
     const current = await currentBinding();
     if (current) {
-      const ready = opened && (current.login_only || current.chat_check);
+      const ready = opened && current.login_only;
       await storage.set({[key]: {...current, awaitingSignIn: false, ...(ready ? {opened: true} : {})}});
-      if (opened && current.chat_check) startChatCheck(tabId);
     }
   } finally {
     if (signInReports.get(tabId) === report) signInReports.delete(tabId);
@@ -194,7 +191,7 @@ async function present(sourceTabId, preview) {
 chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (!Number.isInteger(tab?.id) || !officialSelection(info)) return;
   activeBinding(tab.id).then(binding => {
-    if (binding?.login_only || binding?.chat_check) return;
+    if (binding?.login_only) return;
     if (binding && selectionFits(info.selectionText)) return present(tab.id, {kind: "selection", text: info.selectionText});
   }).catch(() => {});
 });
@@ -240,7 +237,6 @@ const selectionNotices = {
   tooLong: "选区超过 32 KiB。请选择更短的文字。",
   unavailable: "无法读取当前选区。请返回原 DeepSeek 标签页并重新选择正文。",
   opening: "FastBot 正在等待 DeepSeek 登录页完成导航。请在终端看到 opened 后再确认。",
-  chatCheck: "FastBot 会在此标签页自动发起本次验证。请在终端查看发送和回复状态。",
 };
 
 async function openToolbar(tab) {
@@ -248,7 +244,6 @@ async function openToolbar(tab) {
   if (!binding) return chrome.tabs.create({url: pairPage});
   const notice = code => present(tab.id, {kind: "notice", message: selectionNotices[code]});
   if (!officialUrl(tab.url ?? (await chrome.tabs.get(tab.id)).url)) return notice("site");
-  if (binding.chat_check) return notice("chatCheck");
   if (binding.login_only) return binding.opened ? present(tab.id, {kind: "login"}) : notice("opening");
   let results;
   try {

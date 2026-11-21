@@ -61,6 +61,15 @@ _AUTHENTICATION_NOTICE = (
 )
 
 
+def playwright_package(directory: Path) -> Path:
+    metadata = directory / "package.json"
+    if not directory.is_absolute() or not metadata.is_file():
+        raise ToolBlockedError("FASTBOT_PLAYWRIGHT_DIR must point to an installed playwright-core package")
+    if json.loads(metadata.read_text(encoding="utf-8")).get("name") != "playwright-core":
+        raise ToolBlockedError("FASTBOT_PLAYWRIGHT_DIR must identify the official playwright-core package")
+    return directory
+
+
 def authentication_needed(snapshot: dict) -> bool:
     return (snapshot.get("operator_action") == AUTHENTICATION_REQUIRED
             or snapshot.get("reason") == _LEGACY_AUTHENTICATION)
@@ -307,11 +316,7 @@ class BrowserService:
         self.sandbox.preflight()
         self.sandbox._executable(Path("/usr/bin/node"))
         self.sandbox._executable(self.chromium)
-        metadata = self.driver / "package.json"
-        if not self.driver.is_absolute() or not metadata.is_file():
-            raise ToolBlockedError("FASTBOT_PLAYWRIGHT_DIR must point to an installed playwright-core package")
-        if json.loads(metadata.read_text(encoding="utf-8")).get("name") != "playwright-core":
-            raise ToolBlockedError("FASTBOT_PLAYWRIGHT_DIR must identify the official playwright-core package")
+        playwright_package(self.driver)
 
     def start(
         self, url: str, *, allow_loopback: bool = False, live_seconds: int | None = None,

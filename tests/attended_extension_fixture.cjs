@@ -148,8 +148,7 @@ const extensionContext = vm.createContext({
   Date: openedCase ? {now: () => fakeNow} : Date,
   setTimeout: openedCase ? setImmediate : setTimeout,
 });
-extensionContext.importScripts = name => vm.runInContext(fs.readFileSync(path.join(directory, name), "utf8"), extensionContext);
-extensionContext.importScripts("worker.js");
+vm.runInContext(fs.readFileSync(path.join(directory, "worker.js"), "utf8"), extensionContext);
 
 function message(page, tabId, body, {frameId = 0, asynchronous = true} = {}) {
   return new Promise(resolve => {

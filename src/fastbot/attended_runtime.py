@@ -28,6 +28,7 @@ _LEASE_KIND = "fastbot-attended-browser/v2"
 _LEASES_DIR = "attended-browser-leases"
 _ID = re.compile(r"[0-9a-f]{32}")
 BROWSER_STOP_GRACE = 3.0
+_DRIVER_CLOSE_SECONDS = 2.0
 
 
 def _registry_lock(state: Path, *, create: bool = False) -> FileLock:
@@ -190,8 +191,9 @@ def collect_attended_runtime(state: Path, *, now: float) -> int:
     return removed
 
 
-def browser_supervisor_command(runtime: AttendedRuntime, command: list[str]) -> list[str]:
-    return [sys.executable, "-I", "-m", "fastbot.attended_runtime", str(runtime.state), runtime.identifier, *command]
+def browser_supervisor_command(runtime: AttendedRuntime, command: list[str], *, graceful: bool = False) -> list[str]:
+    return [sys.executable, "-I", "-m", "fastbot.attended_runtime", str(runtime.state), runtime.identifier,
+            *(["--graceful"] if graceful else []), *command]
 
 
 def _linux_children() -> Callable[[], None]:
@@ -250,7 +252,7 @@ def _windows_children() -> Callable[[], None]:
     return wait
 
 
-def _supervise(runtime: AttendedRuntime, command: list[str]) -> int:
+def _supervise(runtime: AttendedRuntime, command: list[str], *, graceful: bool = False) -> int:
     with runtime.guard("process"):
         lease = runtime.lease()
         if lease["phase"] != "launching" or not _owned_directory(runtime.state, runtime.directory):
@@ -269,12 +271,16 @@ def _supervise(runtime: AttendedRuntime, command: list[str]) -> int:
         except OSError:
             runtime.write_lease(lease["expires_at"], "closed")
             raise
-        stop_deadline = None
+        stop_deadline = stop_requested = None
         while browser.poll() is None:
             if stop_deadline is None and runtime.stop_request.exists():
-                with suppress(ProcessLookupError):
-                    browser.terminate()
-                stop_deadline = time.monotonic() + BROWSER_STOP_GRACE
+                now = time.monotonic()
+                if stop_requested is None:
+                    stop_requested = now
+                if not graceful or now >= stop_requested + _DRIVER_CLOSE_SECONDS:
+                    with suppress(ProcessLookupError):
+                        browser.terminate()
+                    stop_deadline = now + BROWSER_STOP_GRACE
             elif stop_deadline is not None and time.monotonic() >= stop_deadline:
                 with suppress(ProcessLookupError):
                     browser.kill()
@@ -289,6 +295,9 @@ def _supervise(runtime: AttendedRuntime, command: list[str]) -> int:
 
 if __name__ == "__main__":
     state, identifier, *browser_args = sys.argv[1:]
+    graceful = bool(browser_args and browser_args[0] == "--graceful")
+    if graceful:
+        browser_args.pop(0)
     if not _ID.fullmatch(identifier) or not browser_args:
         raise SystemExit(1)
-    raise SystemExit(_supervise(AttendedRuntime(Path(state), identifier), browser_args))
+    raise SystemExit(_supervise(AttendedRuntime(Path(state), identifier), browser_args, graceful=graceful))

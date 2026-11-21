@@ -215,15 +215,18 @@ fastbot web handoff research --pause-version 1 --open --browser-executable 'C:\p
 
 交回只接收绑定原标签页顶层页面的一次非编辑区选区，最多 32 KiB。扩展把确认的文字发给运行在本机回环地址的 FastBot，结果记录 `operator_selected_text`。这个记录证明的是用户交回了选中的文字，平台登录状态由本人在官方页查看。配对码只能使用一次，超时或退出后可为仍在等待的同一版本重新发起交回。用 `fastbot cancel research` 结束任务。
 
-自动打开使用本次任务独享的临时扩展和浏览器数据目录。配对后清理一次性码，交回、取消或到期时请求关闭该临时浏览器。目录未清理时，`cleanup_pending` 会报告路径。`fastbot bot gc` 回收有当前版本租约、已到期且能确认浏览器子树退出的目录及其专属锁，并在 `attended_browser_dirs_removed` 报告数量。控制进程强退后，监管进程可继续等浏览器自行关闭。旧版目录和无法取得退出证据的目录会保留。确认相应浏览器已关闭后可手动清理。
+选区与登录声明模式的 `--open` 使用本次任务独享的临时扩展和浏览器数据目录。配对后清理一次性码，交回、取消或到期时请求关闭该临时浏览器。目录未清理时，`cleanup_pending` 会报告路径。`fastbot bot gc` 回收有当前版本租约、已到期且能确认浏览器子树退出的目录及其专属锁，并在 `attended_browser_dirs_removed` 报告数量。控制进程强退后，监管进程可继续等浏览器自行关闭。旧版目录和无法取得退出证据的目录会保留。确认相应浏览器已关闭后可手动清理。
 
 手工模式可用 `fastbot web handoff-extension --output ./fastbot-handoff-extension` 导出扩展。在桌面版 Chrome 或 Edge 加载已解压扩展，运行 `fastbot web handoff research --pause-version 1`，把 `pairing_code` 粘贴到扩展面板并点击「配对并打开 DeepSeek」。之后使用相同的选区和确认操作。
 
 如果只验收登录，在 `fastbot request --attended-deepseek` 上加 `--login-only`。运行带 `--open` 的交回命令，看到 `opened` 后在官方页完成登录，再点工具栏扩展并选择「本人已登录」。也可在终端用 `fastbot web confirm-login <任务ID> --pause-version <版本>` 提交同一声明。登录专测要求同一版本先有项目打开登录页的回执，再有本人声明，之后由 browser worker 完成。普通研究任务上执行 `confirm-login` 只记录本人声明，原任务继续等待真实选区。同一场次可直接使用该命令，`fastbot status` 和 `fastbot events` 都可查看回执。
 
-要验收官方聊天收发，可以使用 `--chat-check`。在窗口中完成 DeepSeek 登录后，FastBot 会自动发送一条固定的测试消息，并等待正文与该任务的随机标记完全匹配的回复。`--request` 用于任务说明。browser worker 会在任务结果中记录 `attended_chat_reply`、回复全文和 `deepseek-chat-reply.txt` 工件的 ID。
+要验收官方聊天收发，可以使用 `--chat-check`。它使用项目已有的 Playwright 驱动启动独立的可见浏览器。Windows 和 Linux 都需要在 `PATH` 提供 Node.js，并将 `FASTBOT_PLAYWRIGHT_DIR` 指向已安装的官方 `playwright-core` 包。仍用 `--browser-executable` 或 `FASTBOT_ATTENDED_BROWSER` 指定浏览器。
+
+在窗口中完成 DeepSeek 登录后，FastBot 会在新对话自动发送一条固定消息，等待该对话中与随机标记完全一致的助手回复。`--request` 用于任务说明。browser worker 会在任务结果中记录 `attended_chat_reply`、回复全文和 `deepseek-chat-reply.txt` 工件的 ID。
 
 ```powershell
+$env:FASTBOT_PLAYWRIGHT_DIR = 'C:\path\to\node_modules\playwright-core'
 fastbot request --attended-deepseek --chat-check --task-id chat-check --request '验证 DeepSeek 聊天收发'
 fastbot worker --pool browser --once
 fastbot web handoff chat-check --pause-version 1 --open --browser-executable 'C:\path\to\chrome.exe'
@@ -231,7 +234,7 @@ fastbot worker --pool browser --once
 fastbot status chat-check
 ```
 
-`chat_claimed` 表示这次发送机会已被领取，`chat_confirmed` 表示已捕获匹配的回复。如果领取后交回超时或浏览器退出，发送结果可能未知。同一任务只领取一次发送机会。
+`waiting_login` 表示正在等用户登录。`waiting_chat` 在状态变化时输出固定原因，例如验证控件可见、输入框未找到或已有草稿。`chat_claimed` 表示发送机会已领取，`chat_sent` 表示测试消息已出现在新对话中，`chat_confirmed` 表示已捕获匹配的助手回复。同一任务只领取一次发送机会，若领取后浏览器退出或超时，发送结果可能未知。
 
 ## 运行时存储
 

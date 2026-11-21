@@ -18,8 +18,8 @@ from pathlib import Path
 
 from filelock import Timeout
 
-from .attended_runtime import BROWSER_STOP_GRACE, attended_runtime, browser_supervisor_command
-from .browser import DEEPSEEK_RESEARCH_URL
+from .attended_runtime import BROWSER_STOP_GRACE, AttendedRuntime, attended_runtime, browser_supervisor_command
+from .browser import DEEPSEEK_RESEARCH_URL, playwright_package
 from .engine import task_lock
 from .runtime_stores import RuntimeStoreProvider
 from .scheduler import TaskConflict, TaskQueue, attended_pending
@@ -31,6 +31,10 @@ _PREFIX = "/fastbot-handoff/v1/"
 _EXTENSION_ORIGIN = re.compile(r"chrome-extension://[a-p]{32}")
 _LOGIN_URL = DEEPSEEK_RESEARCH_URL + "sign_in"
 _STARTUP_SECONDS = 45
+_CHAT_WAIT_REASONS = frozenset({
+    "chat_page_unavailable", "verification_visible", "composer_missing", "composer_ambiguous",
+    "composer_not_editable", "composer_has_draft", "existing_conversation", "composer_ready",
+})
 
 
 def export_extension(output: Path) -> Path:
@@ -54,30 +58,60 @@ def browser_path(executable: Path | None) -> Path:
     return executable
 
 
-@contextmanager
 def _launch_browser(state_dir: Path, executable: Path, pairing_code: str, expires_at: float,
-                    on_cleanup_pending: Callable[[Path], None], *, chat_check: bool = False):
+                    on_cleanup_pending: Callable[[Path], None]):
+    def prepare(runtime: AttendedRuntime) -> tuple[list[str], Path]:
+        root = runtime.directory
+        extension = export_extension(root / "extension")
+        manifest_path = extension / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["permissions"].append("webNavigation")
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        config = extension / "launch.json"
+        config.write_text(json.dumps({"pairing_code": pairing_code, "expires_at": expires_at}), encoding="utf-8")
+        return [
+            str(executable), f"--user-data-dir={root / 'profile'}", f"--load-extension={extension}",
+            f"--disable-extensions-except={extension}", "--no-first-run", "--no-default-browser-check", "about:blank",
+        ], config
+
+    return _launch_process(state_dir, expires_at, on_cleanup_pending, prepare)
+
+
+def _launch_chat_browser(state_dir: Path, executable: Path, expires_at: float, control: dict,
+                         on_cleanup_pending: Callable[[Path], None]):
+    node = shutil.which("node")
+    if node is None:
+        raise ValueError("A DeepSeek chat check requires Node.js on PATH")
+    driver = playwright_package(Path(os.getenv("FASTBOT_PLAYWRIGHT_DIR", "/opt/fastbot/playwright-core")))
+
+    def prepare(runtime: AttendedRuntime) -> tuple[list[str], Path]:
+        root = runtime.directory
+        script = root / "attended_chat.cjs"
+        script.write_bytes(files("fastbot").joinpath(script.name).read_bytes())
+        config = root / "launch.json"
+        config.write_text(json.dumps({
+            **control, "expires_at": expires_at, "driver": str(driver), "browser": str(executable),
+            "profile": str(root / "profile"), "stop": str(runtime.stop_request), "sign_in": _LOGIN_URL,
+        }), encoding="utf-8")
+        return [node, str(script), str(config)], config
+
+    return _launch_process(state_dir, expires_at, on_cleanup_pending, prepare, graceful=True)
+
+
+@contextmanager
+def _launch_process(state_dir: Path, expires_at: float, on_cleanup_pending: Callable[[Path], None],
+                    prepare: Callable[[AttendedRuntime], tuple[list[str], Path]], *, graceful: bool = False):
     with attended_runtime(state_dir, expires_at) as runtime:
         root = runtime.directory
         try:
-            extension = export_extension(root / "extension")
-            manifest_path = extension / "manifest.json"
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            manifest["permissions"].append("webNavigation")
-            if chat_check:
-                manifest["permissions"].append("alarms")
-                manifest["host_permissions"].append(DEEPSEEK_RESEARCH_URL + "*")
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            config = extension / "launch.json"
-            config.write_text(json.dumps({"pairing_code": pairing_code, "expires_at": expires_at}), encoding="utf-8")
-            command = [
-                str(executable), f"--user-data-dir={root / 'profile'}", f"--load-extension={extension}",
-                f"--disable-extensions-except={extension}", "--no-first-run", "--no-default-browser-check", "about:blank",
-            ]
+            command, config = prepare(runtime)
             runtime.write_lease(expires_at, "launching")
+            supervisor = (browser_supervisor_command(runtime, command, graceful=True) if graceful
+                          else browser_supervisor_command(runtime, command))
             try:
                 process = subprocess.Popen(
-                    browser_supervisor_command(runtime, command), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    supervisor,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL, start_new_session=os.name == "posix",
                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
                 )
@@ -92,7 +126,7 @@ def _launch_browser(state_dir: Path, executable: Path, pairing_code: str, expire
                 if process.poll() is None:
                     with suppress(OSError, subprocess.TimeoutExpired):
                         runtime.stop_request.touch()
-                        process.wait(timeout=BROWSER_STOP_GRACE + 1)
+                        process.wait(timeout=BROWSER_STOP_GRACE + (3 if graceful else 1))
         finally:
             # Files may remain briefly locked after the process tree has stopped.
             for _ in range(15):
@@ -120,6 +154,8 @@ class _Handoff:
         self.login_only = login_only
         self.chat_marker = chat_marker
         self.chat_claim_cursor: int | None = None
+        self.driver_ready = False
+        self.driver_progress: tuple[str, str | None] | None = None
         self.opened = False
         self.received = False
 
@@ -192,16 +228,20 @@ class _HandoffHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         handoff = self.server.handoff
-        origin = self.headers.get("Origin", "")
         operation = self.path.removeprefix(_PREFIX)
+        origin = self.headers.get("Origin", "")
+        chat_check = handoff.chat_marker is not None
         pairing = operation == "pair"
         authorization = self.headers.get("Authorization", "")
-        token = handoff.pairing_token if pairing else handoff.selection_token
+        token = handoff.pairing_token if chat_check or pairing else handoff.selection_token
+        allowed = (
+            not origin and operation in {"ready", "opened", "progress", "claim-chat", "confirm-chat"}
+            if chat_check else
+            _EXTENSION_ORIGIN.fullmatch(origin) and operation in {"pair", "opened", "confirm", "confirm-login"}
+        )
         if (
-            not self.path.startswith(_PREFIX)
-            or operation not in {"pair", "opened", "confirm", "confirm-login", "claim-chat", "confirm-chat"}
+            not self.path.startswith(_PREFIX) or not allowed
             or self.headers.get_all("Host") != [f"127.0.0.1:{self.server.server_port}"]
-            or not _EXTENSION_ORIGIN.fullmatch(origin)
             or not authorization.isascii() or not secrets.compare_digest(authorization, f"Bearer {token}")
         ):
             self._reply(403, {"error": "Invalid FastBot handoff"})
@@ -210,6 +250,10 @@ class _HandoffHandler(BaseHTTPRequestHandler):
             if handoff.received or not handoff.active():
                 raise TaskConflict("This handoff is no longer waiting for a receipt")
             payload = self._read_payload()
+            if chat_check:
+                status = self._drive_chat(operation, payload)
+                self._reply(200, {"status": status})
+                return
             tab_id = payload.get("tab_id")
             if type(tab_id) is not int or not 0 <= tab_id <= 2**31 - 1:
                 raise ValueError("Invalid browser tab")
@@ -219,14 +263,11 @@ class _HandoffHandler(BaseHTTPRequestHandler):
                 if handoff.automatic:
                     handoff.queue.record_attended_navigation(handoff.task_id, pause_version=handoff.version, status="paired")
                 handoff.binding = (origin, tab_id)
-                receipt = {
+                self._reply(200, {
                     "task_id": handoff.task_id, "pause_version": handoff.version,
                     "expires_at": handoff.expires_at, "selection_token": handoff.selection_token,
                     "login_only": handoff.login_only,
-                }
-                if handoff.chat_marker is not None:
-                    receipt.update(chat_check=True, chat_marker=handoff.chat_marker)
-                self._reply(200, receipt)
+                })
                 return
             if (
                 handoff.binding != (origin, tab_id) or type(payload.get("pause_version")) is not int
@@ -249,24 +290,6 @@ class _HandoffHandler(BaseHTTPRequestHandler):
                 handoff.received = True
                 self._reply(200, {"status": "login_confirmed"})
                 return
-            if operation == "claim-chat":
-                if handoff.chat_marker is None or set(payload) != {"tab_id", "pause_version"}:
-                    raise ValueError("Unexpected chat claim")
-                handoff.claim_chat()
-                self._reply(200, {"status": "claimed"})
-                return
-            if operation == "confirm-chat":
-                reply = payload.get("reply")
-                if (
-                    handoff.chat_marker is None or set(payload) != {"tab_id", "pause_version", "reply"}
-                    or reply != handoff.chat_marker
-                ):
-                    raise ValueError("Unexpected chat reply")
-                handoff.accept(reply)
-                self._reply(200, {"status": "confirmed"})
-                return
-            if handoff.chat_marker is not None:
-                raise ValueError("This handoff receives only the expected DeepSeek chat reply")
             if handoff.login_only:
                 raise ValueError("This handoff receives only an operator sign-in statement")
             text = payload.get("text")
@@ -284,6 +307,47 @@ class _HandoffHandler(BaseHTTPRequestHandler):
             self._reply(503, {"error": "FastBot could not record the handoff"})
         else:
             self._reply(200, {"status": "handed_back"})
+
+    def _drive_chat(self, operation: str, payload: dict) -> str:
+        handoff = self.server.handoff
+        extra = {"confirm-chat": {"reply"}, "progress": {"phase"}}
+        fields = {"pause_version", *extra.get(operation, ())}
+        if operation == "progress" and payload.get("phase") == "waiting_chat" and "reason" in payload:
+            fields.add("reason")
+        if set(payload) != fields:
+            raise ValueError("Unexpected driver receipt")
+        if type(payload["pause_version"]) is not int or payload["pause_version"] != handoff.version:
+            raise TaskConflict("The pause version does not match")
+        if operation == "ready" and not handoff.driver_ready:
+            handoff.queue.record_attended_navigation(handoff.task_id, pause_version=handoff.version, status="paired",
+                                                      source="playwright")
+            handoff.driver_ready = True
+            return "ready"
+        if not handoff.driver_ready:
+            raise TaskConflict("The Playwright browser is not ready")
+        if operation == "opened":
+            handoff.queue.record_attended_navigation(handoff.task_id, pause_version=handoff.version, status="opened",
+                                                      source="playwright")
+            handoff.opened = True
+            return "opened"
+        if operation == "progress" and handoff.opened:
+            phase = payload["phase"]
+            reason = payload.get("reason")
+            if phase == "waiting_chat" and (reason is None or isinstance(reason, str) and reason in _CHAT_WAIT_REASONS):
+                handoff.driver_progress = (phase, reason)
+                return "recorded"
+            if phase == "chat_sent" and handoff.chat_claim_cursor is not None:
+                handoff.driver_progress = (phase, None)
+                return "recorded"
+        if operation == "claim-chat":
+            handoff.claim_chat()
+            return "claimed"
+        if operation == "confirm-chat" and payload["reply"] == handoff.chat_marker:
+            if handoff.driver_progress != ("chat_sent", None):
+                raise TaskConflict("The Playwright driver has not reported the test message on the new chat")
+            handoff.accept(payload["reply"])
+            return "confirmed"
+        raise ValueError("Unexpected driver receipt")
 
     def _read_payload(self) -> dict:
         headers = self.headers.get_all("Content-Length", [])
@@ -307,13 +371,22 @@ def _serve_open_browser(server: _HandoffServer, executable: Path, receipt: dict,
     def cleanup_pending(directory: Path) -> None:
         on_event({**detail, "status": "cleanup_pending", "directory": str(directory)})
 
-    with _launch_browser(handoff.state_dir, executable, receipt["pairing_code"], handoff.expires_at,
-                         cleanup_pending, chat_check=handoff.chat_marker is not None) as (process, config):
+    chat_check = handoff.chat_marker is not None
+    if chat_check:
+        launch = _launch_chat_browser(handoff.state_dir, executable, handoff.expires_at, {
+            "port": server.server_port, "token": handoff.pairing_token, "pause_version": handoff.version,
+            "marker": handoff.chat_marker,
+        }, cleanup_pending)
+    else:
+        launch = _launch_browser(handoff.state_dir, executable, receipt["pairing_code"], handoff.expires_at,
+                                 cleanup_pending)
+    with launch as (process, config):
         on_event({**detail, "status": "starting"})
         reported_pair = reported_open = reported_claim = False
+        reported_progress = None
         while not handoff.received and handoff.active():
             server.handle_request()
-            if handoff.binding is not None and not reported_pair:
+            if (handoff.binding is not None or handoff.driver_ready) and not reported_pair:
                 with suppress(PermissionError):
                     config.unlink(missing_ok=True)
                 reported_pair = True
@@ -321,17 +394,28 @@ def _serve_open_browser(server: _HandoffServer, executable: Path, receipt: dict,
             if handoff.opened and not reported_open:
                 reported_open = True
                 on_event({**detail, "status": "opened", "url": _LOGIN_URL})
+                if chat_check:
+                    on_event({**detail, "status": "waiting_login"})
             if handoff.chat_claim_cursor is not None and not reported_claim:
                 reported_claim = True
                 on_event({**detail, "status": "chat_claimed"})
+            if handoff.driver_progress is not None and handoff.driver_progress != reported_progress:
+                reported_progress = handoff.driver_progress
+                status, reason = reported_progress
+                on_event({**detail, "status": status, **({"reason": reason} if reason is not None else {})})
             if handoff.received or not handoff.active():
                 break
             exit_code = process.poll()
             if exit_code is not None:
+                if chat_check and not handoff.driver_ready:
+                    raise ValueError(f"Playwright could not start the temporary browser (exit {exit_code}). "
+                                     "Check Node.js, playwright-core and the browser executable")
                 raise ValueError(f"The temporary browser closed (exit {exit_code}) before FastBot received the handoff")
             if not handoff.opened and time.monotonic() >= startup_deadline:
                 if reported_pair:
                     raise ValueError("The browser paired but did not report a completed DeepSeek sign-in navigation")
+                if chat_check:
+                    raise ValueError("Playwright did not start the temporary browser. Check Node.js, playwright-core and the browser executable")
                 raise ValueError("The extension did not pair. Use Chrome for Testing or Chromium with unpacked extension support")
 
 
