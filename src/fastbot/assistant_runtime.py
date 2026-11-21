@@ -29,6 +29,12 @@ _MAX_TOOL_CALLS = 64
 _TOOL_CALL_ID = "fastbot.tool_call_id"
 _LEGACY_TOOL_REPLAY = "fastbot.legacy_tool_replay"
 _CHECKPOINT_ROOT = "assistant-checkpoints"
+_DELIVERY_PROMPT = (
+    "End this hop with a single terminal tool call. When the answer is ready, submit it with a native call to "
+    "finish_task. Put the complete user-facing answer in summary and cite the artifact IDs you actually read "
+    "in artifact_ids. Use an empty artifact_ids list only if no artifacts were supplied and no document evidence "
+    "was found. Chat text, including printed tool names or JSON, leaves the task incomplete."
+)
 _BOOTSTRAP = """
 import sys
 sys.path[:0] = ['/opt/fastbot/runtime', *sys.argv[1:]]
@@ -171,7 +177,8 @@ def run_assistant(
         models = router.candidates(routing, protocol="internal")[:MAX_ASSISTANT_MODEL_CANDIDATES]
         primary = models[0]
         return {"model": primary.name, "endpoint": endpoint.url.geturl(), "model_id": primary.id,
-                "max_tokens": primary.max_output_tokens, "candidates": [_model_identity(spec) for spec in models]}
+                "max_tokens": primary.max_output_tokens, "candidates": [_model_identity(spec) for spec in models],
+                "required_tool_choice": all("tool_choice" in spec.capabilities for spec in models)}
 
     # Select against current availability before reserving configuration for a
     # first attempt. A failed preflight never leaves an ambiguous operation.
@@ -181,6 +188,7 @@ def run_assistant(
         settings = journal.effects.execute(settings_id, {}, lambda _: selected)
     else:
         settings = journal.effects.execute(settings_id, {}, plan_route)
+    required_tool_choice = settings.get("required_tool_choice", False)
     model = settings["model"]
     spend = None
     alternatives = ()
@@ -198,9 +206,11 @@ def run_assistant(
                 raise ToolBlockedError("restore the original assistant model before resuming")
             candidates = [_model_identity(spec)]
         selected = tuple(by_id.get(item["id"]) for item in candidates)
-        if any(spec is None or not spec.enabled or _model_identity(spec) != expected
-               for spec, expected in zip(selected, candidates, strict=True)):
-            raise ToolBlockedError("restore the originally authorized assistant model candidates before resuming")
+        for spec, expected in zip(selected, candidates, strict=True):
+            expected = {**expected, "capabilities": [item for item in expected["capabilities"] if item != "tool_choice"]}
+            if (spec is None or not spec.enabled or _model_identity(spec) != expected
+                    or (required_tool_choice and "tool_choice" not in spec.capabilities)):
+                raise ToolBlockedError("restore the originally authorized assistant model candidates before resuming")
         if routing.explicit_model is not None and (len(selected) != 1 or selected[0].id != routing.explicit_model):
             raise ModelUnavailable("the pinned assistant candidate does not match the explicit model")
         spends = tuple(ModelSpend(router, spec, routing.operation_id) for spec in selected)
@@ -221,7 +231,7 @@ def run_assistant(
                            routing=routing if spend else None, alternatives=tuple(alternatives)) as (model_socket, directory):
         startup = {"name": name, "model": model, "system_prompt": system_prompt, "initial": initial,
                    "timeout": timeout, "max_tokens": spend.spec.max_output_tokens if spend else None,
-                   "python": list(sys.version_info[:2])}
+                   "python": list(sys.version_info[:2]), "required_tool_choice": required_tool_choice}
         workspace = directory / "workspace"
         workspace.mkdir(mode=0o700)
         with _tool_capability(directory / "tools.sock", tools, record, control, journal,
@@ -244,7 +254,8 @@ def run_assistant(
 def _model_identity(spec) -> dict:
     return {"id": spec.id, "name": spec.name, "provider": spec.provider, "protocol": spec.protocol,
             "context_tokens": spec.context_tokens, "max_tokens": spec.max_output_tokens,
-            "capabilities": sorted(spec.capabilities)}
+            # The optional wire behavior is pinned independently in the hop's settings.
+            "capabilities": sorted(spec.capabilities - {"tool_choice"})}
 
 
 @contextmanager
@@ -385,7 +396,7 @@ def run_child() -> None:
     try:
         import anyio
         import httpx
-        from langchain.agents.middleware import wrap_tool_call
+        from langchain.agents.middleware import wrap_model_call, wrap_tool_call
         from langchain_core.messages import ToolMessage
         from langchain_core.tools import StructuredTool
         from langchain_openai import ChatOpenAI
@@ -444,9 +455,18 @@ def run_child() -> None:
                                base_url="http://localhost/v1", use_responses_api=True, store=False,
                                max_retries=0, max_tokens=settings["max_tokens"], timeout=timeout,
                                http_async_client=model_http, disable_streaming=True)
+            middleware = [capture_tool_call]
+            system_prompt = settings["system_prompt"]
+            if settings.get("required_tool_choice"):
+                @wrap_model_call
+                async def require_tool_call(request, handler):
+                    return await handler(request.override(tool_choice="required"))
+
+                middleware.append(require_tool_call)
+                system_prompt = f"{system_prompt}\n\n{_DELIVERY_PROMPT}"
             graph = create_readonly_agent(model=model, name=settings["name"], tools=tools,
-                                          system_prompt=settings["system_prompt"], checkpointer=saver,
-                                          has_skill="pinned_skills" in settings["initial"], tool_middleware=(capture_tool_call,))
+                                          system_prompt=system_prompt, checkpointer=saver,
+                                          has_skill="pinned_skills" in settings["initial"], tool_middleware=middleware)
             config = {"configurable": {"thread_id": "hop"}, "recursion_limit": 16}
             previous = await graph.aget_state(config)
             history, legacy_replay = _checkpoint_tool_calls(previous)

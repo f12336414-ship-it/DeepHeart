@@ -562,8 +562,8 @@ class TaskQueue:
     def finish(self, lease: TaskLease, result: Any, *, steer_version: int | None = None, useful_output: bool | None = None) -> Task:
         return self._release(lease, "completed", result=_json(result), steer_version=steer_version, useful_output=useful_output)
 
-    def fail(self, lease: TaskLease, error: str) -> Task:
-        return self._release(lease, "failed", error=error)
+    def fail(self, lease: TaskLease, error: str, *, steer_version: int | None = None) -> Task:
+        return self._release(lease, "failed", error=error, steer_version=steer_version)
 
     def pause(self, lease: TaskLease, detail: Any) -> Task:
         return self._release(lease, "paused", pause_detail=_json(detail))

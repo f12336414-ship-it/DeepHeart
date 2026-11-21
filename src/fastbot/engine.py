@@ -499,14 +499,20 @@ class RelayEngine:
             if self._stores.has_artifacts():
                 self._artifacts.resolve_intake(task_id, task_id, keep=True)
             if not snapshot.next:
-                if (
-                    state["outcome"] not in {"succeeded", "partial"}
-                    or self._current_control().steer_version <= state.get("steer_version", 0)
-                ):
+                assistance = state.get("task_kind") == "assistance"
+                retryable_failure = assistance and state["outcome"] == "failed"
+                if state["outcome"] not in {"succeeded", "partial"} and not retryable_failure:
+                    return self._report(snapshot)
+                version = self._current_control().steer_version
+                if version <= state.get("steer_version", 0):
                     return self._report(snapshot)
                 if state["hop_count"] >= state["max_hops"]:
+                    report = self._report(snapshot)
+                    if assistance:
+                        # Fence the queue's failure against the version that exhausted the remaining budget.
+                        report["steer_version"] = version
                     return {
-                        **self._report(snapshot),
+                        **report,
                         "status": "failed",
                         "summary": "The task was redirected after it exhausted the hop limit.",
                         "approved_tree": None,
@@ -701,6 +707,7 @@ class RelayEngine:
     @staticmethod
     def _reopen(state: RelayState) -> RelayState:
         assistance = state.get("task_kind") == "assistance"
+        failed = state["outcome"] == "failed"
         return {
             **state,
             "current_role": "analyst" if assistance else "coder",
@@ -709,8 +716,8 @@ class RelayEngine:
             "baton": {
                 "from_role": state["current_role"],
                 "goal": "Address the user's new direction with the available evidence.",
-                "summary": state["final_summary"],
-                "artifact_ids": state["trace"][-1]["artifact_ids"],
+                "summary": state["baton"]["summary"] if failed else state["final_summary"],
+                "artifact_ids": state["baton"]["artifact_ids"] if failed else state["trace"][-1]["artifact_ids"],
                 "remaining_hops": state["max_hops"] - state["hop_count"],
             },
         }

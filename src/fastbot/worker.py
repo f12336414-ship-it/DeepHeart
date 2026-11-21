@@ -256,12 +256,15 @@ class CodingWorker:
                     continue
                 if report["status"] == "blocked":
                     return self.queue.pause(lease, report)
-                if report["status"] == "failed":
-                    failed = self.queue.fail(lease, report["summary"])
-                    if failed.status == "failed":
-                        enqueue_reflection(self.state_dir, report, stores=self._stores)
-                    return failed
                 try:
+                    if report["status"] == "failed":
+                        if task.payload.get("kind") == "assistance":
+                            failed = self.queue.fail(lease, report["summary"], steer_version=report["steer_version"])
+                        else:
+                            failed = self.queue.fail(lease, report["summary"])
+                        if failed.status == "failed":
+                            enqueue_reflection(self.state_dir, report, stores=self._stores)
+                        return failed
                     return self._deliver(engine, lease, report, thread)
                 except Timeout:
                     cancel.wait(_CONTROL_SECONDS)

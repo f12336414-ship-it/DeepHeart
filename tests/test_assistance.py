@@ -35,6 +35,58 @@ def call(tool_name, call_id, **args):
     return AIMessage(content="", tool_calls=[{"id": call_id, "name": tool_name, "args": args}])
 
 
+@pytest.mark.parametrize("max_hops", [1, 2])
+def test_queued_readonly_steering_fences_a_completed_failure(tmp_path, max_hops):
+    from fastbot.channels import LocalChannels
+    from fastbot.worker import CodingWorker, relay_thread
+
+    channels = LocalChannels(tmp_path / "state")
+    attachment = tmp_path / "hours.txt"
+    attachment.write_text("Opening: 07:43\nClosing: 18:26", encoding="utf-8")
+    queued = channels.submit_readonly("Find the opening time", [attachment], max_hops=max_hops)
+    attachment_id, = queued.payload["snapshot_ids"]
+    instruction = "Find the closing time and cite the attachment"
+
+    class RedirectAfterReading(_Scripted):
+        def _generate(self, messages, *args, **kwargs):
+            if isinstance(messages[-1], ToolMessage):
+                active, control = channels.queue.inspect_control(queued.task_id)
+                assert active.status == "running" and control.steer_version == 0
+                assert isinstance(messages[-1].content, str) and "18:26" in messages[-1].content
+                assert channels.steer(queued.task_id, instruction).steer_version == 1
+            return super()._generate(messages, *args, **kwargs)
+
+    original = RedirectAfterReading(responses=[
+        call("read_artifact", "opening-read", artifact_id=attachment_id),
+        AIMessage(content="An unstructured answer to the old request"),
+    ])
+    redirected = _Scripted(responses=[
+        call("read_artifact", "closing-read", artifact_id=attachment_id),
+        call("finish_task", "closing-result", summary="18:26", artifact_ids=[attachment_id]),
+    ])
+    models = iter([original, redirected])
+    def no_coder():
+        pytest.fail("A read-only task must not load a coding tool")
+
+    worker = CodingWorker(channels.state_dir, "light", no_coder, lambda: next(models), pool="light")
+    result = worker.run_once()
+    if max_hops == 1:
+        assert result.status == "failed" and "exhausted the hop limit" in result.error
+        assert redirected.seen_requests == []
+        return
+
+    assert result.status == "completed" and result.result["summary"] == "18:26"
+    old, new = result.result["trace"]
+    assert (old["outcome"], old["steer_version"], new["steer_version"]) == ("failure", 0, 1)
+    assert new["artifact_ids"] == [attachment_id]
+    assert json.loads(redirected.seen_requests[0])["user_steering"] == instruction
+    assert RelayEngine(channels.state_dir).status(relay_thread(queued.task_id))["trace"] == [old, new]
+    restarted = CodingWorker(channels.state_dir, "restarted", no_coder, pool="light")
+    while restarted.run_once() is not None:
+        pass
+    assert channels.status(queued.task_id) == result
+
+
 def test_read_only_relay_spawns_specialist_and_resumes_with_independent_context(tmp_path):
     source = tmp_path / "notes.txt"
     source.write_bytes(b"Approved fixture evidence")
@@ -86,6 +138,26 @@ def test_finish_cannot_cite_unread_or_unauthorized_artifacts(tmp_path):
     assert "valid evidence" in report["summary"]
 
 
+@pytest.mark.parametrize("native_delivery", [True, False])
+def test_finish_requires_a_native_tool_call(tmp_path, native_delivery):
+    source = tmp_path / "notice.txt"
+    source.write_text("Reference code: 9A", encoding="utf-8")
+    artifact_id = hashlib.sha256(b"notice.txt\0" + source.read_bytes()).hexdigest()
+    arguments = {"summary": "9A", "artifact_ids": [artifact_id]}
+    response = (call("finish_task", "finish", **arguments) if native_delivery else
+                AIMessage(content=f"finish_task\n{json.dumps(arguments)}"))
+    model = _Scripted(responses=[call("read_artifact", "read", artifact_id=artifact_id), response])
+    report = RelayEngine(tmp_path / "state", assistant_model_factory=lambda: model).start_assistance(
+        "What is the reference code?", [source],
+    )
+
+    if native_delivery:
+        assert report["status"] == "succeeded" and report["summary"] == "9A"
+        assert report["trace"][-1]["artifact_ids"] == [artifact_id]
+    else:
+        assert report["status"] == "failed" and "structured delivery" in report["summary"]
+
+
 def test_intake_role_cannot_expand_authority():
     class Fixture:
         def with_structured_output(self, schema):
@@ -129,6 +201,7 @@ def test_assistant_scope_binds_state_root_and_operation(tmp_path):
 
 @pytest.mark.parametrize("interruption", [
     "none", "terminal", "read", "model-receipt", "lost-model", "admission-fallback", "pinned-rate-limit",
+    "legacy-tool-choice-added", "legacy-tool-choice-declared",
 ])
 def test_native_assistant_uses_only_scoped_mcp_and_model_sockets(tmp_path, monkeypatch, repo, interruption):
     bwrap = os.getenv("FASTBOT_TEST_BWRAP_BIN") or shutil.which("bwrap")
@@ -139,13 +212,19 @@ def test_native_assistant_uses_only_scoped_mcp_and_model_sockets(tmp_path, monke
     monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "controller-only-fixture")
     monkeypatch.setenv("FASTBOT_ASSISTANT_TIMEOUT", "40")
     routing = tmp_path / "models.json"
+    require_tool_choice = interruption == "model-receipt"
+    legacy_tool_choice = interruption in {"legacy-tool-choice-added", "legacy-tool-choice-declared"}
     primary = {
         "id": "fixture-metered", "name": "fixture-model", "provider": "fixture", "protocol": "internal",
         "tier": "workhorse", "capabilities": ["text", "tools"], "context_tokens": 32_768, "max_output_tokens": 256,
         "input_per_million": "1", "output_per_million": "1",
     }
     models = [primary, {**primary, "id": "alternate", "name": "fixture-alternate", "max_output_tokens": 128,
-                        "provider": "alternate-fixture", "priority": 2}]
+                        "provider": "alternate-fixture", "priority": 2, "capabilities": ["text", "tools"]}]
+    if require_tool_choice or interruption in {"admission-fallback", "legacy-tool-choice-declared"}:
+        primary["capabilities"].append("tool_choice")
+    if require_tool_choice:
+        models[1]["capabilities"].append("tool_choice")
     routing.write_text(json.dumps({"billing": {"daily": "1"}, "models": models}), encoding="utf-8")
     monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(routing))
     from fastbot import assistant_runtime
@@ -257,7 +336,7 @@ async def interrupt_after_read(self, name, arguments, **options):
     return result
 ClientSession.call_tool = interrupt_after_read
 """
-        elif interruption == "model-receipt":
+        elif interruption == "model-receipt" or legacy_tool_choice:
             fault = """
 from langchain_openai import ChatOpenAI
 original_generate = ChatOpenAI._agenerate
@@ -286,8 +365,20 @@ ChatOpenAI._agenerate = interrupt_after_model_receipt
                 assert result["status"] == "blocked" and "interrupted" in result["summary"], result
                 monkeypatch.setattr(assistant_runtime, "read_assistant_receipt", read_receipt)
                 result = RelayEngine(state).resume("os-proof")
-            elif interruption in {"read", "model-receipt", "lost-model", "pinned-rate-limit"}:
+            elif interruption in {"read", "model-receipt", "lost-model", "pinned-rate-limit"} or legacy_tool_choice:
                 assert result["status"] == "blocked", result
+                if legacy_tool_choice:
+                    with sqlite3.connect(state / "relay.sqlite") as conn:
+                        key, saved = conn.execute("SELECT operation_id, result FROM effects WHERE operation_id LIKE '%/settings'").fetchone()
+                        settings = json.loads(saved)
+                        assert settings.pop("required_tool_choice") is False
+                        if interruption == "legacy-tool-choice-declared":
+                            settings["candidates"][0]["capabilities"].insert(1, "tool_choice")
+                        conn.execute("UPDATE effects SET result = ? WHERE operation_id = ?", (json.dumps(settings), key))
+                    for item in models:
+                        if "tool_choice" not in item["capabilities"]:
+                            item["capabilities"].append("tool_choice")
+                    routing.write_text(json.dumps({"billing": {"daily": "1"}, "models": models}), encoding="utf-8")
                 monkeypatch.setattr(assistant_runtime, "_BOOTSTRAP", normal_bootstrap)
                 result = RelayEngine(state).resume("os-proof")
         finally:
@@ -332,6 +423,10 @@ ChatOpenAI._agenerate = interrupt_after_model_receipt
     assert "Synthetic authorized rule" in json.dumps(calls[3][2])
     assert "Synthetic unauthorized rule" not in json.dumps(calls)
     assert "Only on the controller" not in json.dumps(calls)
+    for _, _, body in calls:
+        assert body.get("tool_choice") == ("required" if require_tool_choice else None)
+        system_prompt = next(item["content"] for item in body["input"] if item.get("role") == "system")
+        assert ("native call to finish_task" in json.dumps(system_prompt)) == require_tool_choice
     assert all(not {"execute", "memory_save"} & {tool["name"] for tool in body["tools"]} for _, _, body in calls)
     if not has_fallback:
         assert {body["max_output_tokens"] for _, _, body in calls} == {256}

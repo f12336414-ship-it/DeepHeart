@@ -86,6 +86,8 @@ uv run fastbot submit-assist --request '总结项目笔记' --input ./notes.md -
 
 省略选择时，内置编码、审核和分析角色分别偏好 `workhorse`、`reasoning` 和 `fast` 档。可通过 `bot propose --model-tier` 为新版本指定偏好，按现有流程评估并晋升。返工、跨供应商审核及后台任务接近预算时继续遵循路由策略。
 
+对于支持 `tool_choice="required"` 的分析模型，可在模型目录的 `capabilities` 中同时声明 `tools` 和 `tool_choice`。一棒的所有候选模型均声明该能力时，FastBot 要求模型通过原生工具调用读取资料或交付答案，任务仍会校验证据引用。混合路由中有候选仅支持 `tools` 时，模型继续自动选工具。进行中的任务沿用开始时记录的选择。
+
 新只读任务自动选择一个首选模型和最多两个备用模型。显式指定 `--model analyst=ID` 时只使用该模型。恢复已有任务时沿用原先记录的候选列表。
 
 原生模型网关用 `FASTBOT_MODEL_CONNECT_TIMEOUT`、`FASTBOT_MODEL_FIRST_BYTE_TIMEOUT` 和 `FASTBOT_MODEL_STREAM_IDLE_TIMEOUT` 分别配置连接、等待响应头和读取空闲上限，默认是 10、45 和 30 秒，并受任务总时限约束。控制面 HTTP SDK 的连接、读取、写入和连接池等待默认各 60 秒。前两个环境变量分别覆盖 SDK 的连接和读取上限，读取上限适用于等待响应头和每次读取响应正文。慢速本地模型可设置 `FASTBOT_MODEL_FIRST_BYTE_TIMEOUT=180` 延长读取等待。
