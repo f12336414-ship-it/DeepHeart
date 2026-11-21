@@ -96,8 +96,9 @@ def test_replaying_prior_performance_sample_preserves_published_evidence(tmp_pat
     db = tmp_path / "reflection.sqlite"
     PerformanceStore(db)
     old = asdict(sample("previous"))
-    for field in ("settled_usage", "incomplete_usage_operations", "user_corrections"):
-        del old[field]
+    for field in ("settled_usage", "incomplete_usage_operations", "user_corrections",
+                  "model_breakdown", "unattributed_model_hops", "settled_cost_complete"):
+        old.pop(field, None)
     with sqlite3.connect(db) as conn:
         conn.execute("INSERT INTO relay_performance (task_id, role, version, space_id, sample) VALUES (?, ?, ?, ?, ?)",
                      ("previous", "coder", 1, "space", _json(old)))
@@ -110,6 +111,85 @@ def test_replaying_prior_performance_sample_preserves_published_evidence(tmp_pat
               "trace": [{"role": "coder", "bot_version": 1, "number": 1, "outcome": "approved"}]}
     assert record_relay_result(tmp_path, report) == [sample("previous")]
     assert memory.recent(principal) == [original]
+
+
+@pytest.mark.parametrize("history", ["settled", "different-fact", "pending", "missing", "unknown-model"])
+def test_legacy_model_enrichment_preserves_original_sample_and_memory(tmp_path, history):
+    import hashlib
+    import json
+
+    from fastbot.memory import MemoryPrincipal, MemoryStore
+    from fastbot.model_router import BudgetStore, ModelSpec, TokenUsage
+    from fastbot.performance import record_relay_result
+
+    budget_path = tmp_path / "models.sqlite"
+    budget = BudgetStore(budget_path)
+    primary = ModelSpec("primary", "old-name", "fixture", "internal", "fast", {"tools"}, 100, 20, "1", "1")
+    alternate = replace(primary, id="alternate")
+
+    def bill(hop, sequence, model, cost=None):
+        operation = json.dumps(["legacy", hop, "assistance"])
+        request = _json([operation, sequence])
+        budget.reserve(request, model, TokenUsage(100, 20))
+        if cost is not None:
+            budget.settle(request, TokenUsage(cost, 0))
+        return request
+
+    bill(1, 1, primary, 0)
+    bill(1, 2, primary, 3)
+    if history != "missing":
+        bill(2, 1, primary, 4)
+        last = bill(2, 2, alternate, 7)
+    if history == "pending":
+        bill(2, 3, primary)
+    if history == "unknown-model":
+        with sqlite3.connect(budget_path) as conn:
+            conn.execute("UPDATE model_billing SET request = 'null' WHERE request_id = ?", (last,))
+
+    old = asdict(PerformanceSample(
+        "legacy", "space", "analyst", 1, False, 2, 2 if history == "different-fact" else 1,
+        None, False, 3 if history == "missing" else 14, "USD", int(history == "pending"), failed_hops=1,
+    ))
+    for field in ("settled_usage", "incomplete_usage_operations", "user_corrections",
+                  "model_breakdown", "unattributed_model_hops", "settled_cost_complete"):
+        old.pop(field, None)
+    db = tmp_path / "reflection.sqlite"
+    PerformanceStore(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO relay_performance VALUES (?, ?, ?, ?, ?, 0)",
+                     ("legacy", "analyst", 1, "space", _json(old)))
+    optimizer = OptimizationStore(tmp_path)
+    with optimizer._db.write() as conn:
+        conn.execute("""
+            INSERT INTO optimization_trials (id, role, space_id, authority_version, baseline_version, candidate_version, phase)
+            VALUES (1, 'analyst', 'space', 1, 1, 2, 'canary')
+            """)
+        conn.execute("INSERT INTO optimization_assignments VALUES (1, 'legacy', 1, 'canary', ?)", (_json(old),))
+    memory = MemoryStore(tmp_path / "memory.sqlite")
+    principal = MemoryPrincipal("legacy", "analyst", "space", can_write=True)
+    key = "relay:" + hashlib.sha256(_json(["legacy", "analyst", 1]).encode("utf-8")).hexdigest()
+    private = memory.record_runtime_evidence(principal, key, _json(old), source_ref="checkpoint:legacy:analyst:v1")
+    report = {"task_id": "legacy", "space_id": "space", "status": "failed", "trace": [
+        {"role": "analyst", "bot_version": 1, "number": 1, "outcome": "failure"},
+        {"role": "analyst", "bot_version": 1, "number": 2, "outcome": "handoff"},
+    ]}
+    (sample,) = record_relay_result(tmp_path, report)
+    if history == "settled":
+        assert [(item["model_id"], item["settled_calls"], item["settled_cost"], item["successful_hops"], item["failed_hops"])
+                for item in sample.model_breakdown] == [("alternate", 1, 7, 0, 0), ("primary", 3, 7, 0, 1)]
+        assert sample.unattributed_model_hops == 1
+    else:
+        assert sample.model_breakdown is None and sample.unattributed_model_hops is None
+    assert sample.settled_cost_complete is None
+    assert observe_relay_result(tmp_path, report, strict=True) == [sample]
+    assert memory.recent(principal) == [private]
+    with optimizer._db.connect() as conn:
+        assert conn.execute("SELECT sample FROM optimization_assignments").fetchone()[0] == _json(old)
+    with sqlite3.connect(db) as conn:
+        values, eligible = conn.execute("SELECT sample, eligible_for_optimization FROM relay_performance").fetchone()
+    recorded = json.loads(values)
+    assert ("model_breakdown" in recorded) == (history == "settled")
+    assert {field: recorded[field] for field in old} == old and eligible == 0
 
 
 def test_scoped_release_can_run_two_generations_and_roll_back_to_previous(tmp_path):

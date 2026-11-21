@@ -422,7 +422,11 @@ def _consider_release(conn, trial) -> None:
         return
     before, after = _score(control), _score(candidate)
     priced = control + candidate
-    if all(sample.settled_cost is not None and not sample.unresolved_bills for sample in priced) and len({sample.currency for sample in priced}) == 1:
+    if (
+        all(sample.settled_cost_complete is True and sample.settled_cost is not None and sample.currency
+            and not sample.unresolved_bills for sample in priced)
+        and len({sample.currency for sample in priced}) == 1
+    ):
         before += (Fraction(-sum(sample.settled_cost for sample in control), len(control)),)
         after += (Fraction(-sum(sample.settled_cost for sample in candidate), len(candidate)),)
     if any(new < old for old, new in zip(before, after)):

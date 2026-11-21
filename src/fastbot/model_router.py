@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS model_billing (
 );
 CREATE INDEX IF NOT EXISTS model_billing_day ON model_billing (day);
 CREATE INDEX IF NOT EXISTS model_billing_month ON model_billing (month);
+-- Match the guarded operation key in the accounting and provider queries.
+CREATE INDEX IF NOT EXISTS model_billing_operation_status ON model_billing (
+    CASE WHEN json_valid(request_id) THEN json_extract(request_id, '$[0]') END, status
+);
 CREATE TABLE IF NOT EXISTS model_health (
     model_id TEXT PRIMARY KEY NOT NULL,
     cooling_until REAL NOT NULL
@@ -140,12 +144,30 @@ class TokenUsage:
 
 
 @dataclass(frozen=True, slots=True)
+class ModelBill:
+    model_id: str | None
+    settled_cost: int | None
+    unresolved_reserved_cost: int | None
+
+
+@dataclass(frozen=True, slots=True)
 class ModelAccounting:
     settled_cost: int | None
     currency: str | None
     unresolved_bills: int
     settled_usage: TokenUsage | None = None
     incomplete_usage_operations: int | None = None
+    bills_by_operation: Mapping[str, tuple[ModelBill, ...]] | None = None
+
+
+def _billed_model_id(request: str) -> str | None:
+    try:
+        fields = json.loads(request)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if isinstance(fields, list) and fields and isinstance(fields[0], str) and fields[0].strip():
+        return fields[0]
+    return None
 
 
 def _amount(usage: TokenUsage, input_rate: Decimal, output_rate: Decimal, cache_rate: Decimal, write_rate: Decimal) -> Decimal:
@@ -237,20 +259,25 @@ class BudgetStore:
             currency = json.loads(config[0])[1]
             cost, unsettled, settled, missing = 0, 0, 0, 0
             usages = []
+            bills_by_operation = {}
             for operation in operations:
                 rows = conn.execute(
                     """
-                    SELECT actual, usage, status FROM model_billing WHERE status != 'released'
+                    SELECT request, actual, reserved, usage, status FROM model_billing WHERE status != 'released'
                     AND CASE WHEN json_valid(request_id) THEN json_extract(request_id, '$[0]') END = ?
                     """,
                     (operation,),
                 ).fetchall()
                 incomplete = not rows
-                for actual, usage, status in rows:
+                bills = []
+                for request, actual, reserved, usage, status in rows:
+                    model_id = _billed_model_id(request)
                     if status == "reserved":
+                        bills.append(ModelBill(model_id, None, reserved))
                         unsettled += 1
                         incomplete = True
                         continue
+                    bills.append(ModelBill(model_id, actual, None))
                     if actual is not None:
                         cost += actual
                         settled += 1
@@ -261,13 +288,14 @@ class BudgetStore:
                         usages.append(TokenUsage(*counts))
                     except (TypeError, ValueError):
                         incomplete = True
+                bills_by_operation[operation] = tuple(bills)
                 missing += incomplete
         totals = TokenUsage(
             sum(usage.input_tokens for usage in usages), sum(usage.output_tokens for usage in usages),
             sum(usage.cached_tokens for usage in usages), sum(usage.cache_write_tokens for usage in usages),
         ) if usages else None
         return ModelAccounting(cost if settled else None, currency if settled or unsettled else None,
-                               unsettled, totals, missing)
+                               unsettled, totals, missing, bills_by_operation)
 
     def _status(self, conn) -> BudgetStatus:
         day = datetime.fromtimestamp(self._clock(), self._zone).date().isoformat()

@@ -15,7 +15,7 @@ from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
 from fastbot.assistance import choose_role, configured_model
-from fastbot.model_router import BudgetLimit, BudgetStore, ModelRequest, ModelRouter, ModelSpec, ModelUnavailable, TokenUsage
+from fastbot.model_router import BudgetLimit, BudgetStore, ModelBill, ModelRequest, ModelRouter, ModelSpec, ModelUnavailable, TokenUsage
 from fastbot.model_usage import ModelUsageObserver
 from fastbot.runner import _Endpoint, _MODEL_PATH, _model_capability
 
@@ -60,7 +60,9 @@ def test_model_accounting_preserves_known_zero_and_indicates_missing_usage(tmp_p
     budget.settle(requests["metered"], TokenUsage(8, 2, 1, 2))
     budget.settle(requests["older"], TokenUsage(3, 2))
     with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE model_billing SET usage = NULL WHERE request_id = ?", (requests["older"],))
+        request = conn.execute("SELECT request FROM model_billing WHERE request_id = ?", (requests["older"],)).fetchone()[0]
+        conn.execute("UPDATE model_billing SET usage = NULL, request = ? WHERE request_id = ?",
+                     (json.dumps(json.loads(request)[:9]), requests["older"]))
 
     assert budget.read_accounting(path, ["zero"]).settled_usage == TokenUsage(0, 0)
     assert budget.read_accounting(path, ["unmetered"]).settled_usage is None
@@ -68,7 +70,20 @@ def test_model_accounting_preserves_known_zero_and_indicates_missing_usage(tmp_p
     accounting = budget.read_accounting(path, ops)
     assert accounting.settled_usage == TokenUsage(8, 2, 1, 2)
     assert accounting.incomplete_usage_operations == 3
+    assert accounting.bills_by_operation == {
+        "zero": (ModelBill("fixture", 0, None),), "metered": (ModelBill("fixture", 10, None),),
+        "older": (ModelBill("fixture", 5, None),), "uncertain": (ModelBill("fixture", None, 25),), "unmetered": (),
+    }
     assert budget.read_charges(path, ops) == (15, "USD", 1)
+
+    released = json.dumps(["metered", 2])
+    budget.reserve(released, spec("released"), TokenUsage(20, 5))
+    budget.release(released)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE model_billing SET request = 'null' WHERE request_id = ?", (requests["metered"],))
+    metered = budget.read_accounting(path, ["metered"])
+    assert metered.bills_by_operation == {"metered": (ModelBill(None, 10, None),)}
+    assert (metered.settled_cost, metered.unresolved_bills) == (10, 0)
 
 
 def test_budget_reservation_is_atomic_durable_and_day_month_follow_billing_timezone(tmp_path):

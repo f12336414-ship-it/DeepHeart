@@ -6,11 +6,12 @@ import logging
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 from filelock import FileLock, Timeout
 
 from .memory import MemoryPrincipal
+from .model_router import ModelAccounting
 from .runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
 from .skill_catalog import reusable_skill_id
 from .store import _json, _SQLite
@@ -30,7 +31,18 @@ CREATE INDEX IF NOT EXISTS performance_for_version ON relay_performance (role, s
 CREATE TABLE IF NOT EXISTS reflection_sweep (id INTEGER PRIMARY KEY CHECK(id = 1), cursor TEXT NOT NULL);
 """
 _FINAL = {"succeeded", "partial", "failed"}
-_NEGATIVE = {"rejected", "tests_failed", "failure", "resource_limit"}
+_NEGATIVE = {"rejected", "tests_failed", "failure", "resource_limit", "failed"}
+_SUCCESSFUL_HOPS = {"candidate", "approved", "finish", "handoff", "forked", "succeeded"}
+
+
+class ModelPerformance(TypedDict):
+    model_id: str | None
+    settled_calls: int
+    unresolved_bills: int
+    settled_cost: int | None
+    unresolved_reserved_cost: int
+    successful_hops: int
+    failed_hops: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +65,9 @@ class PerformanceSample:
     settled_usage: dict[str, int] | None = None
     incomplete_usage_operations: int | None = None
     user_corrections: int | None = None
+    model_breakdown: list[ModelPerformance] | None = None
+    unattributed_model_hops: int | None = None
+    settled_cost_complete: bool | None = None
 
     @property
     def succeeded_for_role(self) -> bool:
@@ -77,12 +92,37 @@ class PerformanceStore:
                 """,
                 (sample.task_id, sample.role, sample.version, sample.space_id, _json(asdict(sample))),
             )
-            row = conn.execute("SELECT sample FROM relay_performance WHERE task_id = ? AND role = ? AND version = ?",
-                               (sample.task_id, sample.role, sample.version)).fetchone()
-            recorded = PerformanceSample(**json.loads(row["sample"]))
-            if recorded.space_id != sample.space_id:
-                raise ValueError("An existing performance receipt belongs to a different project")
-            return recorded
+            recorded = self._recorded(conn, sample)
+            if recorded is None:
+                raise RuntimeError("The performance receipt was not recorded")
+            return PerformanceSample(**recorded)
+
+    @staticmethod
+    def _recorded(conn, sample: PerformanceSample) -> dict | None:
+        row = conn.execute("SELECT sample FROM relay_performance WHERE task_id = ? AND role = ? AND version = ?",
+                           (sample.task_id, sample.role, sample.version)).fetchone()
+        if row is None:
+            return None
+        recorded = json.loads(row["sample"])
+        if recorded["space_id"] != sample.space_id:
+            raise ValueError("An existing performance receipt belongs to a different project")
+        return recorded
+
+    def enrich_legacy_models(self, sample: PerformanceSample) -> PerformanceSample | None:
+        """Add verified detail without changing a prior metric or its observation status."""
+        with self._db.write() as conn:
+            recorded = self._recorded(conn, sample)
+            if recorded is None:
+                return None
+            observed = asdict(sample)
+            if "model_breakdown" not in recorded and _json({key: observed[key] for key in recorded}) == _json(recorded):
+                recorded.update(model_breakdown=sample.model_breakdown,
+                                unattributed_model_hops=sample.unattributed_model_hops)
+                conn.execute(
+                    "UPDATE relay_performance SET sample = ? WHERE task_id = ? AND role = ? AND version = ?",
+                    (_json(recorded), sample.task_id, sample.role, sample.version),
+                )
+            return PerformanceSample(**recorded)
 
     def optimization_eligibility(self, sample: PerformanceSample) -> bool | None:
         """Return whether the receipt was recorded with optimization tracking, if it exists."""
@@ -187,11 +227,14 @@ def record_relay_result(
         outcomes = [outcome for outcome, _, _ in hops]
         operations = [operation for _, operation, _ in hops if operation is not None]
         accounting = extensions.model_accounting(operations)
+        breakdown, unattributed_models = _model_breakdown(accounting, hops)
+        unattributed_hops = unattributed.get((role, version), 0)
+        complete_cost = _settled_cost_complete(accounting, hops, unattributed_hops)
         usage = None
         if accounting.settled_usage is not None:
             usage = asdict(accounting.settled_usage)
             usage["total_tokens"] = accounting.settled_usage.input_tokens + accounting.settled_usage.output_tokens
-        failures = sum(outcome in _NEGATIVE or outcome == "failed" for outcome in outcomes)
+        failures = sum(outcome in _NEGATIVE for outcome in outcomes)
         role_succeeded = failures == 0 if any(outcome in {"forked", "succeeded", "failed"} for outcome in outcomes) else None
         corrections = [count for _, _, count in hops if count is not None]
         sample = PerformanceSample(
@@ -199,11 +242,19 @@ def record_relay_result(
             hops=len(hops), reworks=max(0, len(hops) - 1) if role == "coder" else failures,
             test_returncode=report.get("last_test_returncode") if role in {"coder", "reviewer"} else None,
             review_approved="approved" in outcomes, settled_cost=accounting.settled_cost, currency=accounting.currency,
-            unresolved_bills=accounting.unresolved_bills, failed_hops=failures, unattributed_hops=unattributed.get((role, version), 0),
+            unresolved_bills=accounting.unresolved_bills, failed_hops=failures, unattributed_hops=unattributed_hops,
             role_succeeded=role_succeeded, settled_usage=usage, incomplete_usage_operations=accounting.incomplete_usage_operations,
             user_corrections=sum(corrections) if len(corrections) == len(hops) else None,
+            model_breakdown=breakdown, unattributed_model_hops=unattributed_models,
+            settled_cost_complete=complete_cost,
         )
-        sample = store.record(sample)
+        recorded = store.record(sample)
+        if (complete_cost is True and recorded.model_breakdown is None and breakdown
+                and all(entry["model_id"] is not None for entry in breakdown)):
+            enrich = getattr(store, "enrich_legacy_models", None)
+            if callable(enrich):
+                recorded = enrich(sample) or recorded
+        sample = recorded
         output.append(sample)
         if reusable_skill_id(role):
             continue
@@ -212,11 +263,78 @@ def record_relay_result(
         source = f"checkpoint:{task}:{role}:v{version}"
         # Operational measurements stay bot-private; raw task and tool text is excluded.
         evidence = asdict(sample)
+        del evidence["model_breakdown"], evidence["unattributed_model_hops"], evidence["settled_cost_complete"]
         for field in ("settled_usage", "incomplete_usage_operations", "user_corrections"):
             if evidence[field] is None:
                 del evidence[field]
         memory.record_runtime_evidence(principal, key, _json(evidence), source_ref=source)
     return output
+
+
+def _settled_cost_complete(
+    accounting: ModelAccounting, hops: list[tuple[str, str | None, int | None]], unattributed_hops: int,
+) -> bool | None:
+    bills_by_operation = getattr(accounting, "bills_by_operation", None)
+    if bills_by_operation is None:
+        return None
+    if unattributed_hops or accounting.unresolved_bills or accounting.settled_cost is None or not accounting.currency:
+        return False
+    operations = [operation for outcome, operation, _ in hops if outcome != "steered"]
+    if not operations or None in operations or len(set(operations)) != len(operations):
+        return False
+    total = 0
+    for operation in operations:
+        bills = bills_by_operation.get(operation, ())
+        if not bills:
+            return False
+        for bill in bills:
+            cost = bill.settled_cost
+            if type(cost) is not int or cost < 0 or bill.unresolved_reserved_cost is not None:
+                return False
+            total += cost
+    return total == accounting.settled_cost
+
+
+def _model_breakdown(
+    accounting: ModelAccounting, hops: list[tuple[str, str | None, int | None]],
+) -> tuple[list[ModelPerformance] | None, int | None]:
+    bills_by_operation = getattr(accounting, "bills_by_operation", None)
+    if bills_by_operation is None:
+        return None, None
+    by_model: dict[str | None, ModelPerformance] = {}
+    unattributed = 0
+    for outcome, operation, _ in hops:
+        if outcome == "steered":
+            continue
+        bills = bills_by_operation.get(operation, ()) if operation is not None else ()
+        for bill in bills:
+            summary = by_model.setdefault(bill.model_id, ModelPerformance(
+                model_id=bill.model_id, settled_calls=0, unresolved_bills=0, settled_cost=None,
+                unresolved_reserved_cost=0, successful_hops=0, failed_hops=0,
+            ))
+            if bill.unresolved_reserved_cost is not None:
+                summary["unresolved_bills"] += 1
+                summary["unresolved_reserved_cost"] += bill.unresolved_reserved_cost
+            else:
+                summary["settled_calls"] += 1
+                if bill.settled_cost is not None:
+                    summary["settled_cost"] = (summary["settled_cost"] or 0) + bill.settled_cost
+
+        failed = outcome in _NEGATIVE
+        if not failed and outcome not in _SUCCESSFUL_HOPS:
+            continue
+        models = {bill.model_id for bill in bills}
+        if len(models) == 1 and bills[0].model_id is not None and any(bill.settled_cost is not None for bill in bills):
+            by_model[bills[0].model_id]["failed_hops" if failed else "successful_hops"] += 1
+        else:
+            unattributed += 1
+
+    costs = [entry["settled_cost"] for entry in by_model.values() if entry["settled_cost"] is not None]
+    if ((sum(costs) if costs else None) != accounting.settled_cost
+            or sum(entry["unresolved_bills"] for entry in by_model.values()) != accounting.unresolved_bills):
+        return None, None
+    breakdown = [by_model[key] for key in sorted(by_model, key=lambda key: (key is None, key or ""))]
+    return breakdown, unattributed
 
 
 def observe_relay_result(

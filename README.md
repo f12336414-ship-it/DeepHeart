@@ -119,6 +119,8 @@ uv run fastbot batch-status reports
 
 后台复盘按角色和版本记录费用、已结算 Token 及用户纠偏次数，可用 `fastbot bot reflect <任务 ID>` 查看。`settled_usage` 汇总已结算的输入和输出，缓存读写计入输入。`incomplete_usage_operations` 标出缺少完整 Token 回执的操作数。纠偏增量记在首次采用该版本的棒上，并行子路沿用父棒版本。旧检查点缺少依据时，未知字段显示 `null`，无法归属的分路单独计数。
 
+`model_breakdown` 按账单上的模型 ID 列出已结算调用次数、实际费用和未结预留。费用单位为账单币种的百万分之一。一次接力用到多个模型时，各模型分别记账，该棒的结果计入 `unattributed_model_hops`。灰度评估只有在两组样本都具备完整费用证据且币种一致时才比较平均费用，缺账时仍可按成功率和返工率判断。对旧任务再次运行 `bot reflect` 可补全能与原回执核对的模型明细。
+
 可通过 `FASTBOT_SKILL_CATALOG` 指定操作者签核的文档技能目录清单。JSON 顶层字段为 `local` 和 `sources`，每个条目填写绝对路径 `root`、来源标识 `source` 和按技能名索引的 `approvals`。每份签核填写 `sha256`、`description`、空权限列表 `permissions`、`reviewer` 和 `approval_ref`。每个技能目录提供一份已审核的 `SKILL.md`。缺岗时查找活跃或可复活的只读角色，再按顺序验证本地和可信镜像技能。
 
 新技能须通过一次性 Linux 隔离探针，由官方 SkillsMiddleware 发现并读取签核的文档。探针只用固定响应，无模型服务和外连，也不给文件写入工具。`/usr/bin/python3` 须与 FastBot 使用同一 Python 主、次版本。Windows 或缺少非特权 bubblewrap、用户 cgroup 的 Docker 环境会跳过新技能并回到已有授权角色。已绑定的技能保留原文和摘要，供任务恢复。

@@ -162,6 +162,8 @@ def test_cli_coding_and_reflection_use_external_runtime_ledgers(tmp_path, repo, 
         ("coder", 5), ("reviewer", 5),
     ]
     assert [sample["settled_usage"]["total_tokens"] for sample in reflection["result"]["samples"]] == [5, 5]
+    assert [[(row["model_id"], row["settled_cost"]) for row in sample["model_breakdown"]]
+            for sample in reflection["result"]["samples"]] == [[("coding-fixture", 5)], [("review-fixture", 5)]]
     for filename in ("models.sqlite", "optimization.sqlite", "reflection.sqlite"):
         assert (ledger / filename).is_file()
         assert not tuple(state.glob(filename + "*"))
@@ -178,6 +180,7 @@ def test_legacy_external_charge_reader_keeps_authority_without_assuming_usage(tm
     accounting = extensions.model_accounting(["external-op"])
     assert (accounting.settled_cost, accounting.currency, accounting.unresolved_bills) == (21, "CNY", 1)
     assert accounting.settled_usage is None and accounting.incomplete_usage_operations is None
+    assert accounting.bills_by_operation is None
 
 
 def test_assistance_worker_uses_external_skill_binding(tmp_path, capsys):

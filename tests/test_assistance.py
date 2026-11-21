@@ -611,10 +611,11 @@ def test_native_fork_correlates_lane_outcomes_and_preserves_partial_success(tmp_
     assert RelayEngine(state).status("fork") == result
 
 
-def test_queued_fork_reflection_attributes_usage_failure_and_steering_once(tmp_path, repo, monkeypatch):
-    from dataclasses import asdict
+def test_queued_fork_reflection_attributes_usage_failure_and_steering_once(tmp_path, repo, monkeypatch, capsys):
+    from dataclasses import asdict, replace
 
     from fastbot.channels import LocalChannels
+    from fastbot.cli import main
     from fastbot.model_router import TokenUsage
     from fastbot.performance import PerformanceStore, record_relay_result
     from fastbot.registry import BotCard, BotRegistry
@@ -627,10 +628,10 @@ def test_queued_fork_reflection_attributes_usage_failure_and_steering_once(tmp_p
     registry.register(BotCard("right", "Right", "Second read-only branch", "Analyze evidence", version=5))
     config = tmp_path / "catalog.json"
     config.write_text(json.dumps({"billing": {}, "models": [{
-        "id": "fixture", "name": "fixture", "provider": "fixture", "protocol": "internal", "tier": "fast",
+        "id": model, "name": model, "provider": "fixture", "protocol": "internal", "tier": "fast",
         "capabilities": ["tools"], "context_tokens": 100, "max_output_tokens": 20,
-        "input_per_million": "1", "output_per_million": "1",
-    }]}), encoding="utf-8")
+        "input_per_million": "1", "output_per_million": "1", "priority": priority,
+    } for priority, model in enumerate(("fixture", "alternate"))]}), encoding="utf-8")
     monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(config))
     channels = LocalChannels(state)
     task_id = "fork-metered"
@@ -650,6 +651,9 @@ def test_queued_fork_reflection_attributes_usage_failure_and_steering_once(tmp_p
             response = call("handoff_bot", "delegate", to_bot_id="coordinator", goal="Coordinate analysis",
                             summary="Pass along the evidence", artifact_ids=[])
         elif routing.role == "coordinator":
+            alternate = router.prepare(replace(routing, explicit_model="alternate"), protocol="internal")
+            _, receipt = alternate.reserve(2, b"{}", path="/v1/responses")
+            router.budget.settle(receipt.id, TokenUsage(8, 2, cached_tokens=1, cache_write_tokens=2))
             response = call("fork_bots", "fork", summary="Split the two parts", branches=[
                 {"to_bot_id": "left", "goal": "First part", "artifact_ids": []},
                 {"to_bot_id": "right", "goal": "Second part", "artifact_ids": []},
@@ -680,16 +684,31 @@ def test_queued_fork_reflection_attributes_usage_failure_and_steering_once(tmp_p
     samples = record_relay_result(state, result)
     assert [(sample.role, sample.version, sample.hops, sample.failed_hops, sample.settled_cost, sample.unresolved_bills)
             for sample in samples] == [
-        ("analyst", 1, 1, 0, 10, 0), ("coordinator", 3, 1, 0, 10, 0),
+        ("analyst", 1, 1, 0, 10, 0), ("coordinator", 3, 1, 0, 20, 0),
         ("left", 2, 1, 0, 10, 0), ("right", 5, 1, 1, None, 1),
     ]
     assert reflected.result["samples"] == [asdict(sample) for sample in samples]
     expected_usage = {"input_tokens": 8, "output_tokens": 2, "cached_tokens": 1, "cache_write_tokens": 2, "total_tokens": 10}
-    assert [sample.settled_usage for sample in samples] == [expected_usage] * 3 + [None]
+    double_usage = {key: 2 * value for key, value in expected_usage.items()}
+    assert [sample.settled_usage for sample in samples] == [expected_usage, double_usage, expected_usage, None]
     assert [sample.incomplete_usage_operations for sample in samples] == [0, 0, 0, 1]
     assert [sample.user_corrections for sample in samples] == [0, 1, 0, 0]
     assert [sample.succeeded_for_role for sample in samples] == [False, True, True, False]
     assert not any(sample.task_succeeded for sample in samples)
+    assert [sample.unattributed_model_hops for sample in samples] == [0, 1, 0, 1]
+    assert [[(item["model_id"], item["settled_calls"], item["settled_cost"], item["unresolved_bills"],
+              item["unresolved_reserved_cost"], item["successful_hops"], item["failed_hops"])
+             for item in sample.model_breakdown] for sample in samples] == [
+        [("fixture", 1, 10, 0, 0, 1, 0)],
+        [("alternate", 1, 10, 0, 0, 0, 0), ("fixture", 1, 10, 0, 0, 0, 0)],
+        [("fixture", 1, 10, 0, 0, 1, 0)],
+        [("fixture", 0, None, 1, 120, 0, 0)],
+    ]
+    capsys.readouterr()
+    assert main(["--state-dir", str(state), "bot", "reflect", task_id]) == 0
+    assert json.loads(capsys.readouterr().out) == reflected.result
+    (private,) = MemoryStore(state / "memory.sqlite").recent(MemoryPrincipal(thread, "coordinator", result["space_id"]))
+    assert len(private["text"]) < 4000 and "model_breakdown" not in json.loads(private["text"])
     assert channels.submit_readonly("Analyze two parts", task_id=task_id, memory_repo=repo) == completed
     assert record_relay_result(state, RelayEngine(state).status(thread)) == samples
     performance = PerformanceStore(state / "reflection.sqlite")
