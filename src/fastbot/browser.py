@@ -21,7 +21,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler
-from importlib.resources import as_file, files
+from importlib.resources import files
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -55,6 +55,7 @@ _MAX_BODY = 4 * 1024**2
 _RESPONSE_HEADERS = {"content-type", "content-encoding", "content-security-policy", "location", "set-cookie"}
 _TERMINAL_BROWSER_STATES = frozenset({"complete", "failed", "canceled", "expired"})
 DEEPSEEK_RESEARCH_URL = "https://chat.deepseek.com/"
+_CSDN_RUN_SECONDS = 40
 AUTHENTICATION_REQUIRED = "authentication_required"
 _LEGACY_AUTHENTICATION = "authentication or verification"
 _AUTHENTICATION_NOTICE = (
@@ -84,7 +85,9 @@ def browser_path(executable: Path | None) -> Path:
     return executable
 
 
-def search_csdn(query: str, executable: Path | None) -> dict:
+def search_csdn(state_dir: Path, query: str, executable: Path | None) -> dict:
+    from .attended_runtime import AttendedRuntime, launch_browser_process
+
     query = query.strip()
     if not 1 <= len(query) <= 256 or any(ord(character) < 32 for character in query):
         raise ValueError("Use a single CSDN search query of 1–256 characters")
@@ -92,19 +95,43 @@ def search_csdn(query: str, executable: Path | None) -> dict:
     if node is None:
         raise ValueError("CSDN search requires Node.js on PATH")
     package = playwright_package(Path(os.getenv("FASTBOT_PLAYWRIGHT_DIR", "/opt/fastbot/playwright-core")))
-    config = _json({"query": query, "browser": str(browser_path(executable)), "driver": str(package)})
-    try:
-        with as_file(files("fastbot").joinpath("csdn_search.cjs")) as script:
-            completed = subprocess.run([node, str(script)], input=config, capture_output=True, encoding="utf-8",
-                                       timeout=40, check=False)
-    except subprocess.TimeoutExpired:
-        return {"status": "expired", "query": query, "error": "CSDN search timed out"}
-    try:
-        result = json.loads(completed.stdout)
-    except ValueError:
-        raise ToolExecutionError("Playwright did not return a CSDN search result") from None
-    if completed.returncode != 0 or not isinstance(result, dict) or result.get("query") != query:
-        raise ToolExecutionError("Playwright did not return a CSDN search result")
+    executable = browser_path(executable)
+
+    def prepare(runtime: AttendedRuntime) -> tuple[list[str], Path]:
+        root = runtime.directory
+        script = root / "csdn_search.cjs"
+        script.write_bytes(files("fastbot").joinpath(script.name).read_bytes())
+        config = root / "launch.json"
+        artifacts = root / "artifacts"
+        artifacts.mkdir()
+        config.write_text(_json({
+            "query": query, "browser": str(executable), "driver": str(package), "profile": str(root / "profile"),
+            "artifacts": str(artifacts), "stop": str(runtime.stop_request),
+        }), encoding="utf-8")
+        return [node, str(script), str(config)], config
+
+    expires_at = time.time() + _CSDN_RUN_SECONDS
+    deadline = time.monotonic() + _CSDN_RUN_SECONDS
+    expired = {"status": "expired", "query": query, "error": "CSDN search timed out"}
+    pending = []
+    with launch_browser_process(state_dir, expires_at, pending.append, prepare, graceful=True,
+                                stop_with_controller=True, stdout=subprocess.PIPE) as (process, _):
+        try:
+            output, _ = process.communicate(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            result = expired
+        else:
+            try:
+                result = json.loads(output)
+            except ValueError:
+                result = None
+            if time.monotonic() >= deadline:
+                result = expired
+            elif process.returncode != 0 or not isinstance(result, dict) or result.get("query") != query:
+                result = {"status": "unavailable", "query": query,
+                          "error": "The CSDN browser driver exited without a result"}
+    if pending:
+        result["cleanup_pending"] = str(pending[0])
     return result
 
 
@@ -830,7 +857,7 @@ def _fields(values: list[str]) -> dict[str, str]:
 
 def run(args: argparse.Namespace, state_dir: Path) -> int:
     if args.web_command == "search-csdn":
-        result = search_csdn(args.query, args.browser_executable)
+        result = search_csdn(state_dir, args.query, args.browser_executable)
         print(json.dumps(result), flush=True)
         return int(result["status"] != "completed")
     service = BrowserService.from_environment(state_dir)

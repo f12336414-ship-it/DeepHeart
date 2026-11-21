@@ -1,4 +1,4 @@
-"""Ownership and process lifetime for FastBot's temporary interactive browsers."""
+"""Ownership and process lifetime for FastBot's temporary browsers."""
 
 from __future__ import annotations
 
@@ -134,6 +134,15 @@ class AttendedRuntime:
         finally:
             self._release_lock(name, lock)
 
+    def controller_active(self) -> bool:
+        with _registry_lock(self.state):
+            try:
+                lock = self._take_lock("controller")
+            except Timeout:
+                return True
+            lock.release()
+            return False
+
     def remove_closed(self, *, now: float | None = None) -> bool:
         """Called under the controller lock. Keep proof outside the deleted tree for retries."""
         with self.guard("process"):
@@ -191,9 +200,54 @@ def collect_attended_runtime(state: Path, *, now: float) -> int:
     return removed
 
 
-def browser_supervisor_command(runtime: AttendedRuntime, command: list[str], *, graceful: bool = False) -> list[str]:
+def browser_supervisor_command(runtime: AttendedRuntime, command: list[str], *, graceful: bool = False,
+                               stop_with_controller: bool = False) -> list[str]:
+    options = ["--graceful"] if graceful else []
+    if stop_with_controller:
+        options.append("--stop-with-controller")
     return [sys.executable, "-I", "-m", "fastbot.attended_runtime", str(runtime.state), runtime.identifier,
-            *(["--graceful"] if graceful else []), *command]
+            *options, *command]
+
+
+@contextmanager
+def launch_browser_process(state_dir: Path, expires_at: float, on_cleanup_pending: Callable[[Path], None],
+                           prepare: Callable[[AttendedRuntime], tuple[list[str], Path]], *, graceful: bool = False,
+                           stop_with_controller: bool = False, stdout: int = subprocess.DEVNULL):
+    with attended_runtime(state_dir, expires_at) as runtime:
+        root = runtime.directory
+        try:
+            command, config = prepare(runtime)
+            runtime.write_lease(expires_at, "launching")
+            try:
+                process = subprocess.Popen(
+                    browser_supervisor_command(runtime, command, graceful=graceful,
+                                               stop_with_controller=stop_with_controller),
+                    stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.DEVNULL,
+                    start_new_session=os.name == "posix",
+                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+                )
+            except OSError:
+                runtime.write_lease(expires_at, "closed")
+                raise
+            try:
+                yield process, config
+            finally:
+                with suppress(PermissionError):
+                    config.unlink(missing_ok=True)
+                if process.poll() is None:
+                    with suppress(OSError, subprocess.TimeoutExpired):
+                        runtime.stop_request.touch()
+                        process.wait(timeout=BROWSER_STOP_GRACE + 1 + (_DRIVER_CLOSE_SECONDS if graceful else 0))
+        finally:
+            # Files may remain briefly locked after the process tree has stopped.
+            for _ in range(15):
+                with suppress(OSError, Timeout, ValueError):
+                    runtime.remove_closed()
+                if not os.path.lexists(root):
+                    break
+                time.sleep(0.2)
+            else:
+                on_cleanup_pending(root)
 
 
 def _linux_children() -> Callable[[], None]:
@@ -252,12 +306,20 @@ def _windows_children() -> Callable[[], None]:
     return wait
 
 
-def _supervise(runtime: AttendedRuntime, command: list[str], *, graceful: bool = False) -> int:
+def _supervise(runtime: AttendedRuntime, command: list[str], *, graceful: bool = False,
+               stop_with_controller: bool = False) -> int:
     with runtime.guard("process"):
         lease = runtime.lease()
         if lease["phase"] != "launching" or not _owned_directory(runtime.state, runtime.directory):
             return 1
-        if runtime.stop_request.exists():
+        expires = time.monotonic() + max(0, lease["expires_at"] - time.time())
+
+        def should_stop() -> bool:
+            return runtime.stop_request.exists() or (
+                stop_with_controller and (time.monotonic() >= expires or not runtime.controller_active())
+            )
+
+        if should_stop():
             runtime.write_lease(lease["expires_at"], "closed")
             return 0
         wait_for_children = None
@@ -266,6 +328,9 @@ def _supervise(runtime: AttendedRuntime, command: list[str], *, graceful: bool =
                 wait_for_children = _linux_children()
             elif sys.platform == "win32":
                 wait_for_children = _windows_children()
+        if stop_with_controller and wait_for_children is None:
+            runtime.write_lease(lease["expires_at"], "closed")
+            return 1
         try:
             browser = subprocess.Popen(command, stdin=subprocess.DEVNULL)
         except OSError:
@@ -273,10 +338,12 @@ def _supervise(runtime: AttendedRuntime, command: list[str], *, graceful: bool =
             raise
         stop_deadline = stop_requested = None
         while browser.poll() is None:
-            if stop_deadline is None and runtime.stop_request.exists():
+            if stop_deadline is None and should_stop():
                 now = time.monotonic()
                 if stop_requested is None:
                     stop_requested = now
+                    if stop_with_controller:
+                        runtime.stop_request.touch(exist_ok=True)
                 if not graceful or now >= stop_requested + _DRIVER_CLOSE_SECONDS:
                     with suppress(ProcessLookupError):
                         browser.terminate()
@@ -295,9 +362,17 @@ def _supervise(runtime: AttendedRuntime, command: list[str], *, graceful: bool =
 
 if __name__ == "__main__":
     state, identifier, *browser_args = sys.argv[1:]
-    graceful = bool(browser_args and browser_args[0] == "--graceful")
-    if graceful:
-        browser_args.pop(0)
+    options = set()
+    while browser_args and browser_args[0] in {"--graceful", "--stop-with-controller"}:
+        options.add(browser_args.pop(0))
     if not _ID.fullmatch(identifier) or not browser_args:
         raise SystemExit(1)
-    raise SystemExit(_supervise(AttendedRuntime(Path(state), identifier), browser_args, graceful=graceful))
+    runtime = AttendedRuntime(Path(state), identifier)
+    stop_with_controller = "--stop-with-controller" in options
+    try:
+        code = _supervise(runtime, browser_args, graceful="--graceful" in options, stop_with_controller=stop_with_controller)
+    finally:
+        if stop_with_controller:
+            with suppress(OSError, Timeout, ValueError), runtime.guard("controller"):
+                runtime.remove_closed()
+    raise SystemExit(code)

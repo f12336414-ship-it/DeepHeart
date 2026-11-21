@@ -4,6 +4,14 @@
 
 2026-11-21，在 Windows 通过 `fastbot web search-csdn "Playwright 自动化测试"` 启动无头 Chrome。FastBot 在 CSDN 官方搜索框中输入关键词并提交，从返回的结果页读到[Playwright自动化测试：对话框处理与元素定位实战](https://blog.csdn.net/qq_61701511/article/details/163730915)。详情页访问受限，CLI 将标题来源标记为 `search_result`，将详情页状态标记为 `blocked`。此次搜索无需登录。
 
+用 WSL 上的真实 Chromium 同时搜索两张本地测试页。旧版在 CLI 被强制结束后仍提交了搜索，单独强制结束 Node 驱动则留下一个临时浏览器配置目录。新版在相同条件下均未继续提交，两次各跟踪到 15 个进程，结束时均无存活的测试子进程或遗留配置目录。并行的另一项搜索两次均正常返回标题。随后在 Windows 用新版复测上面的 CSDN 搜索，得到同一标题。
+
+若监管进程本身退出，FastBot 无法确认全部子进程已停止。这种情况下，仍在运行的 CLI 通过 `cleanup_pending` 返回目录路径，回收程序保留该目录。
+
+## 浏览器队列服务重启
+
+在 WSL 的临时 systemd 用户服务中，浏览器 worker 开始读取本机测试页后被强制结束。systemd 自动重启服务一次，主进程 ID 已更换。同一队列任务恢复为暂停，浏览器状态为 `interrupted`。在使用 `browser-continue --skip-interaction` 按版本恢复前，测试页只收到最初的一次 GET；恢复后再收到一次 GET，全程没有 POST。移交给分析池的文本工件包含该测试页的唯一标记。
+
 ## DeepSeek 聊天改用 Playwright
 
 Windows 真人测试中，第一版 Playwright 驱动进入聊天页后一直等待，任务没有取得发送许可。对照 DeepSeek 公开前端组件后确认，`name="user query"` 用于编辑历史消息。主输入框使用 `name="search"`，中文占位文字末尾还有空格。该次任务随后取消，队列未记录发送尝试。

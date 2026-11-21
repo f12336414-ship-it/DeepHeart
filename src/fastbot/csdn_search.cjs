@@ -1,11 +1,13 @@
 const fs = require('node:fs');
 const { setTimeout: delay } = require('node:timers/promises');
 
-const config = JSON.parse(fs.readFileSync(0, 'utf8'));
+const config = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const { chromium } = require(config.driver);
 const searchOrigin = 'https://so.csdn.net';
 const deadline = Date.now() + 32000;
 const budget = (limit = 8000) => Math.max(1, Math.min(limit, deadline - Date.now()));
+const stopRequested = () => fs.existsSync(config.stop);
+const stopped = { status: 'interrupted', error: 'The temporary CSDN browser stopped' };
 
 function articleAddress(value) {
   if (typeof value !== 'string' || !value.startsWith('https://')) return null;
@@ -28,7 +30,7 @@ async function verificationRequired(page) {
 
 async function findArticle(context) {
   const end = Date.now() + budget(10000);
-  while (Date.now() < end) {
+  while (!stopRequested() && Date.now() < end) {
     for (const page of context.pages()) {
       if (await verificationRequired(page)) return { status: 'verification_required' };
       const url = new URL(page.url());
@@ -43,7 +45,7 @@ async function findArticle(context) {
     }
     await delay(200);
   }
-  return { status: 'no_results', error: 'CSDN returned no usable article result before the deadline' };
+  return stopRequested() ? stopped : { status: 'no_results', error: 'CSDN returned no usable article result before the deadline' };
 }
 
 async function openArticle(context, article) {
@@ -71,10 +73,19 @@ async function openArticle(context, article) {
 }
 
 async function search() {
-  const browser = await chromium.launch({ executablePath: config.browser, headless: true, chromiumSandbox: true, timeout: budget() });
+  if (stopRequested()) return stopped;
+  const context = await chromium.launchPersistentContext(config.profile, {
+    artifactsDir: config.artifacts, executablePath: config.browser, headless: true, chromiumSandbox: true,
+    acceptDownloads: false, timeout: budget(),
+  });
+  let closing;
+  const close = () => (closing ??= context.close());
+  const watchdog = setInterval(() => {
+    if (stopRequested()) close().catch(() => {});
+  }, 75);
   try {
-    const context = await browser.newContext({ acceptDownloads: false });
-    const page = await context.newPage();
+    if (stopRequested()) return stopped;
+    const page = context.pages()[0] || await context.newPage();
     const response = await page.goto(`${searchOrigin}/`, { waitUntil: 'domcontentloaded', timeout: budget() });
     const verification = { status: 'verification_required', error: 'CSDN requires verification' };
     if (await verificationRequired(page)) return verification;
@@ -83,17 +94,21 @@ async function search() {
     }
     const input = page.getByRole('searchbox');
     try {
+      if (stopRequested()) return stopped;
       await input.fill(config.query, { timeout: budget(4000) });
+      if (stopRequested()) return stopped;
       await input.press('Enter', { timeout: budget(4000) });
     } catch {
       if (await verificationRequired(page)) return verification;
       return { status: 'unavailable', error: 'The CSDN search input could not be submitted' };
     }
     const article = await findArticle(context);
+    if (stopRequested()) return stopped;
     if (article.status === 'verification_required') return verification;
     return article.href ? await openArticle(context, article) : article;
   } finally {
-    await browser.close();
+    clearInterval(watchdog);
+    await close();
   }
 }
 

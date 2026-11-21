@@ -8,17 +8,16 @@ import re
 import secrets
 import shutil
 import sqlite3
-import subprocess
 import time
 from collections.abc import Callable
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from importlib.resources import files
 from pathlib import Path
 
 from filelock import Timeout
 
-from .attended_runtime import BROWSER_STOP_GRACE, AttendedRuntime, attended_runtime, browser_supervisor_command
+from .attended_runtime import AttendedRuntime, launch_browser_process
 from .browser import DEEPSEEK_RESEARCH_URL, playwright_package
 from .engine import task_lock
 from .runtime_stores import RuntimeStoreProvider
@@ -62,7 +61,7 @@ def _launch_browser(state_dir: Path, executable: Path, pairing_code: str, expire
             f"--disable-extensions-except={extension}", "--no-first-run", "--no-default-browser-check", "about:blank",
         ], config
 
-    return _launch_process(state_dir, expires_at, on_cleanup_pending, prepare)
+    return launch_browser_process(state_dir, expires_at, on_cleanup_pending, prepare)
 
 
 def _launch_chat_browser(state_dir: Path, executable: Path, expires_at: float, control: dict,
@@ -83,48 +82,7 @@ def _launch_chat_browser(state_dir: Path, executable: Path, expires_at: float, c
         }), encoding="utf-8")
         return [node, str(script), str(config)], config
 
-    return _launch_process(state_dir, expires_at, on_cleanup_pending, prepare, graceful=True)
-
-
-@contextmanager
-def _launch_process(state_dir: Path, expires_at: float, on_cleanup_pending: Callable[[Path], None],
-                    prepare: Callable[[AttendedRuntime], tuple[list[str], Path]], *, graceful: bool = False):
-    with attended_runtime(state_dir, expires_at) as runtime:
-        root = runtime.directory
-        try:
-            command, config = prepare(runtime)
-            runtime.write_lease(expires_at, "launching")
-            supervisor = (browser_supervisor_command(runtime, command, graceful=True) if graceful
-                          else browser_supervisor_command(runtime, command))
-            try:
-                process = subprocess.Popen(
-                    supervisor,
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL, start_new_session=os.name == "posix",
-                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
-                )
-            except OSError:
-                runtime.write_lease(expires_at, "closed")
-                raise
-            try:
-                yield process, config
-            finally:
-                with suppress(PermissionError):
-                    config.unlink(missing_ok=True)
-                if process.poll() is None:
-                    with suppress(OSError, subprocess.TimeoutExpired):
-                        runtime.stop_request.touch()
-                        process.wait(timeout=BROWSER_STOP_GRACE + (3 if graceful else 1))
-        finally:
-            # Files may remain briefly locked after the process tree has stopped.
-            for _ in range(15):
-                with suppress(OSError, Timeout, ValueError):
-                    runtime.remove_closed()
-                if not os.path.lexists(root):
-                    break
-                time.sleep(0.2)
-            else:
-                on_cleanup_pending(root)
+    return launch_browser_process(state_dir, expires_at, on_cleanup_pending, prepare, graceful=True)
 
 
 class _Handoff:

@@ -175,7 +175,7 @@ def test_cli_open_bootstraps_and_reports_bound_sign_in(tmp_path, monkeypatch, ca
         return native_popen([*argv[:6], "node", str(fixture), str(extension),
                              "--login-only" if login_only else "--automatic"], **kwargs)
 
-    monkeypatch.setattr(attended.subprocess, "Popen", start_fixture)
+    monkeypatch.setattr(subprocess, "Popen", start_fixture)
     assert main([
         "--state-dir", str(state), "web", "handoff", "research", "--pause-version", str(paused.pause_version),
         "--timeout", "10", "--open", "--browser-executable", str(executable),

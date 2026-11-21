@@ -144,7 +144,7 @@ def test_launch_failure_releases_owned_empty_storage(tmp_path, monkeypatch):
     def fail(*args, **kwargs):
         raise OSError("failed to launch test process")
 
-    monkeypatch.setattr(attended.subprocess, "Popen", fail)
+    monkeypatch.setattr(subprocess, "Popen", fail)
     with pytest.raises(OSError, match="failed to launch test process"):
         with attended._launch_browser(state, Path(sys.executable), "test-only", 10, pytest.fail):
             pytest.fail("the simulated browser should not open")
@@ -168,14 +168,37 @@ def test_failed_initial_lease_does_not_leave_the_empty_runtime(tmp_path, monkeyp
 def test_browser_executable_failure_is_reported_and_collected(tmp_path, monkeypatch):
     state = (tmp_path / "state").resolve()
     supervisor_command = attended_runtime.browser_supervisor_command
-    monkeypatch.setattr(attended, "browser_supervisor_command", lambda runtime, _: supervisor_command(
-        runtime, [str(tmp_path / "missing-browser")],
+    monkeypatch.setattr(attended_runtime, "browser_supervisor_command", lambda runtime, _, **options: supervisor_command(
+        runtime, [str(tmp_path / "missing-browser")], **options,
     ))
     with attended._launch_browser(state, Path(sys.executable), "synthetic", 10, pytest.fail) as (process, config):
         root = config.parent.parent
         assert process.wait(timeout=10) != 0
     assert not root.exists()
     assert not list((state / "attended-browser-leases").glob("*/lease.json"))
+
+
+def test_lost_supervisor_leaves_unproved_browser_runtime_pending(tmp_path, monkeypatch):
+    state = (tmp_path / "state").resolve()
+    pending = []
+    monkeypatch.setattr(attended_runtime, "browser_supervisor_command", lambda *args, **kwargs: [
+        sys.executable, "-c", "import os; os._exit(81)",
+    ])
+
+    def prepare(runtime):
+        config = runtime.directory / "launch.json"
+        (runtime.directory / "profile").mkdir()
+        return [sys.executable], config
+
+    launch = attended_runtime.launch_browser_process(state, 10, pending.append, prepare, stop_with_controller=True)
+    with launch as (process, config):
+        assert process.wait(timeout=10) == 81
+        root = config.parent
+    assert pending == [root] and (root / "profile").is_dir()
+    identifier = root.name.removeprefix("attended-browser-")
+    assert AttendedRuntime(state, identifier).lease()["phase"] == "launching"
+    assert collect_runtime(state, now=11).attended_browser_dirs_removed == 0
+    assert (root / "profile").is_dir()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="SIGTERM may be ignored on Linux")
@@ -192,8 +215,8 @@ Path(sys.argv[1]).touch()
 time.sleep(12)
 """
     supervisor_command = attended_runtime.browser_supervisor_command
-    monkeypatch.setattr(attended, "browser_supervisor_command", lambda runtime, _: supervisor_command(
-        runtime, [sys.executable, "-c", fixture, str(runtime.directory / "ready")],
+    monkeypatch.setattr(attended_runtime, "browser_supervisor_command", lambda runtime, _, **options: supervisor_command(
+        runtime, [sys.executable, "-c", fixture, str(runtime.directory / "ready")], **options,
     ))
     with attended._launch_browser(state, Path(sys.executable), "synthetic", 10, pytest.fail) as (process, config):
         root = config.parent.parent
@@ -234,12 +257,12 @@ import os
 import sys
 import time
 from pathlib import Path
-from fastbot import attended
+from fastbot import attended, attended_runtime
 from fastbot.attended_runtime import browser_supervisor_command
 
 state, browser, release = map(Path, sys.argv[1:])
-attended.browser_supervisor_command = lambda runtime, _: browser_supervisor_command(
-    runtime, [sys.executable, str(browser), str(runtime.directory), str(release)],
+attended_runtime.browser_supervisor_command = lambda runtime, _, **options: browser_supervisor_command(
+    runtime, [sys.executable, str(browser), str(runtime.directory), str(release)], **options,
 )
 with attended._launch_browser(state, Path(sys.executable), 'synthetic', 10, lambda _: None) as (_, config):
     root = config.parent.parent
