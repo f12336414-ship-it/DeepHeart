@@ -7,6 +7,7 @@ import shutil
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from filelock import Timeout
@@ -20,7 +21,7 @@ from .engine import RelayEngine, RuntimeTaskReferences, assistant_graph_thread, 
 from .registry import BotUsage
 from .runtime_stores import CheckpointProvider, RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
 from .runner import coder_session_root, review_session_root
-from .scheduler import TaskQueue, TaskStatus
+from .scheduler import TaskEvent, TaskQueue, TaskStatus
 from .store import EffectStore
 from .worker import relay_thread
 
@@ -74,6 +75,7 @@ def _assistant_operations(effects: EffectStore, thread: str) -> list[tuple[str, 
 
 def _collect_assistant_checkpoints(
     state_dir: Path, thread: str, effects: EffectStore, operations: list[tuple[str, int, int]],
+    *, retain_receipts: bool = False,
 ) -> tuple[int, int]:
     checkpoints = assistant_checkpoint_root(state_dir, thread)
     base = checkpoints.parent
@@ -86,19 +88,24 @@ def _collect_assistant_checkpoints(
             candidates.setdefault(checkpoint.name, []).append((checkpoint, prefix))
     # Older snapshots used one flat directory per operation. Its key remains
     # recoverable from the task's trusted outer effect IDs.
+    known_keys = set()
     for operation_id, _, _ in operations:
         key = assistant_operation_key(operation_id)
+        known_keys.add(key)
         checkpoint = base / key
         if checkpoint.exists() or checkpoint.is_symlink():
             candidates.setdefault(key, []).append((checkpoint, f"fastbot-assistant/{key}/model/"))
     removed = 0
     compacted = 0
     for key, entries in candidates.items():
+        if retain_receipts and key not in known_keys:
+            continue
         if len(entries) != 1 or len(key) != 64 or any(char not in "0123456789abcdef" for char in key):
             continue
         checkpoint, prefix = entries[0]
         if checkpoint.is_dir() and _owned_dir(checkpoint.parent, checkpoint):
-            compacted += effects.compact_http_responses(prefix)
+            if not retain_receipts:
+                compacted += effects.compact_http_responses(prefix)
             shutil.rmtree(checkpoint)
             removed += 1
     if checkpoints.is_dir() and _owned_dir(base, checkpoints) and not any(checkpoints.iterdir()):
@@ -108,10 +115,12 @@ def _collect_assistant_checkpoints(
 
 def _collect_inner_agent_threads(
     provider: RuntimeStoreProvider, task: RuntimeTaskReferences, operations: list[tuple[str, int, int]],
+    *, include_forks: bool = True,
 ) -> int:
     legacy = not task.structured_agent_thread_ids
     threads = {assistant_graph_thread(task.thread_id, hop, lane, legacy=legacy) for _, hop, lane in operations}
-    threads.update(fork_graph_thread(task.thread_id, hop, legacy=legacy) for hop in task.fork_hops)
+    if include_forks:
+        threads.update(fork_graph_thread(task.thread_id, hop, legacy=legacy) for hop in task.fork_hops)
     # These legacy IDs were delimiter-based. Never delete an ID that could
     # name another task's fork or an assistant lane of a task named "fork:…".
     threads = {thread for thread in threads if not re.fullmatch(r"fork:(?:.*:)?[1-9][0-9]*:[1-4]", thread)}
@@ -130,6 +139,32 @@ def _collect_inner_agent_threads(
                 break
             removed += 1
     return removed
+
+
+def _settled_assistant_operations(
+    effects: EffectStore, thread: str, extensions: RuntimeStoreExtensions,
+) -> list[tuple[str, int, int]]:
+    operations = []
+    for operation in _assistant_operations(effects, thread):
+        operation_id = operation[0]
+        if effects.operation_status(operation_id) != "completed":
+            continue
+        key = assistant_operation_key(operation_id)
+        current = f"{assistant_task_prefix(thread)}{key}/"
+        legacy = f"fastbot-assistant/{key}/"
+        if effects.operations_count(current, status="pending") or effects.operations_count(legacy, status="pending"):
+            continue
+        operations.append(operation)
+    if not operations:
+        return []
+    accounting = extensions.model_accounting(operation[0] for operation in operations)
+    if not accounting.unresolved_bills:
+        return operations
+    if accounting.bills_by_operation is None:
+        return []
+    return [operation for operation in operations if operation[0] in accounting.bills_by_operation and not any(
+        bill.unresolved_reserved_cost is not None for bill in accounting.bills_by_operation[operation[0]]
+    )]
 
 
 def _collect_coding_sessions(state_dir: Path, thread: str, workspace: Path) -> int:
@@ -170,6 +205,48 @@ def _queue_status(queue: TaskQueue | None, task_id: str) -> TaskStatus | None:
         return task.status if task.task_id == task_id else None
     except KeyError:
         return None
+
+
+def _readonly_cancellation(queue: TaskQueue, task_id: str) -> TaskEvent | None:
+    lookup = getattr(queue, "readonly_cancellation", None)
+    events = getattr(queue, "events", None)
+    try:
+        if callable(lookup):
+            return lookup(task_id)
+        if not callable(events):
+            return None
+        owner = queue.get(task_id)
+    except KeyError:
+        return None
+    if (owner.task_id != task_id or owner.status != "cancelled" or not isinstance(owner.payload, dict)
+            or owner.payload.get("kind") != "assistance" or "browser_capture" in owner.payload):
+        return None
+    cursor = 0
+    while page := events(cursor, task_id=task_id):
+        for event in page:
+            if (event.task_id == task_id and event.kind == "status_changed" and isinstance(event.body, dict)
+                    and event.body.get("status") == "cancelled"):
+                return event
+        if page[-1].cursor <= cursor:
+            return None
+        cursor = page[-1].cursor
+    return None
+
+
+def _expired_readonly_cancellation(
+    queue: TaskQueue, task_id: str, refs: RuntimeTaskReferences, cutoff: float,
+) -> bool:
+    if refs.checkpoint_at is None or refs.checkpoint_at > cutoff or refs.workspace is not None:
+        return False
+    event = _readonly_cancellation(queue, task_id)
+    if (event is None or event.task_id != task_id or event.kind != "status_changed"
+            or not isinstance(event.body, dict) or event.body.get("status") != "cancelled"):
+        return False
+    try:
+        recorded_at = datetime.fromisoformat(event.recorded_at)
+        return recorded_at.tzinfo is not None and recorded_at.timestamp() <= cutoff
+    except (TypeError, ValueError, OverflowError, OSError):
+        return False
 
 
 def _has_active_tasks(queue: TaskQueue | None) -> bool:
@@ -271,7 +348,8 @@ def collect_runtime(
         refs = engine.runtime_task(thread)
         if refs is None:
             continue
-        if refs.resumable or (status is not None and status not in _FINAL):
+        cancelled_readonly = status == "cancelled" and refs.task_kind == "assistance"
+        if (refs.resumable and not cancelled_readonly) or (status is not None and status not in _FINAL):
             reserved.update(refs.roles)
             continue
         if task_id is not None and status is None:
@@ -279,15 +357,34 @@ def collect_runtime(
         try:
             with task_lock(state_dir, thread):
                 live_queue = current_queue()
-                if task_id is not None and _queue_status(live_queue, task_id) not in _FINAL:
+                status = _queue_status(live_queue, task_id) if task_id is not None else None
+                if task_id is not None and status not in _FINAL:
                     reserved.update(refs.roles)
                     continue
                 if _has_pending_publication(live_queue, thread):
                     reserved.update(refs.roles)
                     continue
                 latest = engine.runtime_task(thread)
-                if latest is None or latest.resumable:
-                    reserved.update(latest.roles if latest else refs.roles)
+                if latest is None:
+                    reserved.update(refs.roles)
+                    continue
+                if latest.resumable:
+                    if (status != "cancelled" or latest.task_kind != "assistance" or task_id is None
+                            or live_queue is None or not _expired_readonly_cancellation(live_queue, task_id, latest, cutoff)):
+                        reserved.update(latest.roles)
+                        continue
+                    # The queue closed the task between relay steps. Keep the outer checkpoint,
+                    # pinned skill bindings and receipts for inspecting any unresolved operation.
+                    if registry is not None:
+                        withdrawn += registry.purge_scoped_bots(thread)
+                    if effects is None:
+                        effects = provider.effects()
+                    operations = _settled_assistant_operations(effects, thread, extensions)
+                    checkpoint_count, _ = _collect_assistant_checkpoints(
+                        state_dir, thread, effects, operations, retain_receipts=True,
+                    )
+                    assistant_checkpoints += checkpoint_count
+                    inner_agent_threads += _collect_inner_agent_threads(provider, latest, operations, include_forks=False)
                     continue
                 target = latest.workspace
                 if target is not None and (not target.name.startswith("relay-") or not _owned_dir(state_dir / "workspaces", target)):

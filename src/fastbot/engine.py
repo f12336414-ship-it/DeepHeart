@@ -60,6 +60,7 @@ class RuntimeTaskReferences:
     checkpoint_id: str | None = None
     fork_hops: tuple[int, ...] = ()
     structured_agent_thread_ids: bool = False
+    task_kind: str | None = None
 
 _CODER = BotCard(
     bot_id="coder",
@@ -586,6 +587,7 @@ class RelayEngine:
             datetime.fromisoformat(snapshot.created_at).timestamp() if snapshot.created_at else None,
             snapshot.config["configurable"].get("checkpoint_id"), tuple(fork_hops),
             state.get("structured_agent_thread_ids") is True,
+            state.get("task_kind"),
         )
 
     def prune_terminal_history(self, task: RuntimeTaskReferences) -> bool:

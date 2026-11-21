@@ -914,6 +914,20 @@ class TaskQueue:
             raise KeyError(f"Unknown task: {task_id!r}")
         return row["status"]
 
+    def readonly_cancellation(self, task_id: str) -> TaskEvent | None:
+        """Read the final cancellation event for an ordinary read-only task."""
+        with self._db.connect() as conn:
+            row = conn.execute(
+                """SELECT e.* FROM tasks AS t JOIN task_events AS e USING (task_id)
+                   WHERE t.task_id = ? AND t.status = 'cancelled'
+                     AND json_extract(t.payload, '$.kind') = 'assistance'
+                     AND json_type(t.payload, '$.browser_capture') IS NULL
+                     AND e.kind = 'status_changed' AND json_extract(e.body, '$.status') = 'cancelled'
+                   ORDER BY e.cursor DESC LIMIT 1""",
+                (task_id,),
+            ).fetchone()
+            return _event(row) if row is not None else None
+
     def has_active_tasks(self) -> bool:
         with self._db.connect() as conn:
             return conn.execute(

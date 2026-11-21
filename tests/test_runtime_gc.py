@@ -4,6 +4,7 @@ import subprocess
 import sys
 import time
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -11,19 +12,152 @@ import pytest
 from fastbot.channels import LocalChannels
 from fastbot.assistant_runtime import AssistantJournal, assistant_checkpoint_root, assistant_operation_key
 from fastbot.engine import RelayEngine, RelayError, assistant_graph_thread, task_lock
+from fastbot.model_router import BudgetStore, ModelSpec, TokenUsage
 from fastbot.registry import BotCard, BotRegistry
 from fastbot.risk_policy import publication_approval
 from fastbot.runner import coder_session_root, review_session_root
 from fastbot import runtime_gc
 from fastbot.runtime_gc import collect_runtime
 from fastbot.runtime_stores import SQLiteCheckpointProvider, SQLiteRuntimeStores
-from fastbot.scheduler import TaskQueue
+from fastbot.scheduler import TaskConflict, TaskQueue
 from fastbot.store import ArtifactStore, EffectStore, IndeterminateEffect
 from fastbot.worker import CodingWorker, queue_for, relay_thread, submit_publication_approval
 from test_assistance import _Scripted, call
 from test_publication import remote
 from test_relay import FixtureRunner, _TEST
 from test_workspace import git, repo
+
+
+@pytest.mark.parametrize("legacy_store", [False, True])
+def test_cancelled_readonly_handoff_reclaims_temporary_runtime_after_queue_retention(tmp_path, monkeypatch, legacy_store):
+    monkeypatch.delenv("FASTBOT_MODEL_ROUTER_CONFIG", raising=False)
+    state = tmp_path / "state"
+    stores = SQLiteRuntimeStores(state)
+    if legacy_store:
+        queue = stores.queue()
+        legacy_queue = SimpleNamespace(get=queue.get, events=queue.events, list_tasks=queue.list_tasks)
+        monkeypatch.setattr(stores, "queue", lambda: legacy_queue)
+    channels = LocalChannels(state)
+    source = tmp_path / "notes.txt"
+    source.write_bytes(b"Approved fixture evidence")
+    task = channels.submit_readonly("Analyze the authorized notes", [source])
+    thread = relay_thread(task.task_id)
+    evidence, = task.payload["snapshot_ids"]
+    specialist = "aux-writer"
+    responses = [
+        call("spawn_bot", "spawn", bot_id=specialist, duty="Summarize notes", instructions="Read the notes"),
+        call("handoff_bot", "handoff", to_bot_id=specialist, goal="Summarize notes",
+             summary="Authorized source available", artifact_ids=[evidence]),
+    ]
+    worker = CodingWorker(state, "worker", lambda: pytest.fail("Unexpected coding runner"),
+                          lambda: _Scripted(responses=responses), pool="light")
+    registry = stores.registry()
+    advance = worker._advance
+
+    def cancel_between_hops(engine, queued_task, task_thread):
+        report = advance(engine, queued_task, task_thread)
+        assert report["status"] == "paused" and report["next_role"] == specialist
+        assert channels.cancel(task.task_id).status == "running"
+        assert not collect_runtime(state, retention_seconds=0, now=time.time() + 60,
+                                   stores=stores).ephemeral_bots_withdrawn
+        assert registry.get(specialist, task_id=thread).status == "active"
+        return report
+
+    monkeypatch.setattr(worker, "_advance", cancel_between_hops)
+    cancelled = worker.run_once()
+    assert cancelled.status == "cancelled" and cancelled.cancel_requested
+    assert worker.run_once() is None
+    events = channels.events(task_id=task.task_id)
+    terminal = events[-1]
+    assert terminal.kind == "status_changed" and terminal.body["status"] == "cancelled"
+    cancelled_at = datetime.fromisoformat(terminal.recorded_at).timestamp()
+    engine = RelayEngine(state, stores=stores)
+    role = registry.get(specialist, task_id=thread)
+    report = engine.status(thread)
+    refs = engine.runtime_task(thread)
+    assert refs.resumable and refs.checkpoint_at < cancelled_at and role.lifecycle == "ephemeral" and role.status == "active"
+    relay_config = {"configurable": {"thread_id": thread}}
+    agent_config = {"configurable": {"thread_id": assistant_graph_thread(thread, 1, 0)}}
+    with stores.checkpoints.relay() as saver:
+        history = tuple(saver.list(relay_config))
+        assert len(history) > 1
+    with stores.checkpoints.agents() as saver:
+        assert saver.get_tuple(agent_config) is not None
+
+    direct_thread = "direct-handoff"
+    direct = RelayEngine(state, assistant_model_factory=lambda: _Scripted(responses=responses))
+    assert direct.start_assistance("Analyze the same notes separately", [source], task_id=direct_thread,
+                                   hops=1)["status"] == "paused"
+    operation = json.dumps([thread, 1, "assistance"])
+    effects = stores.effects()
+    decision = effects.completed_result(operation)
+    checkpoint_root = assistant_checkpoint_root(state, thread)
+    cache = (checkpoint_root.parent if legacy_store else checkpoint_root) / assistant_operation_key(operation)
+    cache.mkdir(parents=True)
+    (cache / "graph.sqlite").write_bytes(b"isolated runtime cache")
+    journal = AssistantJournal(effects, state, thread, operation)
+    model_receipt = journal.prefix + "model/fixture"
+    response = {"status": 200, "body": "historical model response"}
+    effects.execute(model_receipt, {}, lambda _: response)
+    budget = BudgetStore(state / "models.sqlite")
+    model = ModelSpec("fixture", "fixture", "local", "internal", "workhorse", frozenset(), 100, 20, "1", "1")
+    request_id = json.dumps([operation, "fixture"])
+    budget.reserve(request_id, model, TokenUsage(10, 5))
+
+    retention = 60
+    early = collect_runtime(state, retention_seconds=retention,
+                            now=(refs.checkpoint_at + cancelled_at) / 2 + retention, stores=stores)
+    assert early.ephemeral_bots_withdrawn == early.agent_checkpoint_threads_removed == 0
+    assert registry.get(specialist, task_id=thread) == role
+    with stores.checkpoints.agents() as saver:
+        assert saver.get_tuple(agent_config) is not None
+
+    def collect_expired():
+        return collect_runtime(state, retention_seconds=retention, now=cancelled_at + retention + 1, stores=stores)
+
+    with task_lock(state, thread):
+        assert collect_expired().ephemeral_bots_withdrawn == 0
+    unpaid = collect_expired()
+    assert unpaid.ephemeral_bots_withdrawn == 1
+    assert unpaid.assistant_checkpoints_removed == unpaid.agent_checkpoint_threads_removed == 0
+    assert cache.is_dir() and effects.completed_result(model_receipt) == response
+    assert stores.model_accounting([operation]).unresolved_bills == 1
+    assert registry.get_version(specialist, role.version, task_id=thread) == replace(role, status="archived")
+    assert registry.usage(specialist, task_id=thread).cooling == "purged"
+
+    pending_receipt = journal.prefix + "tool/fixture"
+
+    def unknown(_):
+        raise IndeterminateEffect("External tool reply was lost")
+
+    with pytest.raises(IndeterminateEffect):
+        effects.execute(pending_receipt, {}, unknown)
+    budget.settle(request_id, TokenUsage(8, 2))
+    unresolved = collect_expired()
+    assert unresolved.assistant_checkpoints_removed == unresolved.agent_checkpoint_threads_removed == 0
+    assert cache.is_dir() and effects.operation_status(pending_receipt) == "pending"
+
+    effects.execute(pending_receipt, {}, unknown, reconcile=lambda _: {"confirmed": True})
+    expired = collect_expired()
+    assert expired.assistant_checkpoints_removed == expired.agent_checkpoint_threads_removed == 1
+    assert expired.assistant_model_bodies_compacted == expired.relay_histories_pruned == expired.artifacts_removed == 0
+    assert not cache.exists()
+    with stores.checkpoints.agents() as saver:
+        assert saver.get_tuple(agent_config) is None
+        assert saver.get_tuple({"configurable": {"thread_id": assistant_graph_thread(direct_thread, 1, 0)}}) is not None
+    with stores.checkpoints.relay() as saver:
+        assert tuple(saver.list(relay_config)) == history
+    assert registry.get(specialist, task_id=direct_thread).status == "active"
+    assert effects.completed_result(operation) == decision and effects.completed_result(model_receipt) == response
+    assert stores.model_accounting([operation]).settled_cost == 10
+    with pytest.raises(TaskConflict, match="no resumable pause"):
+        channels.resume(task.task_id)
+    assert channels.status(task.task_id) == cancelled
+    assert channels.events(task_id=task.task_id) == events
+    assert engine.status(thread) == report
+    assert stores.artifacts().read(thread, evidence).content == source.read_bytes()
+    repeated = collect_expired()
+    assert repeated.ephemeral_bots_withdrawn == repeated.assistant_checkpoints_removed == repeated.agent_checkpoint_threads_removed == 0
 
 
 def test_terminal_history_and_sessions_expire_without_losing_delivery_or_recovery(tmp_path, repo, remote, monkeypatch):
