@@ -24,7 +24,7 @@ from .registry import BotCard, BotRegistry, RegistryConflict
 from .memory import MemoryPrincipal, MemoryStore
 from .runner import _Endpoint, ToolBlockedError
 from .store import ArtifactLimit, ArtifactStore
-from .skill_catalog import READ_ONLY_FILESYSTEM, SKILL_ROOT, ReadOnlySkill, SkillCatalog, reusable_skill_id
+from .skill_catalog import READ_ONLY_FILESYSTEM, SKILL_ROOT, ReadOnlySkill, SkillCatalog, approved_skill_for
 
 _AUXILIARY = re.compile(r"aux-[a-z][a-z0-9-]{0,40}")
 _FORMAT_TOOLS = frozenset({"finish_task", "handoff_bot", "fork_bots"})
@@ -226,8 +226,13 @@ def assistant_tools(
     spawn_lock = Lock()
 
     def compatible(candidate: BotCard) -> bool:
-        return (candidate.bot_id not in {"coder", "reviewer"} and not candidate.tools and not candidate.permissions
-                and (not reusable_skill_id(candidate.bot_id) or (skill_catalog is not None and skill_catalog.accepts(candidate))))
+        if candidate.bot_id in {"coder", "reviewer"} or candidate.tools or candidate.permissions:
+            return False
+        try:
+            approved_skill_for(skill_catalog, registry, task_id, candidate)
+        except PermissionError:
+            return False
+        return True
 
     def validate_lane(task: AgentLane) -> None:
         target = registry.get(task.to_bot_id, task_id=task_id)

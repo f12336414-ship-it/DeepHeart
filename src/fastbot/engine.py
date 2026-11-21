@@ -37,8 +37,8 @@ from .risk_policy import ApprovalNeeded, publication_approval
 from .runner import ToolBlockedError, ToolRunner, configured_role_protocol
 from .runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
 from .scheduler import LeaseLost, Task, TaskControl, TaskLease
-from .skill_catalog import SkillCatalog, reusable_skill_id
-from .store import ArtifactLimit, ArtifactStore, ArtifactWriter, EffectNotStarted, EffectStore, IndeterminateEffect
+from .skill_catalog import SkillCatalog, approved_skill_for, reusable_skill_id
+from .store import ArtifactLimit, ArtifactStore, ArtifactWriter, EffectConflict, EffectNotStarted, EffectStore, IndeterminateEffect
 from .workspace import Workspace, WorkspaceError, WorkspaceLimitError, repository_root
 
 Role = str
@@ -808,11 +808,34 @@ class RelayEngine:
                 raise EffectNotStarted("The task's authorized document snapshot is unavailable") from exc
             except ToolBlockedError as exc:
                 raise EffectNotStarted(str(exc)) from exc
-        skill = self._skill_catalog.binding(task_id, card.bot_id)
-        if reusable_skill_id(card.bot_id) and not self._skill_catalog.accepts(card):
-            raise EffectNotStarted("The reusable documentation role has no matching operator-approved version")
+        request = {"prompt": prompt, "role": card.bot_id, "version": card.version}
+        if manifest_id:
+            request["document_manifest_id"] = manifest_id
+
+        def replay(expected: dict) -> AgentDecision:
+            def unavailable(_: str):
+                raise EffectNotStarted("The original assistance receipt is unavailable")
+
+            return AgentDecision.model_validate(self._effects.execute(operation, expected, unavailable))
+
+        try:
+            skill = approved_skill_for(self._skill_catalog, self._registry, task_id, card)
+        except PermissionError as exc:
+            status = self._effects.operation_status(operation)
+            if not reusable_skill_id(card.bot_id) and status in {"completed", "pending"}:
+                # Old unbound roles could finish without using a skill. Reuse only the exact journaled request.
+                return replay(request)
+            raise EffectNotStarted(str(exc)) from exc
         initial = {"messages": [{"role": "user", "content": prompt}]}
         if skill is not None:
+            with_skill = {**request, "skill_sha256": skill.sha256}
+            if not reusable_skill_id(card.bot_id) and self._effects.operation_status(operation) == "completed":
+                try:
+                    return replay(with_skill)
+                except EffectConflict:
+                    # A later binding cannot change what an already-completed earlier hop received.
+                    return replay(request)
+            request = with_skill
             initial.update(files=skill.input_files(), pinned_skills=[skill.name])
         tool_context = dict(
             card=card, task_id=task_id, artifact_ids=state["baton"]["artifact_ids"], artifacts=self._artifacts,
@@ -820,11 +843,6 @@ class RelayEngine:
             memory=memory, final_only=lane != 0, documents=documents, skill_catalog=self._skill_catalog,
             schedule_skill_recovery=self._schedule_skill_recovery,
         )
-        request = {"prompt": prompt, "role": card.bot_id, "version": card.version}
-        if skill is not None:
-            request["skill_sha256"] = skill.sha256
-        if manifest_id:
-            request["document_manifest_id"] = manifest_id
         legacy = state.get("structured_agent_thread_ids") is not True
         config = {
             "configurable": {"thread_id": assistant_graph_thread(task_id, state["hop_count"] + 1, lane, legacy=legacy)},

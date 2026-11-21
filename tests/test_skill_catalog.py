@@ -9,14 +9,17 @@ from time import monotonic, sleep
 import pytest
 from langchain_core.messages import HumanMessage, ToolMessage
 
+from fastbot.assistance import AgentDecision, assistant_tools
 from fastbot.cli import main
 from fastbot.engine import RelayEngine
 from fastbot.memory import MemoryPrincipal, MemoryStore
 from fastbot.registry import BotCard, BotRegistry
 from fastbot._skill_probe import probe
+from fastbot.runtime_gc import collect_runtime
 from fastbot.scheduler import TaskQueue
 from fastbot.skill_catalog import SkillCatalog, _smoke
-from fastbot.worker import CodingWorker, queue_for
+from fastbot.store import ArtifactStore, EffectNotStarted, IndeterminateEffect
+from fastbot.worker import CodingWorker, queue_for, relay_thread
 
 from test_assistance import _Scripted, call
 from test_workspace import git, repo
@@ -69,6 +72,161 @@ def test_catalog_prefers_local_readonly_skill(tmp_path):
     assert pinned.source == "operator-local"
     assert pinned.sha256 == approved["sha256"]
     assert catalog.binding("another-task", specialist.bot_id) is None
+
+
+def test_scoped_skill_registration_can_retry_after_pinning_document(tmp_path, monkeypatch):
+    root = tmp_path / "local"
+    approved = _skill(root, "release-summary", "Use approved release headings.")
+    manifest = _manifest(tmp_path, local=[_location(root, "operator-local", {"release-summary": approved})])
+    state = tmp_path / "state"
+    registry = BotRegistry(state / "relay.sqlite")
+    creator = registry.register(BotCard("analyst", "Analyst", "Read evidence", "Synthetic fixture"))
+    catalog = SkillCatalog(state, manifest, smoke=_local_smoke)
+    bot_id = f"aux-skill-{approved['sha256'][:20]}"
+
+    def interrupt(*args, **kwargs):
+        raise OSError("interrupted before registry commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(registry, "register", interrupt)
+        with pytest.raises(OSError, match="before registry commit"):
+            catalog.match("release-summary", registry, creator, "task", "first-lookup")
+    assert registry.lookup("release-summary", task_id="task") == []
+    pinned = SkillCatalog(state).binding("task", bot_id)
+    assert pinned.sha256 == approved["sha256"]
+
+    restarted = SkillCatalog(state, manifest, smoke=_local_smoke)
+    card = restarted.match("release-summary", registry, creator, "task", "retry-lookup")
+    assert card == restarted.match("release-summary", registry, creator, "task", "another-lookup")
+    assert card.bot_id == bot_id and not card.tools and not card.permissions
+    assert restarted.binding("task", bot_id) == pinned
+    assert restarted.binding("other-task", bot_id) is None
+
+
+def test_legacy_unbound_skill_is_not_routed_as_a_generic_role(tmp_path):
+    root = tmp_path / "local"
+    approved = _skill(root, "release-summary", "Use approved release headings.")
+    manifest = _manifest(tmp_path, local=[_location(root, "reviewed", {"release-summary": approved})])
+    state = tmp_path / "state"
+    registry = BotRegistry(state / "relay.sqlite")
+    creator = registry.register(BotCard("analyst", "Analyst", "Read evidence", "Fixture"))
+    bot_id = f"aux-skill-{approved['sha256'][:20]}"
+    skill_card = registry.register(
+        BotCard(bot_id, "release-summary", "Release summary", "Reviewed role", lifecycle="ephemeral"),
+        creator_id=creator.bot_id, task_id="task", operation_id=f"old-lookup/reviewed-skill/{approved['sha256']}",
+    )
+    generic_id = "aux-skill-" + "0" * 20
+    registry.register(
+        BotCard(generic_id, "release-summary worker", "Release summary", "Ordinary role", lifecycle="ephemeral"),
+        creator_id=creator.bot_id, task_id="task", operation_id=f"spawn/{generic_id}",
+    )
+    catalog = SkillCatalog(state, manifest, smoke=_local_smoke)
+    tools, _ = assistant_tools(
+        card=creator, task_id="task", artifact_ids=[], artifacts=ArtifactStore(state / "relay.sqlite"),
+        registry=registry, operation_id="new-lookup", skill_catalog=catalog,
+    )
+    tools = {tool.name: tool for tool in tools}
+
+    def handoff(recipient):
+        return json.loads(tools["handoff_bot"].invoke({
+            "to_bot_id": recipient, "goal": "Summarize", "summary": "Use scoped evidence", "artifact_ids": [],
+        }))
+
+    matches = json.loads(tools["lookup_registry"].invoke({"keyword": "release-summary"}))
+    assert [row["bot_id"] for row in matches] == [generic_id]
+    assert handoff(generic_id)["kind"] == "handoff"
+    assert handoff(bot_id)["kind"] == "failure"
+
+    # A new, approved lookup can repair the original role without changing its recipe/version receipt.
+    assert catalog.match("release-summary", registry, creator, "task", "retry") == skill_card
+    assert handoff(bot_id)["kind"] == "handoff"
+    assert catalog.binding("task", bot_id).sha256 == approved["sha256"]
+
+
+@pytest.mark.parametrize("prior", [None, "completed", "repaired", "pending"])
+def test_unbound_historical_hop_preserves_the_exact_assistance_receipt(tmp_path, prior):
+    state = tmp_path / "state"
+    registry = BotRegistry(state / "relay.sqlite")
+    creator = registry.register(BotCard("fixture-author", "Fixture author", "Read evidence", "Fixture"))
+    local = tmp_path / "local"
+    approval = _skill(local, "scope-history", "Use reviewed fixture headings.")
+    digest = approval["sha256"]
+    card = registry.register(
+        BotCard(f"aux-skill-{digest[:20]}", "Scoped", "Summarize", "Reviewed role", lifecycle="ephemeral"),
+        creator_id=creator.bot_id, task_id="task", operation_id=f"old-lookup/reviewed-skill/{digest}",
+    )
+
+    def no_model():
+        pytest.fail("A missing binding must never start or relabel a model call")
+
+    engine = RelayEngine(state, assistant_model_factory=no_model)
+    decision = AgentDecision(kind="finish", summary="Historical generic delivery")
+    operation = json.dumps(["task", 1, "assistance"])
+    request = {"prompt": "Fixture", "role": card.bot_id, "version": card.version}
+    if prior in {"completed", "repaired"}:
+        engine._effects.execute(operation, request, lambda _: decision.model_dump())
+    elif prior == "pending":
+        def interrupted(_):
+            raise RuntimeError("Previous process died after dispatch")
+
+        with pytest.raises(IndeterminateEffect):
+            engine._effects.execute(operation, request, interrupted)
+    if prior == "repaired":
+        manifest = _manifest(tmp_path, local=[_location(local, "reviewed", {"scope-history": approval})])
+        assert SkillCatalog(state, manifest, smoke=_local_smoke).match("scope-history", registry, creator, "task", "new") == card
+
+    def run():
+        return engine._invoke_assistant({"task_id": "task", "hop_count": 0}, card, "Fixture", None, None)
+
+    if prior in {"completed", "repaired"}:
+        assert run() == decision
+    elif prior == "pending":
+        with pytest.raises(IndeterminateEffect):
+            run()
+    else:
+        with pytest.raises(EffectNotStarted, match="no matching reviewed binding"):
+            run()
+    assert engine._effects.operation_status(operation) == ("completed" if prior == "repaired" else prior)
+
+
+def test_gc_retires_only_verified_terminal_task_skill_bindings(tmp_path):
+    root = tmp_path / "local"
+    approved = _skill(root, "release-summary", "Use approved release headings.")
+    approved["reuse"] = True
+    manifest = _manifest(tmp_path, local=[_location(root, "reviewed", {"release-summary": approved})])
+    state = tmp_path / "state"
+    registry = BotRegistry(state / "relay.sqlite")
+    creator = registry.register(BotCard("analyst", "Analyst", "Read evidence", "Fixture"))
+    catalog = SkillCatalog(state, manifest, smoke=_local_smoke)
+    queued = relay_thread("queued")
+    threads = ("finished", "prior-gc", "paused", "publication", queued)
+    for thread in threads:
+        card = catalog.match("release-summary", registry, creator, thread, "lookup")
+    pinned = catalog.binding("finished", card.bot_id)
+    recovery = catalog.recover(catalog.recovery_revision(), registry, cancel=Event(), check=lambda: None)
+    (reusable,) = recovery["published"]
+
+    queue = queue_for(state)
+    queue.submit({}, task_id="queued")
+    queue.submit({"kind": "git_publication", "source_thread": "publication"}, task_id="pending-publish", pool="code")
+    engine = RelayEngine(state)
+    with engine._graph() as graph:
+        for thread in threads:
+            paused = thread == "paused"
+            graph.update_state({"configurable": {"thread_id": thread}}, {
+                "outcome": "running" if paused else "succeeded", "current_role": card.bot_id,
+            }, as_node="__start__" if paused else "run_bot")
+    assert registry.purge_scoped_bots("prior-gc") == 1
+
+    assert collect_runtime(state).ephemeral_bots_withdrawn == 1
+    for thread in ("finished", "prior-gc"):
+        assert registry.get_version(card.bot_id, 1, task_id=thread).status == "archived"
+        assert catalog.binding(thread, card.bot_id) is None
+    for thread in ("paused", "publication", queued):
+        assert registry.get(card.bot_id, task_id=thread).status == "active"
+        assert catalog.binding(thread, card.bot_id) == pinned
+    assert catalog.binding("arbitrary", reusable) == pinned
+    assert collect_runtime(state).ephemeral_bots_withdrawn == 0
 
 
 @pytest.mark.parametrize("violation", ["permissions", "inert-injection", "tamper"])

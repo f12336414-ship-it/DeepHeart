@@ -19,7 +19,7 @@ import yaml
 
 from ._skill_probe import READ_ONLY_FILESYSTEM, SKILL_ROOT, SMOKE_RECEIPT
 from .recipes import _reviewed_skill
-from .registry import BotCard, BotRegistry
+from .registry import BotCard, BotRegistry, RegistryConflict
 from .sandbox import LinuxSandbox, SandboxLimits, ToolBlockedError
 from .store import _json, _SQLite
 
@@ -43,6 +43,8 @@ _REVIEW_WORKERS = 2
 _REVIEW_POOL = ThreadPoolExecutor(max_workers=_REVIEW_WORKERS, thread_name_prefix="fastbot-skill-review")
 _REVIEW_SLOTS = BoundedSemaphore(_REVIEW_WORKERS)
 _REUSABLE_PREFIX = "doc-skill-"
+_SCOPED_ID = re.compile(r"aux-skill-[0-9a-f]{20}")
+_SCOPED_REGISTRATION = re.compile(r"/reviewed-skill/([0-9a-f]{64})\Z")
 _OPERATOR_SCOPE = ""
 
 
@@ -88,6 +90,23 @@ class SkillCatalog:
                 "SELECT record FROM scoped_skill_bindings WHERE task_id = ? AND bot_id = ?", (scope, bot_id),
             ).fetchone()
         return ReadOnlySkill(**json.loads(row["record"])) if row is not None else None
+
+    def _pin(self, scope: str, bot_id: str, skill: ReadOnlySkill) -> ReadOnlySkill:
+        with self._db.write() as conn:
+            conn.execute(
+                "INSERT INTO scoped_skill_bindings VALUES (?, ?, ?) ON CONFLICT(task_id, bot_id) DO NOTHING",
+                (scope, bot_id, _json(asdict(skill))),
+            )
+            row = conn.execute(
+                "SELECT record FROM scoped_skill_bindings WHERE task_id = ? AND bot_id = ?", (scope, bot_id),
+            ).fetchone()
+        return ReadOnlySkill(**json.loads(row["record"]))
+
+    def release_task_bindings(self, task_id: str) -> None:
+        if not task_id:
+            raise ValueError("Task skill cleanup requires a nonempty task scope")
+        with self._db.write() as conn:
+            conn.execute("DELETE FROM scoped_skill_bindings WHERE task_id = ?", (task_id,))
 
     def accepts(self, card: BotCard) -> bool:
         if not reusable_skill_id(card.bot_id):
@@ -135,12 +154,7 @@ class SkillCatalog:
                 check()
                 if self.recovery_revision() != revision:
                     return {"published": published, "rejected": rejected, "catalog_changed": True}
-                with self._db.write() as conn:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO scoped_skill_bindings VALUES (?, ?, ?)",
-                        (_OPERATOR_SCOPE, card.bot_id, _json(asdict(skill))),
-                    )
-                existing = self.binding(_OPERATOR_SCOPE, card.bot_id)
+                existing = self._pin(_OPERATOR_SCOPE, card.bot_id, skill)
             if existing is None or existing.sha256 != skill.sha256:
                 raise PermissionError("The reusable skill ID already belongs to a different document")
             check()
@@ -152,6 +166,8 @@ class SkillCatalog:
     def match(
         self, keyword: str, registry: BotRegistry, creator: BotCard, task_id: str, operation_id: str,
     ) -> BotCard | None:
+        if not task_id:
+            raise ValueError("Task skill selection requires a nonempty task scope")
         if self._path is None or not keyword.strip():
             return None
         if not _REVIEW_SLOTS.acquire(blocking=False):
@@ -177,22 +193,32 @@ class SkillCatalog:
             "Use the verified documentation skill for this task. Work with supplied read-only evidence.",
             lifecycle="ephemeral",
         )
-        stored = self.binding(task_id, bot_id)
-        if stored is not None:
-            existing = registry.get(bot_id, task_id=task_id)
-            if stored != approved or existing.tools or existing.permissions or existing.lifecycle != "ephemeral":
-                raise PermissionError("The existing skill role has a different approved identity")
+        def registered() -> BotCard | None:
+            try:
+                existing = registry.get(bot_id, task_id=task_id)
+            except KeyError:
+                return None
+            if (existing.status != "active" or not _is_readonly_ephemeral(existing)
+                    or _scoped_skill_digest(registry, task_id, bot_id) != approved.sha256):
+                raise RegistryConflict("The existing role has a different approved identity")
             return existing
-        card = registry.register(
-            card, creator_id=creator.bot_id, task_id=task_id,
-            operation_id=f"{operation_id}/reviewed-skill/{approved.sha256}",
-        )
-        with self._db.write() as conn:
-            conn.execute(
-                "INSERT INTO scoped_skill_bindings VALUES (?, ?, ?)",
-                (task_id, bot_id, _json(asdict(approved))),
+
+        existing = registered()
+        # A crash can leave a staged document, but a new card only becomes visible after the pin commits.
+        if self._pin(task_id, bot_id, approved) != approved:
+            raise PermissionError("The existing skill role has a different approved identity")
+        if existing is not None:
+            return existing
+        try:
+            return registry.register(
+                card, creator_id=creator.bot_id, task_id=task_id,
+                operation_id=f"{operation_id}/reviewed-skill/{approved.sha256}",
             )
-        return card
+        except RegistryConflict:
+            existing = registered()
+            if existing is not None:
+                return existing
+            raise
 
     def _snapshot(self) -> dict:
         with self._path.open("rb") as catalog:
@@ -229,6 +255,34 @@ class SkillCatalog:
 
 def reusable_skill_id(bot_id: str) -> bool:
     return bot_id.startswith(_REUSABLE_PREFIX)
+
+
+def _is_readonly_ephemeral(card: BotCard) -> bool:
+    return card.lifecycle == "ephemeral" and not card.tools and not card.permissions
+
+
+def _scoped_skill_digest(registry: BotRegistry, task_id: str, bot_id: str) -> str | None:
+    if not _SCOPED_ID.fullmatch(bot_id):
+        return None
+    operation = registry.scoped_registration_operation(task_id, bot_id)
+    match = _SCOPED_REGISTRATION.search(operation) if operation is not None else None
+    return match[1] if match and bot_id == f"aux-skill-{match[1][:20]}" else None
+
+
+def approved_skill_for(
+    catalog: SkillCatalog | None, registry: BotRegistry, task_id: str, card: BotCard,
+) -> ReadOnlySkill | None:
+    if reusable_skill_id(card.bot_id):
+        if catalog is None or not catalog.accepts(card):
+            raise PermissionError("The reusable documentation role has no matching operator-approved version")
+        return catalog.binding(task_id, card.bot_id)
+    digest = _scoped_skill_digest(registry, task_id, card.bot_id)
+    if digest is None:
+        return None
+    skill = catalog.binding(task_id, card.bot_id) if catalog is not None else None
+    if skill is None or skill.sha256 != digest or not _is_readonly_ephemeral(card):
+        raise PermissionError("The task-scoped documentation role has no matching reviewed binding")
+    return skill
 
 
 def _reusable_card(skill: ReadOnlySkill) -> BotCard:

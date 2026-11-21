@@ -50,6 +50,7 @@ class RuntimeStoreExtensions:
     model_accounting: Callable[[Iterable[str]], ModelAccounting]
     performance: Callable[[], PerformanceStore]
     skills: Callable[[], SkillCatalog]
+    has_skills: Callable[[], bool]
     has_optimization: Callable[[], bool]
     optimization: Callable[[], OptimizationStore]
 
@@ -66,6 +67,7 @@ class RuntimeStoreExtensions:
             self.model_accounting = default.model_accounting
         self.performance = getattr(stores, "performance", default.performance)
         self.skills = getattr(stores, "skills", default.skills)
+        self.has_skills = getattr(stores, "has_skills", lambda: hasattr(stores, "skills") or default.has_skills())
         self.has_optimization = getattr(stores, "has_optimization", default.has_optimization)
         self.optimization = getattr(stores, "optimization", lambda: default.optimization(stores=stores))
 
@@ -197,6 +199,9 @@ class SQLiteRuntimeStores:
         from .skill_catalog import SkillCatalog
 
         return SkillCatalog.from_environment(self._root)
+
+    def has_skills(self) -> bool:
+        return (self._root / "skills.sqlite").is_file()
 
     def optimization(self, *, stores: RuntimeStoreProvider | None = None) -> OptimizationStore:
         from .optimization import OptimizationStore

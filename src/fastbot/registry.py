@@ -266,6 +266,14 @@ class BotRegistry:
         with self._db.connect() as conn:
             return _decode(self._visible_row(conn, bot_id, task_id))
 
+    def scoped_registration_operation(self, task_id: str, bot_id: str) -> str | None:
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT operation_id FROM bot_registry WHERE task_scope = ? AND bot_id = ? AND creator_id IS NOT NULL",
+                (task_id, bot_id),
+            ).fetchone()
+        return row["operation_id"] if row is not None else None
+
     def list_all(self, *, task_id: str | None = None) -> list[BotCard]:
         with self._db.connect() as conn:
             return [

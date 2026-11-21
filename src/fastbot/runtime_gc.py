@@ -259,6 +259,8 @@ def collect_runtime(
                 continue
     reserved = set()
     extensions = RuntimeStoreExtensions(state_dir, provider)
+    skills = extensions.skills() if extensions.has_skills() else None
+    release_bindings = getattr(skills, "release_task_bindings", None)
     if extensions.has_optimization():
         reserved.update(extensions.optimization().protected_roles())
     if registry is not None and _has_active_tasks(current_queue()):
@@ -310,6 +312,8 @@ def collect_runtime(
                         removed.append(report_id)
                 if registry is not None:
                     withdrawn += registry.purge_scoped_bots(thread)
+                if callable(release_bindings):
+                    release_bindings(thread)
                 if artifacts is not None:
                     collected += len(artifacts.collect_unreferenced(thread, latest.artifact_ids, older_than=cutoff))
                 if terminal_expired:
