@@ -1,5 +1,13 @@
 # FastBot 实施验收记录
 
+## 正式 worker 启动前的隔离自检
+
+在 WSL 的 systemd 用户管理器中安装临时 worker 单元，使用发布模板，仅替换安装、环境和状态目录。预先提交一项只读任务，把 `FASTBOT_BWRAP_BIN` 指向缺失文件。旧模板仍显示 `active`，领走任务后才将其暂停。新版在 `ExecCondition` 记录缺失路径，服务保持未启动，任务仍在队列，任务事件逐项相同，重启计数为零。
+
+在同一 WSL 状态目录修正 bubblewrap 路径后，启动同一个 light 服务。自检通过，普通 worker 接着领取此前那项任务。此时源文件已经删除，隔离的 DeepAgents 通过本机 Qwen3.5-4B 读出快照中的开门时间 11:20，引用与提交时的工件 ID 一致。两次推理均已结算，停掉服务和模型后，独立 CLI 仍能读取相同的交付结果。
+
+在指定容器 `8d054de63d4c` 内，以非 root 账号单独运行已安装 wheel 的 `fastbot preflight`。命令返回退出码 1 并指出缺少 `/usr/bin/systemd-run`，未创建指定的状态目录。
+
 ## 指定 Docker 容器的持续运行
 
 2026-11-21，在指定容器 `8d054de63d4c` 中安装 `684e607` 的 wheel，以本地 Qwen3.5-4B 处理此前从 CSDN 搜索结果取得的文章标题。FastBot 的 `request` 接单入队，常驻测试程序从 light 队列领取任务，调用项目的结构化模型接口提取标题和来源，再写入结果。容器内没有 `/usr/bin/systemd-run`，直接运行 `worker --pool light --once` 时任务按预期暂停。此次测量覆盖接单、只读消费逻辑、队列和账本。隔离 worker 在目标机上的持续运行仍待验收。

@@ -8,6 +8,7 @@ EnvironmentFile=%E/fastbot/controller.env
 StateDirectory=fastbot
 StateDirectoryMode=0700
 UMask=0077
+ExecCondition=%h/fastbot/.venv/bin/fastbot preflight
 ExecStart=%h/fastbot/.venv/bin/fastbot --state-dir ${STATE_DIRECTORY} worker --pool %i
 Restart=on-failure
 RestartSec=3s

@@ -24,6 +24,7 @@ from .model_router import ASSISTANCE_MODEL_ROLES, CODING_MODEL_ROLES, model_sele
 from .planning import BatchPlan, apply_control_request, enqueue_batch, resolve_request
 from .runner import ToolBlockedError, ToolRunner
 from .risk_policy import ApprovalNeeded
+from .sandbox import LinuxSandbox
 from .store import EffectNotStarted, IndeterminateEffect, submission_digest
 from .runtime_stores import RuntimeStoreProvider, SQLiteRuntimeStores
 from .triggers import ExternalEvent, IntervalEvent, record_idle_trigger, submit_triggered_coding
@@ -38,6 +39,7 @@ def _parser() -> argparse.ArgumentParser:
         help="private directory for task state, artifacts and workspaces",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("preflight", help="check the shared Linux isolation requirements")
     start = commands.add_parser("start", help="start a fresh coding relay from the repository HEAD")
     _coding_arguments(start)
     start.add_argument("--hops", type=int, help="pause after this many hops")
@@ -234,12 +236,18 @@ def main(
     stores: RuntimeStoreProvider | None = None,
 ) -> int:
     args = _parser().parse_args(argv)
-    state_dir = args.state_dir.resolve()
-    make_runner = lambda: runner_factory(state_dir / "runner")
-    provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
-    engine = RelayEngine(state_dir, make_runner, assistant_model_factory=assistant_model_factory, stores=provider)
-    channels = LocalChannels(state_dir, stores=provider)
     try:
+        if args.command == "preflight":
+            bwrap = Path(os.getenv("FASTBOT_BWRAP_BIN", "/usr/bin/bwrap"))
+            LinuxSandbox(bwrap=bwrap).preflight()
+            _print({"status": "ok", "bubblewrap": str(bwrap), "cgroup": "v2"})
+            return 0
+
+        state_dir = args.state_dir.resolve()
+        make_runner = lambda: runner_factory(state_dir / "runner")
+        provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
+        engine = RelayEngine(state_dir, make_runner, assistant_model_factory=assistant_model_factory, stores=provider)
+        channels = LocalChannels(state_dir, stores=provider)
         models = _model_options(getattr(args, "model", ()))
         if args.command == "memory":
             return memory_admin.run(args, state_dir, stores=provider)

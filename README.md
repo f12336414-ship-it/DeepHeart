@@ -258,6 +258,8 @@ fastbot status chat-check
 
 生产主机可在独立的非 root 控制账号（例如 `fastbot-ctrl`）下安装服务。示例假定程序安装在该账号的 `~/fastbot`，通过 `uv sync --locked` 提供 `.venv/bin/fastbot`。控制目录由 `StateDirectory=fastbot` 在用户状态目录下创建，权限为 `0700`。三个 worker 共用这个状态目录。项目工作区、模型端点和 Git 发布授权仍按各自入口配置。
 
+以控制账号运行 `fastbot preflight` 可检查共用的 Linux 隔离环境。它使用 worker 配置的 bubblewrap，在受 cgroup v2 限制的作用域中执行 `/usr/bin/true`。成功时输出 JSON，失败时以非零状态退出并说明原因。命令无需模型凭据。三个 systemd worker 单元启动前都会执行此检查。若服务因 `exec-condition` 被跳过，可从该单元的日志查看原因，修正后重新启动，已排队的任务会继续等待领取。
+
 以控制账号登录后，复制 `deploy/systemd/` 下的单元和环境样本。将实际配置写入 `~/.config/fastbot/controller.env`，保留 `0600` 权限。凭据只供控制进程与其代理使用。
 
 ```bash
