@@ -13,7 +13,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from filelock import Timeout
 
-from .browser import AuthorizedOrigin, BrowserService, authentication_needed
+from .browser import DEEPSEEK_RESEARCH_URL, AuthorizedOrigin, BrowserService, authentication_needed
 from .documents import capture_documents
 from .engine import RelayEngine, RelayError, TaskNotFound, capture_readonly_inputs, task_lock, validate_submission_models
 from .model_router import ASSISTANCE_MODEL_ROLES, model_selection
@@ -46,6 +46,7 @@ class TaskChannel(Protocol):
         self, url: str, request: str, *, task_id: str | None = None,
         allow_loopback: bool = False, max_hops: int = 6, priority: int = 1,
         model_overrides: Mapping[str, str] | None = None,
+        attended: bool = False, login_only: bool = False,
     ) -> Task: ...
 
     def status(self, task_id: str) -> Task: ...
@@ -162,15 +163,23 @@ class LocalChannels:
         self, url: str, request: str, *, task_id: str | None = None,
         allow_loopback: bool = False, max_hops: int = 6, priority: int = 1,
         model_overrides: Mapping[str, str] | None = None,
+        attended: bool = False, login_only: bool = False,
     ) -> Task:
         if not request.strip() or max_hops < 1:
             raise RelayError("Browser research needs a request and positive hop limit")
+        if login_only and not attended:
+            raise RelayError("A login-only task requires attended DeepSeek")
+        if attended and (url != DEEPSEEK_RESEARCH_URL or allow_loopback):
+            raise RelayError("Attended research starts at the official DeepSeek address")
         task_id = task_id if task_id is not None else uuid4().hex
         selection = model_selection(model_overrides, ASSISTANCE_MODEL_ROLES)
+        mode = {"attended": True} if attended else {}
+        if login_only:
+            mode["login_only"] = True
         digest = submission_digest({
             "kind": "browser", "url": url, "request": request, "allow_loopback": allow_loopback,
             "max_hops": max_hops, "priority": priority,
-            **selection,
+            **mode, **selection,
         })
         with task_lock(self.state_dir, task_id):
             try:
@@ -190,7 +199,7 @@ class LocalChannels:
                     "url": AuthorizedOrigin.normalize(url, allow_loopback=allow_loopback),
                     "allow_loopback": allow_loopback, "submitted_sha256": digest,
                     "browser_task_id": str(uuid5(NAMESPACE_URL, f"fastbot-queued-browser/{task_id}")),
-                    **selection,
+                    **mode, **selection,
                 }
                 return self.queue.submit(payload, task_id=task_id, pool="browser", priority=priority)
             raise RelayError(f"Task {task_id!r} already exists as a direct relay")

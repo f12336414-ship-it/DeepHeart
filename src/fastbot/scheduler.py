@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from .browser import authentication_needed, authentication_snapshot
+from .browser import DEEPSEEK_RESEARCH_URL, authentication_needed, authentication_snapshot
 from .scheduled_watch import SCHEMA as _WATCH_SCHEMA, ScheduleObservation, ScheduleOutcome, observe
 from .store import _json, _SQLite
 
@@ -255,6 +255,10 @@ def _task(row: sqlite3.Row) -> Task:
 
 def _lease(row: sqlite3.Row) -> TaskLease:
     return TaskLease(_task(row), row["lease_token"], row["worker_id"], row["lease_until"])
+
+
+def _event(row: sqlite3.Row) -> TaskEvent:
+    return TaskEvent(row["cursor"], row["task_id"], row["kind"], json.loads(row["body"]), row["recorded_at"])
 
 
 class TaskQueue:
@@ -584,13 +588,92 @@ class TaskQueue:
                     or (bool(approval.get("fields")) == bool(approval.get("skip_interaction")))
                 ):
                     raise TaskConflict("This pause requires an explicit browser continuation for both displayed versions")
-            elif isinstance(approval, dict) and approval.get("kind") in {"action_approval", "browser_continuation"}:
+            elif isinstance(paused, dict) and paused.get("kind") == "browser_attended":
+                if json.loads(row["payload"]).get("login_only"):
+                    raise TaskConflict("This login-only pause requires the operator's own sign-in confirmation")
+                if (
+                    not isinstance(approval, dict)
+                    or set(approval) != {"kind", "pause_version", "text_artifact"}
+                    or approval["kind"] != "browser_attended_selection"
+                    or approval["pause_version"] != pause_version
+                    or not isinstance(approval["text_artifact"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", approval["text_artifact"])
+                ):
+                    raise TaskConflict("This pause requires a confirmed selection from the paired browser tab")
+            elif isinstance(approval, dict) and approval.get("kind") in {
+                "action_approval", "browser_continuation", "browser_attended_selection",
+            }:
                 raise TaskConflict("This pause is not waiting for an action approval")
             row = conn.execute(
                 "UPDATE tasks SET status = 'queued', approval = ? WHERE task_id = ? RETURNING *",
                 (encoded, task_id),
             ).fetchone()
             return _task(row)
+
+    @staticmethod
+    def _attended_event(conn: sqlite3.Connection, task_id: str, pause_version: int | None, kind: str) -> sqlite3.Row | None:
+        return conn.execute(
+            """SELECT * FROM task_events WHERE task_id = ? AND kind = ?
+               AND (? IS NULL OR json_extract(body, '$.pause_version') = ?) ORDER BY cursor DESC LIMIT 1""",
+            (task_id, kind, pause_version, pause_version),
+        ).fetchone()
+
+    def login_confirmation(self, task_id: str, *, pause_version: int | None = None) -> TaskEvent | None:
+        with self._db.connect() as conn:
+            row = self._attended_event(conn, task_id, pause_version, "browser_operator_confirmation")
+            return _event(row) if row is not None else None
+
+    def attended_opened(self, task_id: str, *, pause_version: int | None = None) -> TaskEvent | None:
+        with self._db.connect() as conn:
+            row = self._attended_event(conn, task_id, pause_version, "browser_opened")
+            return _event(row) if row is not None else None
+
+    def _record_attended(self, task_id: str, pause_version: int, kind: str, body: dict) -> TaskEvent:
+        with self._db.write() as conn:
+            task = _task(self._get(conn, task_id))
+            if task.pause_version != pause_version:
+                raise TaskConflict("The pause version does not match the attended DeepSeek task")
+            receipt = self._attended_event(conn, task_id, pause_version, kind)
+            if receipt is not None:
+                return _event(receipt)
+            if (
+                task.status != "paused" or task.pool != "browser" or not isinstance(task.payload, dict)
+                or not task.payload.get("attended")
+                or task.payload.get("url") != DEEPSEEK_RESEARCH_URL or not isinstance(task.pause_detail, dict)
+                or task.pause_detail.get("kind") != "browser_attended"
+            ):
+                raise TaskConflict("The task is not waiting for an attended DeepSeek handoff")
+            if kind == "browser_opened" and self._attended_event(conn, task_id, pause_version, "browser_paired") is None:
+                raise TaskConflict("Opening requires a browser pairing at the same pause version")
+            opened = None
+            if task.payload.get("login_only") and kind == "browser_operator_confirmation":
+                opened = self._attended_event(conn, task_id, pause_version, "browser_opened")
+                if opened is None:
+                    raise TaskConflict("Wait for FastBot to report opened at this pause version before confirming your sign-in")
+            receipt = conn.execute(
+                "INSERT INTO task_events(task_id, kind, body) VALUES (?, ?, ?) RETURNING *",
+                (task_id, kind, _json({**body, "pause_version": pause_version})),
+            ).fetchone()
+            if opened is not None:
+                approval = {"kind": "browser_login_confirmation", "opened_cursor": opened["cursor"],
+                            "confirmation_cursor": receipt["cursor"]}
+                conn.execute("UPDATE tasks SET status = 'queued', approval = ? WHERE task_id = ?",
+                             (_json(approval), task_id))
+            return _event(receipt)
+
+    def confirm_attended_login(self, task_id: str, *, pause_version: int) -> TaskEvent:
+        """Record an operator statement. Research still needs its own selected text."""
+        return self._record_attended(task_id, pause_version, "browser_operator_confirmation", {
+            "source": "operator_confirmation", "operator_signed_in": True,
+        })
+
+    def record_attended_navigation(self, task_id: str, *, pause_version: int,
+                                   status: Literal["paired", "opened"]) -> TaskEvent:
+        if status not in {"paired", "opened"}:
+            raise ValueError("An attended navigation receipt must be paired or opened")
+        return self._record_attended(task_id, pause_version, f"browser_{status}", {
+            "source": "browser_extension", "status": status,
+        })
 
     def steer(
         self, task_id: str, payload: Any, *, operation_id: str | None = None, expected_version: int | None = None,
@@ -778,10 +861,7 @@ class TaskQueue:
                    ORDER BY cursor LIMIT ?""",
                 (after, task_id, task_id, limit),
             )
-            return tuple(
-                TaskEvent(row["cursor"], row["task_id"], row["kind"], json.loads(row["body"]), row["recorded_at"])
-                for row in rows
-            )
+            return tuple(_event(row) for row in rows)
 
     @staticmethod
     def _get(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row:

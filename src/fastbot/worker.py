@@ -349,6 +349,33 @@ class CodingWorker:
     def _browse(self, lease: TaskLease, cancel: Event, control: Callable[[], TaskControl]) -> Task:
         task = lease.task
         payload = task.payload
+        if payload.get("attended"):
+            if not task.approval:
+                instruct = (
+                    "Use fastbot web handoff to open DeepSeek. Use fastbot web confirm-login to record your sign-in statement."
+                    if payload.get("login_only") else
+                    "Use fastbot web handoff with this task's pause version to share selected text."
+                )
+                return self.queue.pause(lease, {
+                    "kind": "browser_attended", "url": payload["url"],
+                    "summary": instruct,
+                })
+            if payload.get("login_only"):
+                confirmation = self.queue.login_confirmation(task.task_id, pause_version=task.pause_version)
+                opened = self.queue.attended_opened(task.task_id, pause_version=task.pause_version)
+                if (
+                    confirmation is None or opened is None or task.approval.get("confirmation_cursor") != confirmation.cursor
+                    or task.approval.get("opened_cursor") != opened.cursor
+                    or opened.cursor >= confirmation.cursor
+                ):
+                    return self.queue.fail(lease, "The attended login navigation or operator confirmation is missing")
+                return self.queue.finish(lease, {**confirmation.body, "confirmation_cursor": confirmation.cursor,
+                                                 "opened_cursor": opened.cursor})
+            artifact = task.approval["text_artifact"]
+            return self._transfer_browser_input(lease, artifact, {
+                "task_id": task.task_id, "version": task.pause_version, "url": payload["url"],
+                "text_artifact": artifact, "source": "operator_selected_text",
+            })
         browser_id = payload["browser_task_id"]
         try:
             service = self.browser_factory()
@@ -422,6 +449,9 @@ class CodingWorker:
             key: snapshot[key] for key in ("task_id", "version", "url", "title", "text_artifact", "screenshot_artifact")
             if key in snapshot
         }
+        return self._transfer_browser_input(lease, artifact, capture)
+
+    def _transfer_browser_input(self, lease: TaskLease, artifact: str, capture: dict) -> Task:
         return self.queue.transfer(lease, "light", checkpoint={
             "kind": "assistance", "snapshot_ids": [artifact], "browser_capture": capture,
         })

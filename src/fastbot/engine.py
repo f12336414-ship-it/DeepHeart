@@ -59,6 +59,7 @@ class RuntimeTaskReferences:
     checkpoint_at: float | None = None
     checkpoint_id: str | None = None
     fork_hops: tuple[int, ...] = ()
+    structured_agent_thread_ids: bool = False
 
 _CODER = BotCard(
     bot_id="coder",
@@ -151,6 +152,7 @@ class RelayState(TypedDict):
     final_summary: str
     document_manifest_id: NotRequired[str]
     model_overrides: NotRequired[dict[str, str]]
+    structured_agent_thread_ids: NotRequired[Literal[True]]
 
 
 class RelayReport(TypedDict):
@@ -202,12 +204,16 @@ def task_lock(state_dir: Path, task_id: str) -> FileLock:
     return FileLock(locks / f"{lock_name}.lock", timeout=0)
 
 
-def assistant_graph_thread(task_id: str, hop: int, lane: int) -> str:
-    return f"{task_id}:{hop}:{lane}"
+def assistant_graph_thread(task_id: str, hop: int, lane: int, *, legacy: bool = False) -> str:
+    if legacy:
+        return f"{task_id}:{hop}:{lane}"
+    return json.dumps(["assistance", task_id, hop, lane], ensure_ascii=False)
 
 
-def fork_graph_thread(task_id: str, hop: int) -> str:
-    return f"fork:{task_id}:{hop}"
+def fork_graph_thread(task_id: str, hop: int, *, legacy: bool = False) -> str:
+    if legacy:
+        return f"fork:{task_id}:{hop}"
+    return json.dumps(["fork", task_id, hop], ensure_ascii=False)
 
 
 def queued_task(state_dir: Path, task_id: str, *, stores: RuntimeStoreProvider | None = None) -> Task | None:
@@ -384,6 +390,7 @@ class RelayEngine:
                 steer_instruction="",
                 outcome="running",
                 final_summary="",
+                structured_agent_thread_ids=True,
                 **selection,
             )
             return self._drive(graph, config, initial, hops)
@@ -458,6 +465,7 @@ class RelayEngine:
                 steer_instruction="",
                 outcome="running",
                 final_summary="",
+                structured_agent_thread_ids=True,
                 **selection,
             )
             if document_manifest_id is not None:
@@ -555,6 +563,7 @@ class RelayEngine:
             frozenset(roles), frozenset(artifacts),
             datetime.fromisoformat(snapshot.created_at).timestamp() if snapshot.created_at else None,
             snapshot.config["configurable"].get("checkpoint_id"), tuple(fork_hops),
+            state.get("structured_agent_thread_ids") is True,
         )
 
     def prune_terminal_history(self, task: RuntimeTaskReferences) -> bool:
@@ -816,8 +825,9 @@ class RelayEngine:
             request["skill_sha256"] = skill.sha256
         if manifest_id:
             request["document_manifest_id"] = manifest_id
+        legacy = state.get("structured_agent_thread_ids") is not True
         config = {
-            "configurable": {"thread_id": assistant_graph_thread(task_id, state["hop_count"] + 1, lane)},
+            "configurable": {"thread_id": assistant_graph_thread(task_id, state["hop_count"] + 1, lane, legacy=legacy)},
             "recursion_limit": 16,
         }
         if self._assistant_model_factory is None:
@@ -931,8 +941,11 @@ class RelayEngine:
                 return LaneResult(index=index, role=branch.to_bot_id, status="failed", summary=str(exc), artifact_ids=[],
                                   execution=execution)
 
+        thread = fork_graph_thread(
+            task_id, state["hop_count"] + 1, legacy=state.get("structured_agent_thread_ids") is not True,
+        )
         with self._stores.checkpoints.agents() as saver:
-            results = run_fork(decision.lanes, collect, saver, fork_graph_thread(task_id, state["hop_count"] + 1))
+            results = run_fork(decision.lanes, collect, saver, thread)
         completed = [result for result in results if result["status"] == "succeeded"]
         status = "succeeded" if len(completed) == len(results) else "partial" if completed else "failed"
         ids = list(dict.fromkeys(item for result in completed for item in result["artifact_ids"]))

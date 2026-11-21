@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
 from .performance import PerformanceSample
-from .registry import BotRegistry, RegistryConflict
+from .registry import BotCard, BotRegistry, RegistryConflict
 from .runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
 from .store import EffectNotStarted, _json, _SQLite
 
@@ -38,6 +39,13 @@ CREATE TABLE IF NOT EXISTS optimization_assignments (
 );
 CREATE INDEX IF NOT EXISTS assignment_task ON optimization_assignments(task_id, version);
 CREATE INDEX IF NOT EXISTS assignment_cohort ON optimization_assignments(trial_id, version, phase) WHERE sample IS NOT NULL;
+CREATE TABLE IF NOT EXISTS optimization_signals (
+    role TEXT NOT NULL,
+    space_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    PRIMARY KEY (role, space_id, task_id, version)
+);
 CREATE TABLE IF NOT EXISTS optimization_policies (
     role TEXT NOT NULL,
     space_id TEXT NOT NULL,
@@ -108,37 +116,53 @@ class OptimizationStore:
             return {row["role"] for row in conn.execute("SELECT DISTINCT role FROM optimization_trials WHERE phase IN ('draft', 'canary', 'promoted')")}
 
     def stage(self, registry: BotRegistry, role: str, space: str, *, signal: PerformanceSample | None = None) -> dict:
-        current = registry.get(role)
         with self._db.write() as conn:
-            active = _promoted(conn, role, space, current.version)
-            base = active["candidate_version"] if active else current.version
-            existing = conn.execute(
-                "SELECT * FROM optimization_trials WHERE role = ? AND space_id = ? AND phase IN ('draft', 'canary')",
+            current = registry.get(role)
+            base = _stable_version(conn, role, space, current.version)
+            return self._stage(conn, registry, current, space, base, signal)
+
+    def _stage(
+        self, conn: sqlite3.Connection, registry: BotRegistry, current: BotCard, space: str, base: int,
+        signal: PerformanceSample | None,
+    ) -> dict:
+        role = current.bot_id
+        existing = conn.execute(
+            "SELECT * FROM optimization_trials WHERE role = ? AND space_id = ? AND phase IN ('draft', 'canary')",
+            (role, space),
+        ).fetchone()
+        if existing and existing["authority_version"] == current.version and existing["baseline_version"] == base:
+            return dict(existing)
+        prior = conn.execute("SELECT COALESCE(MAX(id), 0) FROM optimization_trials WHERE role = ? AND space_id = ?",
+                             (role, space)).fetchone()[0]
+        card = registry.get_version(role, base, include_candidate=True)
+        rejected = {
+            replace(registry.get_version(role, row["candidate_version"], include_candidate=True), version=base)
+            for row in conn.execute(
+                "SELECT candidate_version FROM optimization_trials WHERE role = ? AND space_id = ? AND phase = 'rolled_back'",
                 (role, space),
-            ).fetchone()
-            if existing and existing["authority_version"] == current.version and existing["baseline_version"] == base:
-                return dict(existing)
-            if existing:
-                conn.execute("UPDATE optimization_trials SET phase = 'rolled_back' WHERE id = ?", (existing["id"],))
-            prior = conn.execute("SELECT COALESCE(MAX(id), 0) FROM optimization_trials WHERE role = ? AND space_id = ?",
-                                 (role, space)).fetchone()[0]
-            card = registry.get_version(role, base, include_candidate=True)
-            ordered = _suggestions(signal)
-            refinement = next((item for item in ordered if item not in card.system_prompt), None)
-            if refinement is None:
-                raise RegistryConflict("The automatic prompt refinements have already been evaluated for this recipe")
-            prompt = card.system_prompt + "\n\n" + refinement
-            staged = registry.propose_version(
-                replace(card, system_prompt=prompt), expected_version=current.version,
-                operation_id="optimization/" + _digest(_json([role, space, current.version, base, prior, refinement])),
             )
-            row = conn.execute(
-                """
-                INSERT INTO optimization_trials (role, space_id, authority_version, baseline_version, candidate_version, phase)
-                VALUES (?, ?, ?, ?, ?, 'draft') RETURNING *
-                """,
-                (role, space, current.version, base, staged.card.version),
-            ).fetchone()
+        }
+        for refinement in _suggestions(signal):
+            if refinement in card.system_prompt:
+                continue
+            candidate = replace(card, system_prompt=card.system_prompt + "\n\n" + refinement)
+            if candidate not in rejected:
+                break
+        else:
+            raise RegistryConflict("The automatic prompt refinements have already been evaluated for this recipe")
+        staged = registry.propose_version(
+            candidate, expected_version=current.version,
+            operation_id="optimization/" + _digest(_json([role, space, current.version, base, prior, refinement])),
+        )
+        if existing:
+            conn.execute("UPDATE optimization_trials SET phase = 'rolled_back' WHERE id = ?", (existing["id"],))
+        row = conn.execute(
+            """
+            INSERT INTO optimization_trials (role, space_id, authority_version, baseline_version, candidate_version, phase)
+            VALUES (?, ?, ?, ?, ?, 'draft') RETURNING *
+            """,
+            (role, space, current.version, base, staged.card.version),
+        ).fetchone()
         return dict(row)
 
     def evaluate(
@@ -295,8 +319,33 @@ class OptimizationStore:
             return chosen
 
     def observe(self, sample: PerformanceSample) -> None:
-        """Advance only on finalized task results from the actual assigned cohorts."""
+        """Advance assigned cohorts from a finalized task result."""
+        self._observe(sample)
+
+    def observe_and_stage(self, registry: BotRegistry, sample: PerformanceSample) -> bool:
+        """Process a reflection receipt atomically when both stores support tracking."""
+        # Subclasses may already customize either legacy operation.
+        if type(self).observe is not OptimizationStore.observe or type(self).stage is not OptimizationStore.stage:
+            return False
+        if sample.succeeded_for_role and not sample.reworks:
+            self.observe(sample)
+            return True
+        eligibility = getattr(self._extensions.performance(), "optimization_eligibility", None)
+        if not callable(eligibility):
+            return False
+        self._observe(sample, registry=registry, tracked=eligibility(sample))
+        return True
+
+    def _observe(
+        self, sample: PerformanceSample, *, registry: BotRegistry | None = None,
+        tracked: bool | None = None,
+    ) -> None:
         with self._db.write() as conn:
+            if tracked is not None and not conn.execute(
+                "INSERT INTO optimization_signals VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
+                (sample.role, sample.space_id, sample.task_id, sample.version),
+            ).rowcount:
+                return
             trials = conn.execute(
                 """
                 SELECT t.* FROM optimization_assignments a JOIN optimization_trials t ON t.id = a.trial_id
@@ -309,6 +358,26 @@ class OptimizationStore:
                 conn.execute("UPDATE optimization_assignments SET sample = ? WHERE trial_id = ? AND task_id = ?",
                              (_json(asdict(sample)), trial["id"], sample.task_id))
                 _consider_release(conn, trial)
+            if registry is None or tracked is None:
+                return
+            if conn.execute("""
+                SELECT 1 FROM optimization_assignments a JOIN optimization_trials t ON t.id = a.trial_id
+                WHERE a.task_id = ? AND a.version = ? AND t.role = ? AND t.space_id = ?
+                    AND a.phase = 'canary' AND a.sample IS NOT NULL LIMIT 1
+                """, (sample.task_id, sample.version, sample.role, sample.space_id)).fetchone():
+                return
+            if not tracked and conn.execute(
+                "SELECT 1 FROM optimization_trials WHERE role = ? AND space_id = ? LIMIT 1",
+                (sample.role, sample.space_id),
+            ).fetchone():
+                return  # Resume an old first draft only when the project has no trial history.
+            try:
+                current = registry.get(sample.role)
+                base = _stable_version(conn, sample.role, sample.space_id, current.version)
+                if current.lifecycle == "persistent" and sample.version == base:
+                    self._stage(conn, registry, current, sample.space_id, base, sample)
+            except (KeyError, RegistryConflict):
+                pass
 
 
 def _promoted(conn, role: str, space: str, authority: int):
@@ -316,6 +385,11 @@ def _promoted(conn, role: str, space: str, authority: int):
         SELECT * FROM optimization_trials WHERE role = ? AND space_id = ? AND authority_version = ? AND phase = 'promoted'
         ORDER BY id DESC LIMIT 1
         """, (role, space, authority)).fetchone()
+
+
+def _stable_version(conn: sqlite3.Connection, role: str, space: str, authority: int) -> int:
+    active = _promoted(conn, role, space, authority)
+    return active["candidate_version"] if active else authority
 
 
 def _assign(conn, trial, task: str, version: int) -> int:

@@ -1,1 +1,3 @@
 include src/fastbot/browser_worker.cjs
+recursive-include src/fastbot/attended_extension *.json *.js *.html *.css
+include tests/attended_extension_fixture.cjs

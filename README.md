@@ -184,7 +184,7 @@ fastbot document view handbook <pdf-artifact-id> --first-page 1 --last-page 8 --
 
 普通查询表单可以保存截图和浏览器状态。操作者可用 `fastbot web resume <id> --version <version> --skip-interaction` 只读续查，或用 `--field q=report` 明确提交同源 GET 查询。浏览器进程在临时内存中运行，普通交回保留经核对的 Cookie、localStorage 和 IndexedDB 状态。进程中断后只允许只读续查。本地验收可用 `web start http://127.0.0.1:<port>/ --allow-loopback` 授权合成页面。
 
-识别到常见登录、一次性口令或验证码控件时，浏览器会关闭，任务以对应版本等待本人处理，并释放队列的浏览器工作槽。任务状态和事件会提示这次暂停。直接任务可用 `fastbot web cancel <id> --version <version>` 取消，队列任务可用 `fastbot cancel <id>`。本阶段支持通知、暂停和取消。本人处理完成后的验证及会话交回尚未实现。暂停记录不保存遇到的认证页面地址、正文、截图或浏览器 profile。提交记录保留调用者授权的起始 URL。旧版认证暂停的相关工件在任务状态、公开事件与证据导出中屏蔽，原审计工件及已导出的文件依其原有保留方式管理。
+自动网页任务识别到常见登录、一次性口令或验证码控件时会关闭浏览器，留下对应版本的暂停并释放浏览器工作槽。直接任务可用 `fastbot web cancel <id> --version <version>` 取消，队列任务可用 `fastbot cancel <id>` 取消。认证暂停记录仅保留提交时授权的起始 URL 等安全元数据。旧版认证暂停的相关工件在任务状态、公开事件与证据导出中屏蔽，原审计工件及已导出的文件依其原有保留方式管理。
 
 需要保留普通网页的内存状态时，在一个终端运行 `fastbot web start <url> --live 120`。收到任务 ID 和交回版本后，在另一个本机终端运行 `fastbot web live <id> --version <version> --view` 请求刷新截图。用 `--field q=report` 编辑原页的普通字段，查看最新版本后用 `--continue` 交回。`--cancel` 或到期关闭该浏览器会话。交回期间网络暂停。
 
@@ -193,6 +193,29 @@ fastbot document view handbook <pdf-artifact-id> --first-page 1 --last-page 8 --
 同一 Linux 工作站可主动运行 `fastbot web start <url> --desktop 120`，由 Xephyr 显示该任务独享的 Chromium 窗口。操作者在原页使用鼠标、键盘填写普通查询或使用页内筛选。第二个终端用 `fastbot web live <id> --version <version> --continue` 交回原页，或用 `--cancel` 关闭。窗口到期自动关闭，交回保存页面正文。人工操作期间关闭网络请求，浏览器使用临时内存 profile，桌面模式不保存截图或原始键入。
 
 本机窗口需要可用的 X11/XWayland `DISPLAY`、Xephyr、`xkbcomp`、`xkb-data` 和 `xauth`。可用 `FASTBOT_XEPHYR_BIN`、`FASTBOT_XKBCOMP_BIN`、`FASTBOT_XEPHYR_LIBRARY_DIR` 指向在验收目录解包的系统软件。父桌面由独立的 Xephyr 进程连接，Chromium 只得到子屏连接。此入口用于明确获准的普通页面，可拒绝常见登录和验证码控件。自绘控件或页面脚本仍由来源控制，凭据、验证码和远程接管不在本机交回的范围内。
+
+### 本人操作 DeepSeek 并交回选中的文字
+
+在有桌面会话的同一台电脑上，用支持从命令行加载解包扩展的 Chrome for Testing 或 Chromium。提交后由 browser worker 建立人工暂停。用 `fastbot status research` 查看 `pause_version`，把交回命令里的 `1` 换成实际版本。各命令使用同一个 `--state-dir`。
+
+```powershell
+fastbot request --attended-deepseek --task-id research --request '说明所选文字在页面上的用途'
+fastbot worker --pool browser --once
+fastbot web handoff research --pause-version 1 --open --browser-executable 'C:\path\to\chrome.exe'
+```
+
+`--open` 由 FastBot 启动独立浏览器并自动配对。`paired` 表示绑定成功，`opened` 表示这个标签页完成了 `https://chat.deepseek.com/sign_in` 的顶层导航。也可用环境变量 `FASTBOT_ATTENDED_BROWSER` 提供本机可执行文件路径。交回窗口默认 600 秒，可用 `--timeout` 调整。
+
+1. 在打开的 DeepSeek 原标签页自行登录或验证。选中愿意分享的页面文字后，点击浏览器工具栏中的 **FastBot DeepSeek Handoff**。工具栏里没有图标时，可在拼图形状的「扩展程序」菜单中找到它。也可以用右键菜单中的「预览并交回 FastBot」。
+2. 核对预览里的任务、版本和原文，再点击「确认交回」。用 `fastbot worker --pool browser --once` 把文本快照转给 `fastbot worker --pool light`，再用 `fastbot status research` 查看分析结果。
+
+交回只接收绑定原标签页顶层页面的一次非编辑区选区，最多 32 KiB。扩展把确认的文字发给运行在本机回环地址的 FastBot，结果记录 `operator_selected_text`。这个记录证明的是用户交回了选中的文字，平台登录状态由本人在官方页查看。配对码只能使用一次，超时或退出后可为仍在等待的同一版本重新发起交回。用 `fastbot cancel research` 结束任务。
+
+自动打开使用本次任务独享的临时扩展和浏览器数据目录。配对后清理一次性码，交回、取消或到期时请求关闭该临时浏览器。目录未清理时，`cleanup_pending` 会报告路径。`fastbot bot gc` 回收有当前版本租约、已到期且能确认浏览器子树退出的目录及其专属锁，并在 `attended_browser_dirs_removed` 报告数量。控制进程强退后，监管进程可继续等浏览器自行关闭。旧版目录和无法取得退出证据的目录会保留。确认相应浏览器已关闭后可手动清理。
+
+手工模式可用 `fastbot web handoff-extension --output ./fastbot-handoff-extension` 导出扩展。在桌面版 Chrome 或 Edge 加载已解压扩展，运行 `fastbot web handoff research --pause-version 1`，把 `pairing_code` 粘贴到扩展面板并点击「配对并打开 DeepSeek」。之后使用相同的选区和确认操作。
+
+如果只验收登录，在 `fastbot request --attended-deepseek` 上加 `--login-only`。运行带 `--open` 的交回命令，看到 `opened` 后在官方页完成登录，再点工具栏扩展并选择「本人已登录」。也可在终端用 `fastbot web confirm-login <任务ID> --pause-version <版本>` 提交同一声明。登录专测要求同一版本先有项目打开登录页的回执，再有本人声明，之后由 browser worker 完成。普通研究任务上执行 `confirm-login` 只记录本人声明，原任务继续等待真实选区。同一场次可直接使用该命令，`fastbot status` 和 `fastbot events` 都可查看回执。
 
 ## 运行时存储
 

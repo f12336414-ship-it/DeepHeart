@@ -11,6 +11,7 @@ from pathlib import Path
 from filelock import Timeout
 
 from .assistant_runtime import assistant_checkpoint_root, assistant_operation_key, assistant_task_prefix
+from .attended_runtime import collect_attended_runtime
 from .browser import collect_browser_runtime
 from .desktop_view import collect_desktop_runtime
 from .document_view import collect_document_views
@@ -43,6 +44,7 @@ class CollectionResult:
     coding_session_roots_removed: int = 0
     document_views_removed: int = 0
     desktop_runtime_dirs_removed: int = 0
+    attended_browser_dirs_removed: int = 0
 
 
 def _owned_dir(parent: Path, target: Path) -> bool:
@@ -105,8 +107,9 @@ def _collect_assistant_checkpoints(
 def _collect_inner_agent_threads(
     provider: RuntimeStoreProvider, task: RuntimeTaskReferences, operations: list[tuple[str, int, int]],
 ) -> int:
-    threads = {assistant_graph_thread(task.thread_id, hop, lane) for _, hop, lane in operations}
-    threads.update(fork_graph_thread(task.thread_id, hop) for hop in task.fork_hops)
+    legacy = not task.structured_agent_thread_ids
+    threads = {assistant_graph_thread(task.thread_id, hop, lane, legacy=legacy) for _, hop, lane in operations}
+    threads.update(fork_graph_thread(task.thread_id, hop, legacy=legacy) for hop in task.fork_hops)
     # These legacy IDs were delimiter-based. Never delete an ID that could
     # name another task's fork or an assistant lane of a task named "fork:…".
     threads = {thread for thread in threads if not re.fullmatch(r"fork:(?:.*:)?[1-9][0-9]*:[1-4]", thread)}
@@ -189,11 +192,15 @@ def collect_runtime(
                     committed = engine.runtime_task(thread) is not None
                     if not committed and thread == relay_thread(lock_id) and provider.has_queue():
                         try:
-                            provider.queue().get(lock_id)
+                            task = provider.queue().get(lock_id)
                         except KeyError:
                             pass
                         else:
-                            committed = True
+                            # Attended research stages its selection after the queue row exists.
+                            committed = (
+                                not task.payload.get("attended") or "browser_capture" in task.payload
+                                or (isinstance(task.approval, dict) and task.approval.get("kind") == "browser_attended_selection")
+                            )
                     collected += artifacts.resolve_intake(thread, lock_id, keep=committed, older_than=cutoff)
             except Timeout:
                 continue
@@ -279,5 +286,5 @@ def collect_runtime(
         tuple(removed), tuple(checkouts), tuple(cooled), withdrawn, expired, collected,
         browser_profiles, browser_artifacts, assistant_checkpoints, assistant_model_bodies,
         relay_histories, inner_agent_threads, coding_sessions, collect_document_views(state_dir, now=now),
-        collect_desktop_runtime(now=now),
+        collect_desktop_runtime(now=now), collect_attended_runtime(state_dir, now=now),
     )

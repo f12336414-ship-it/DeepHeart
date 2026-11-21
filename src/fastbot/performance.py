@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS relay_performance (
     version INTEGER NOT NULL,
     space_id TEXT NOT NULL,
     sample TEXT NOT NULL,
+    eligible_for_optimization INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (task_id, role, version)
 );
 CREATE INDEX IF NOT EXISTS performance_for_version ON relay_performance (role, space_id, version);
@@ -61,12 +62,18 @@ class PerformanceSample:
 class PerformanceStore:
     def __init__(self, path: Path) -> None:
         self._db = _SQLite(path, _SCHEMA)
+        with self._db.write() as conn:
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(relay_performance)")}
+            if "eligible_for_optimization" not in columns:
+                # Older rows do not distinguish harvested receipts from already observed receipts.
+                conn.execute("ALTER TABLE relay_performance ADD COLUMN eligible_for_optimization INTEGER NOT NULL DEFAULT 0")
 
     def record(self, sample: PerformanceSample) -> PerformanceSample:
         with self._db.write() as conn:
             conn.execute(
                 """
-                INSERT INTO relay_performance VALUES (?, ?, ?, ?, ?) ON CONFLICT(task_id, role, version) DO NOTHING
+                INSERT INTO relay_performance (task_id, role, version, space_id, sample, eligible_for_optimization)
+                VALUES (?, ?, ?, ?, ?, 1) ON CONFLICT(task_id, role, version) DO NOTHING
                 """,
                 (sample.task_id, sample.role, sample.version, sample.space_id, _json(asdict(sample))),
             )
@@ -76,6 +83,16 @@ class PerformanceStore:
             if recorded.space_id != sample.space_id:
                 raise ValueError("An existing performance receipt belongs to a different project")
             return recorded
+
+    def optimization_eligibility(self, sample: PerformanceSample) -> bool | None:
+        """Return whether the receipt was recorded with optimization tracking, if it exists."""
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT eligible_for_optimization FROM relay_performance "
+                "WHERE task_id = ? AND role = ? AND version = ? AND space_id = ?",
+                (sample.task_id, sample.role, sample.version, sample.space_id),
+            ).fetchone()
+        return bool(row[0]) if row is not None else None
 
     def samples(self, role: str, space_id: str, version: int) -> list[PerformanceSample]:
         with self._db.connect() as conn:
@@ -215,20 +232,23 @@ def observe_relay_result(
             return samples
         optimization = RuntimeStoreExtensions(state_dir, provider).optimization()
         registry = provider.registry()
+        observe_and_stage = getattr(optimization, "observe_and_stage", None)
         for sample in samples:
             if reusable_skill_id(sample.role):
                 continue
-            optimization.observe(sample)
-            current_trial = optimization.trial(sample.role, sample.space_id)
-            trigger = current_trial is None or (
-                current_trial["phase"] == "promoted" and current_trial["candidate_version"] == sample.version
-            )
-            if (not sample.succeeded_for_role or sample.reworks) and trigger:
-                try:
-                    if registry.get(sample.role).lifecycle == "persistent":
-                        optimization.stage(registry, sample.role, sample.space_id, signal=sample)
-                except (KeyError, RegistryConflict):
-                    continue
+            if not (callable(observe_and_stage) and observe_and_stage(registry, sample)):
+                # Older injected stores own the separate observation and proposal steps.
+                optimization.observe(sample)
+                current_trial = optimization.trial(sample.role, sample.space_id)
+                trigger = current_trial is None or (
+                    current_trial["phase"] == "promoted" and current_trial["candidate_version"] == sample.version
+                )
+                if (not sample.succeeded_for_role or sample.reworks) and trigger:
+                    try:
+                        if registry.get(sample.role).lifecycle == "persistent":
+                            optimization.stage(registry, sample.role, sample.space_id, signal=sample)
+                    except (KeyError, RegistryConflict):
+                        continue
             if optimization.trial(sample.role, sample.space_id) is not None:
                 optimization.evaluate_authorized(registry, sample.role, sample.space_id)
         return samples

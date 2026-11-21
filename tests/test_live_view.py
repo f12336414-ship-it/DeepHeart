@@ -14,6 +14,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import pytest
 
+from fastbot import live_view
 from fastbot.browser import BrowserService
 from fastbot.live_view import BrowserLiveView, LiveSnapshot, serve_local_view
 
@@ -128,13 +129,22 @@ def test_operator_panel_requires_token_origin_version_and_query_fields(tmp_path)
         pytest.fail("The local viewer still listens after the session ended")
 
 
-def test_operator_listener_expires_without_an_action():
-    deadline = time.time() + 0.8
+@pytest.mark.parametrize(
+    ("lifetime", "wall_change"), [(0.8, 0), (0.8, -60), (60, 120)],
+    ids=["normal-clock", "wall-rollback", "wall-forward"],
+)
+def test_operator_listener_expires_without_an_action(monkeypatch, lifetime, wall_change):
+    offset = 0
+    monkeypatch.setattr(live_view, "time", SimpleNamespace(
+        time=lambda: time.time() + offset, monotonic=time.monotonic,
+    ))
+    deadline = time.time() + lifetime
     port = SimpleNamespace(
         snapshot=lambda **kwargs: LiveSnapshot("awaiting_operator", 2, expires_at=deadline),
         command=lambda *args: pytest.fail("Snapshot-only use must never issue a browser command"),
     )
     url, thread = _panel(port)
+    offset = wall_change
     thread.join(timeout=3)
     assert not thread.is_alive()
     with pytest.raises(OSError), socket.create_connection(("127.0.0.1", urlsplit(url).port), timeout=1):

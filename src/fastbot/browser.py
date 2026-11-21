@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS browser_artifact_pins (
 _MAX_BODY = 4 * 1024**2
 _RESPONSE_HEADERS = {"content-type", "content-encoding", "content-security-policy", "location", "set-cookie"}
 _TERMINAL_BROWSER_STATES = frozenset({"complete", "failed", "canceled", "expired"})
+DEEPSEEK_RESEARCH_URL = "https://chat.deepseek.com/"
 AUTHENTICATION_REQUIRED = "authentication_required"
 _LEGACY_AUTHENTICATION = "authentication or verification"
 _AUTHENTICATION_NOTICE = (
@@ -761,6 +762,17 @@ def configure(parser: argparse.ArgumentParser) -> None:
     export.add_argument("task_id")
     export.add_argument("artifact_id")
     export.add_argument("--output", type=Path, required=True)
+    handoff = commands.add_parser("handoff", help="pair a local browser with a paused DeepSeek research task")
+    handoff.add_argument("task_id")
+    handoff.add_argument("--pause-version", type=int, required=True)
+    handoff.add_argument("--timeout", type=int, default=600, metavar="SECONDS")
+    handoff.add_argument("--open", action="store_true", help="open and bind a temporary browser at DeepSeek sign-in")
+    handoff.add_argument("--browser-executable", type=Path, help="Chrome for Testing or Chromium executable used with --open")
+    login = commands.add_parser("confirm-login", help="record your own DeepSeek sign-in confirmation for a paused task")
+    login.add_argument("task_id")
+    login.add_argument("--pause-version", type=int, required=True)
+    extension = commands.add_parser("handoff-extension", help="export the unpacked Chrome/Edge handoff extension")
+    extension.add_argument("--output", type=Path, required=True)
 
 
 def _fields(values: list[str]) -> dict[str, str]:

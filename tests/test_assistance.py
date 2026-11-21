@@ -516,8 +516,13 @@ def test_readonly_internal_bot_retrieves_same_project_memory_from_external_bot(t
     assert delivered["status"] == "succeeded"
 
 
-def test_native_fork_correlates_lane_outcomes_and_preserves_partial_success(tmp_path):
+@pytest.mark.parametrize("legacy_ids", [False, True])
+def test_native_fork_correlates_lane_outcomes_and_preserves_partial_success(tmp_path, monkeypatch, legacy_ids):
+    from fastbot.assistance import AgentLane
+    from fastbot.engine import assistant_graph_thread, fork_graph_thread
+    from fastbot.parallel import run_fork
     from fastbot.runtime_gc import collect_runtime
+    from fastbot.runtime_stores import SQLiteRuntimeStores
 
     barrier = Barrier(2, timeout=12)
     opening = _Scripted(responses=[
@@ -549,7 +554,37 @@ def test_native_fork_correlates_lane_outcomes_and_preserves_partial_success(tmp_
         return model
 
     state = tmp_path / "state"
-    result = RelayEngine(state, assistant_model_factory=factory).start_assistance(
+    stores = SQLiteRuntimeStores(state)
+    engine = RelayEngine(state, assistant_model_factory=factory, stores=stores)
+    if legacy_ids:
+        drive = RelayEngine._drive
+
+        def drive_legacy(self, graph, config, initial, hops):
+            if initial is not None:
+                initial.pop("structured_agent_thread_ids", None)
+            return drive(self, graph, config, initial, hops)
+
+        monkeypatch.setattr(RelayEngine, "_drive", drive_legacy)
+        lane_threads = {"fork:1:1", "fork:1:2"}
+        expected_before = lane_threads | {"fork:1:0", "fork:fork:1"}
+        expected_remaining = lane_threads
+    else:
+        # The old fork of task "1" and the old lane of task "fork" shared this ID.
+        legacy_fork = "fork:1:1"
+        state.mkdir(mode=0o700)
+        with stores.checkpoints.agents() as saver:
+            run_fork(
+                [AgentLane(to_bot_id="analyst", goal="Keep the historical result")],
+                lambda index, lane: {"index": index, "role": lane.to_bot_id, "status": "succeeded",
+                                     "summary": lane.goal, "artifact_ids": []},
+                saver, legacy_fork,
+            )
+        expected_remaining = {legacy_fork}
+        expected_before = expected_remaining | {
+            assistant_graph_thread("fork", 1, lane) for lane in range(3)
+        } | {fork_graph_thread("fork", 1)}
+
+    result = engine.start_assistance(
         "Analyze the two branches in parallel", task_id="fork", max_hops=3,
     )
     assert result["status"] == "partial"
@@ -563,11 +598,16 @@ def test_native_fork_correlates_lane_outcomes_and_preserves_partial_success(tmp_
 
     with sqlite3.connect(state / "agent-checkpoints.sqlite") as conn:
         before = {row[0] for row in conn.execute("SELECT DISTINCT thread_id FROM checkpoints")}
-    assert before == {"fork:1:0", "fork:1:1", "fork:1:2", "fork:fork:1"}
-    assert collect_runtime(state, retention_seconds=0).agent_checkpoint_threads_removed == 2
+    assert before == expected_before
+    task = engine.runtime_task("fork")
+    assert task is not None and task.checkpoint_at is not None and not task.resumable
+    before_expiry = collect_runtime(state, retention_seconds=60, now=task.checkpoint_at + 59)
+    assert before_expiry.agent_checkpoint_threads_removed == 0
+    expired = collect_runtime(state, retention_seconds=60, now=task.checkpoint_at + 60)
+    assert expired.agent_checkpoint_threads_removed == (2 if legacy_ids else 4)
     with sqlite3.connect(state / "agent-checkpoints.sqlite") as conn:
         remaining = {row[0] for row in conn.execute("SELECT DISTINCT thread_id FROM checkpoints")}
-    assert remaining == {"fork:1:1", "fork:1:2"}
+    assert remaining == expected_remaining
     assert RelayEngine(state).status("fork") == result
 
 

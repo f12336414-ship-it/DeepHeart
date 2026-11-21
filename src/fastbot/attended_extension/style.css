@@ -1,0 +1,8 @@
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.55; }
+body { margin: 0; }
+main { max-width: 42rem; margin: 3rem auto; padding: 0 1.25rem; }
+label, input { display: block; }
+input { box-sizing: border-box; width: 100%; margin: .35rem 0 1rem; }
+input, button { padding: .55rem .7rem; font: inherit; }
+button + button { margin-inline-start: .5rem; }
+pre { min-height: 3rem; max-height: 50vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid GrayText; padding: 1rem; }

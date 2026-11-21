@@ -1,12 +1,29 @@
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+from types import SimpleNamespace
+
+import pytest
+
 from fastbot.optimization import OptimizationStore, ReplayCase
 from fastbot.performance import PerformanceSample, PerformanceStore, observe_relay_result
 from fastbot.registry import BotCard, BotRegistry
-from dataclasses import replace
+from fastbot.runtime_stores import SQLiteRuntimeStores
+from fastbot.store import _json
 
 
 def sample(task, version=1, success=True, reworks=0):
     return PerformanceSample(task, "space", "coder", version, success, 1, reworks, 0 if success else 1,
                              success, None, None, 0)
+
+
+def receipt(task, version=1, *, success=False, space="space"):
+    return {
+        "task_id": task, "space_id": space, "status": "succeeded" if success else "failed",
+        "last_test_returncode": 0 if success else 1,
+        "trace": [{"role": "coder", "bot_version": version, "number": 1,
+                   "outcome": "approved" if success else "rejected"}],
+    }
 
 
 def test_reviewed_history_and_real_cohort_observations_gate_promotion_and_rollback(tmp_path):
@@ -55,6 +72,9 @@ def test_reviewed_history_and_real_cohort_observations_gate_promotion_and_rollba
 def test_engine_receipt_harvest_tallies_work_without_storing_raw_transcript(tmp_path):
     registry = BotRegistry(tmp_path / "relay.sqlite")
     registry.register(BotCard("coder", "Coder", "Code", "initial"))
+    optimizer = OptimizationStore(tmp_path)
+    optimizer.observe(sample("final", success=False))
+    assert optimizer.trial("coder", "space") is None
     report = {"task_id": "final", "space_id": "space", "status": "failed", "last_test_returncode": 1,
               "summary": "Sensitive canary string", "trace": [
                   {"role": "coder", "bot_version": 1, "number": 1, "outcome": "rejected", "summary": "Raw source canary"},
@@ -62,21 +82,16 @@ def test_engine_receipt_harvest_tallies_work_without_storing_raw_transcript(tmp_
     assert observe_relay_result(tmp_path, report)[0].test_returncode == 1
     assert observe_relay_result(tmp_path, report)[0].test_returncode == 1
     assert len(PerformanceStore(tmp_path / "reflection.sqlite").samples("coder", "space", 1)) == 1
-    trial = OptimizationStore(tmp_path).trial("coder", "space")
+    trial = optimizer.trial("coder", "space")
     assert trial["phase"] == "draft" and registry.get("coder").version == 1
     assert "canary" not in str(PerformanceStore(tmp_path / "reflection.sqlite").samples("coder", "space", 1))
-from concurrent.futures import ThreadPoolExecutor
-
 
 
 def test_replaying_prior_performance_sample_preserves_published_evidence(tmp_path):
     import hashlib
-    import sqlite3
-    from dataclasses import asdict
 
     from fastbot.memory import MemoryPrincipal, MemoryStore
     from fastbot.performance import record_relay_result
-    from fastbot.store import _json
 
     db = tmp_path / "reflection.sqlite"
     PerformanceStore(db)
@@ -84,7 +99,8 @@ def test_replaying_prior_performance_sample_preserves_published_evidence(tmp_pat
     for field in ("settled_usage", "incomplete_usage_operations", "user_corrections"):
         del old[field]
     with sqlite3.connect(db) as conn:
-        conn.execute("INSERT INTO relay_performance VALUES (?, ?, ?, ?, ?)", ("previous", "coder", 1, "space", _json(old)))
+        conn.execute("INSERT INTO relay_performance (task_id, role, version, space_id, sample) VALUES (?, ?, ?, ?, ?)",
+                     ("previous", "coder", 1, "space", _json(old)))
 
     memory = MemoryStore(tmp_path / "memory.sqlite")
     principal = MemoryPrincipal("previous", "coder", "space", can_write=True)
@@ -120,7 +136,7 @@ def test_scoped_release_can_run_two_generations_and_roll_back_to_previous(tmp_pa
             if all(len(value) >= 3 for value in cohorts.values()):
                 break
         for task in cohorts[baseline][:3]:
-            optimizer.observe(sample(task, baseline, success=True, reworks=1))
+            optimizer.observe(sample(task, baseline, success=baseline != 1, reworks=1))
         for task in cohorts[candidate][:3]:
             optimizer.observe(sample(task, candidate))
         assert optimizer.trial("coder", "space")["phase"] == "promoted"
@@ -132,6 +148,12 @@ def test_scoped_release_can_run_two_generations_and_roll_back_to_previous(tmp_pa
         optimizer.observe(sample(task, 3, success=False, reworks=3))
     assert optimizer.trial("coder", "space")["phase"] == "rolled_back"
     assert optimizer.assign("coder", "space", "after-rollback", default=1) == 2
+    observe_relay_result(tmp_path, receipt("late-inactive", 3), strict=True)
+    observe_relay_result(tmp_path, receipt("late-global", 1), strict=True)
+    assert optimizer.trial("coder", "space")["phase"] == "rolled_back"
+    observe_relay_result(tmp_path, receipt("after-rollback", 2), strict=True)
+    recovered = optimizer.trial("coder", "space")
+    assert (recovered["phase"], recovered["baseline_version"], recovered["authority_version"]) == ("draft", 2, 1)
 
 
 def test_concurrent_stage_is_idempotent_and_isolated_by_project(tmp_path):
@@ -163,3 +185,142 @@ def test_different_measured_failures_form_different_permission_neutral_candidate
     assert test_card.tools == review_card.tools == ("code",)
     assert test_card.permissions == review_card.permissions == {"edit"}
     assert optimizer.evaluate_authorized(registry, "coder", "space")["hold_reason"] == "historical_corpus_not_authorized"
+
+
+def test_rollback_retries_only_new_stable_failures_and_skips_rejected_recipe(tmp_path):
+    registry = BotRegistry(tmp_path / "relay.sqlite")
+    original = registry.register(BotCard("coder", "Coder", "Code", "seed", tools=("code",), permissions={"edit"}))
+    optimizer = OptimizationStore(tmp_path)
+    history = PerformanceStore(tmp_path / "reflection.sqlite")
+    original_signal = receipt("original")
+    during_draft = receipt("during-draft")
+    observe_relay_result(tmp_path, original_signal, strict=True)
+    observe_relay_result(tmp_path, during_draft, strict=True)
+    first = optimizer.trial("coder", "space")["candidate_version"]
+    first_card = registry.get_version("coder", first, include_candidate=True)
+    cases = tuple(ReplayCase(f"history-{i}", f"case {i}", "correct") for i in range(3))
+    for case in cases:
+        history.record(sample(case.task_id))
+    qualified = optimizer.evaluate(
+        registry, "coder", "space", cases, corpus_digest="fixture",
+        ask=lambda system, prompt, _: "correct" if system == first_card.system_prompt or prompt.endswith("0") else "incorrect",
+    )
+    assert qualified["phase"] == "canary"
+    cohorts = {1: [], first: []}
+    for i in range(300):
+        task = f"canary-{i}"
+        cohorts[optimizer.assign("coder", "space", task, default=1)].append(task)
+        if all(len(cohort) >= 3 for cohort in cohorts.values()):
+            break
+    standalone_control = cohorts[1][0]
+    optimizer.observe(sample(standalone_control, success=False))
+    for task in cohorts[1][1:3]:
+        observe_relay_result(tmp_path, receipt(task, success=True), strict=True)
+    for task in cohorts[first][:3]:
+        observe_relay_result(tmp_path, receipt(task, first), strict=True)
+    rolled_back = optimizer.trial("coder", "space")
+    assert rolled_back["phase"] == "rolled_back"
+    for report in (original_signal, during_draft, receipt(standalone_control), receipt("late-canary", first)):
+        observe_relay_result(tmp_path, report, strict=True)
+    assert optimizer.trial("coder", "space") == rolled_back
+    assert len(registry.list_versions("coder")) == 2
+
+    new_signal = receipt("fresh", optimizer.assign("coder", "space", "fresh", default=1))
+    with ThreadPoolExecutor(max_workers=6) as threads:
+        reports = [original_signal, new_signal, receipt("other-fresh"), new_signal, during_draft, new_signal]
+        assert all(threads.map(lambda report: observe_relay_result(tmp_path, report, strict=True), reports))
+    recovered = optimizer.trial("coder", "space")
+    assert recovered["phase"] == "draft" and recovered["baseline_version"] == 1
+    recovered_card = registry.get_version("coder", recovered["candidate_version"], include_candidate=True)
+    assert "For each review finding" in recovered_card.system_prompt
+    assert replace(recovered_card, version=1, system_prompt=original.system_prompt) == original
+    assert len(registry.list_versions("coder")) == 3
+
+    observe_relay_result(tmp_path, receipt("isolated", space="other"), strict=True)
+    other = optimizer.trial("coder", "other")
+    assert registry.get_version("coder", other["candidate_version"], include_candidate=True).system_prompt == first_card.system_prompt
+
+
+def test_legacy_first_receipt_can_resume_without_reusing_legacy_history(tmp_path):
+    registry = BotRegistry(tmp_path / "relay.sqlite")
+    registry.register(BotCard("coder", "Coder", "Code", "seed"))
+    with sqlite3.connect(tmp_path / "reflection.sqlite") as conn:
+        conn.execute("""
+            CREATE TABLE relay_performance (
+                task_id TEXT NOT NULL, role TEXT NOT NULL, version INTEGER NOT NULL, space_id TEXT NOT NULL,
+                sample TEXT NOT NULL, PRIMARY KEY (task_id, role, version)
+            )
+            """)
+        for task in ("old-first", "old-later"):
+            conn.execute("INSERT INTO relay_performance VALUES (?, 'coder', 1, 'space', ?)",
+                         (task, _json(asdict(sample(task, success=False)))))
+    observe_relay_result(tmp_path, receipt("old-first"), strict=True)
+    optimizer = OptimizationStore(tmp_path)
+    assert optimizer.trial("coder", "space")["phase"] == "draft"
+    with optimizer._db.write() as conn:
+        conn.execute("UPDATE optimization_trials SET phase = 'rolled_back'")
+    observe_relay_result(tmp_path, receipt("old-later"), strict=True)
+    assert optimizer.trial("coder", "space")["phase"] == "rolled_back"
+    observe_relay_result(tmp_path, receipt("current"), strict=True)
+    assert optimizer.trial("coder", "space")["phase"] == "draft"
+
+
+def test_retry_after_registry_proposal_resumes_same_receipt_and_version(tmp_path, monkeypatch):
+    registry = BotRegistry(tmp_path / "relay.sqlite")
+    registry.register(BotCard("coder", "Coder", "Code", "seed"))
+    propose = BotRegistry.propose_version
+
+    def interrupt(self, *args, **kwargs):
+        propose(self, *args, **kwargs)
+        raise RuntimeError("Interrupted after writing the registry proposal")
+
+    report = receipt("interrupted")
+    with monkeypatch.context() as patch:
+        patch.setattr(BotRegistry, "propose_version", interrupt)
+        with pytest.raises(RuntimeError, match="Interrupted"):
+            observe_relay_result(tmp_path, report, strict=True)
+    optimizer = OptimizationStore(tmp_path)
+    assert optimizer.trial("coder", "space") is None
+    assert len(registry.list_versions("coder")) == 2
+    observe_relay_result(tmp_path, report, strict=True)
+    assert optimizer.trial("coder", "space")["candidate_version"] == 2
+    assert len(registry.list_versions("coder")) == 2
+
+
+@pytest.mark.parametrize("custom_optimization", [True, False])
+def test_reflection_supports_injected_stores_with_legacy_public_methods(tmp_path, custom_optimization):
+    builtin = SQLiteRuntimeStores(tmp_path)
+    builtin.registry().register(BotCard("coder", "Coder", "Code", "seed"))
+    ledger = {}
+    calls = []
+    trial = None
+
+    def record(sample):
+        key = (sample.task_id, sample.role, sample.version)
+        return ledger.setdefault(key, sample)
+
+    def stage(registry, role, space, *, signal):
+        nonlocal trial
+        calls.append(("stage", role, space, signal.task_id))
+        trial = {"phase": "draft"}
+        return trial
+
+    performance = SimpleNamespace(record=record)
+    stores = SimpleNamespace(registry=builtin.registry, memory=builtin.memory, performance=lambda: performance)
+    if custom_optimization:
+        optimizer = SimpleNamespace(
+            observe=lambda sample: calls.append(("observe", sample.task_id)),
+            trial=lambda role, space: trial,
+            stage=stage,
+            evaluate_authorized=lambda registry, role, space: calls.append(("evaluate", role, space)),
+        )
+        stores.optimization = lambda: optimizer
+
+    result = observe_relay_result(tmp_path, receipt("legacy-provider"), strict=True, stores=stores)
+    assert result == list(ledger.values()) and len(result) == 1
+    if custom_optimization:
+        assert calls == [
+            ("observe", "legacy-provider"), ("stage", "coder", "space", "legacy-provider"), ("evaluate", "coder", "space"),
+        ]
+    else:
+        assert OptimizationStore(tmp_path).trial("coder", "space")["phase"] == "draft"

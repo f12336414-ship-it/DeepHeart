@@ -127,9 +127,13 @@ def _page(snapshot: LiveSnapshot, waiting: bool, error: str = "") -> bytes:
 
 def serve_local_view(port: LiveViewPort, on_ready: Callable[[str, float], None]) -> None:
     initial = port.snapshot()
-    if not initial.actionable or initial.expires_at is None:
-        raise ValueError("An active browser handoff is required. Start it with web start --live.")
+    started = time.monotonic()
+    wall_now = time.time()
     expires_at = initial.expires_at
+    if initial.status != "awaiting_operator" or expires_at is None or not wall_now < expires_at:
+        raise ValueError("An active browser handoff is required. Start it with web start --live.")
+    # Keep the absolute cutoff and cap the local listener's lifetime at the initial remaining time.
+    deadline = started + (expires_at - wall_now)
     path = "/" + secrets.token_urlsafe(32) + "/"
     terminal_at = None
 
@@ -209,7 +213,14 @@ def serve_local_view(port: LiveViewPort, on_ready: Callable[[str, float], None])
     with LocalServer(("127.0.0.1", 0), Handler) as server:
         authority = f"127.0.0.1:{server.server_port}"
         on_ready(f"http://{authority}{path}", expires_at)
-        while time.time() < expires_at and (terminal_at is None or time.monotonic() < terminal_at):
+        while True:
+            now = time.monotonic()
+            remaining = min(expires_at - time.time(), deadline - now)
+            if terminal_at is not None:
+                remaining = min(remaining, terminal_at - now)
+            if remaining <= 0:
+                break
+            server.timeout = min(LocalServer.timeout, remaining)
             server.handle_request()
             if terminal_at is None and port.snapshot().status not in {"running", "awaiting_operator"}:
                 terminal_at = time.monotonic() + 3
