@@ -10,9 +10,9 @@ from queue import Queue
 
 import pytest
 
-from fastbot.browser import AuthorizedOrigin, BrowserService
-from fastbot.desktop_view import _runtime_root, collect_desktop_runtime
-from fastbot.sandbox import LinuxSandbox, SandboxLimits, ToolBlockedError
+from fastbot.capabilities.browser.browser import AuthorizedOrigin, BrowserService
+from fastbot.capabilities.browser.desktop_view import _runtime_root, collect_desktop_runtime
+from fastbot.runtime.sandbox import LinuxSandbox, SandboxLimits, ToolBlockedError
 from test_browser import _http, _native_tools
 
 
@@ -148,7 +148,7 @@ def test_native_desktop_controller_death_expires_without_named_authorization(wor
 def test_verified_socket_rejects_missing_regular_file_and_symlink(tmp_path, monkeypatch):
     import stat as stat_mod
 
-    from fastbot.sandbox import verified_socket
+    from fastbot.runtime.sandbox import verified_socket
 
     missing = tmp_path / "missing.sock"
     with pytest.raises(ToolBlockedError, match="unavailable"):

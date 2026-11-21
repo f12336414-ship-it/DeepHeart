@@ -8,9 +8,9 @@ from tempfile import TemporaryDirectory
 import pytest
 from langchain_core.embeddings import Embeddings
 
-from fastbot.memory import MemoryPrincipal, MemoryStore
-from fastbot.memory_mcp import memory_stdio_socket
-from fastbot.memory_vectors import MemoryVectorIndex
+from fastbot.memory.memory import MemoryPrincipal, MemoryStore
+from fastbot.memory.memory_mcp import memory_stdio_socket
+from fastbot.memory.memory_vectors import MemoryVectorIndex
 
 
 class _Synonyms(Embeddings):

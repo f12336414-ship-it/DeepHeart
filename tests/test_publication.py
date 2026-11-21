@@ -2,13 +2,13 @@ import json
 
 import pytest
 
-from fastbot import publication
-from fastbot.cli import main
-from fastbot.engine import RelayEngine, RelayError
-from fastbot.scheduler import TaskConflict
-from fastbot.store import EffectNotStarted, IndeterminateEffect
-from fastbot.worker import CodingWorker, queue_for, submit_coding_task
-from fastbot.workspace import WorkspaceError
+from fastbot.capabilities.coding import publication
+from fastbot.entrypoints.cli import main
+from fastbot.workflows.engine import RelayEngine, RelayError
+from fastbot.scheduling.scheduler import TaskConflict
+from fastbot.runtime.storage.store import EffectNotStarted, IndeterminateEffect
+from fastbot.scheduling.worker import CodingWorker, queue_for, submit_coding_task
+from fastbot.capabilities.coding.workspace import WorkspaceError
 
 from test_relay import _TEST, FixtureRunner
 from test_workspace import git, repo
@@ -220,7 +220,7 @@ def _policy(path, remote, *, default="allow", decision="require_approval"):
 
 @pytest.mark.parametrize("changed", ["policy", "destination"])
 def test_risk_policy_reprompts_when_former_approval_no_longer_describes_action(tmp_path, repo, remote, monkeypatch, changed):
-    from fastbot.channels import LocalChannels
+    from fastbot.entrypoints.channels import LocalChannels
 
     rules = tmp_path / "risk.json"
     _policy(rules, remote)
@@ -255,8 +255,8 @@ def test_risk_policy_reprompts_when_former_approval_no_longer_describes_action(t
 
 
 def test_manual_publish_uses_same_approval_channel_and_refuses_unimplemented_actions(tmp_path, repo, remote, monkeypatch, capsys):
-    from fastbot.channels import LocalChannels
-    from fastbot.risk_policy import RiskDenied, RiskPolicy
+    from fastbot.entrypoints.channels import LocalChannels
+    from fastbot.runtime.risk_policy import RiskDenied, RiskPolicy
 
     rules = tmp_path / "risk.json"
     _policy(rules, remote)
@@ -307,11 +307,11 @@ def test_risk_policy_change_after_target_read_still_blocks_dispatch(tmp_path, re
 
 
 def test_canonical_remote_branch_validation_and_deterministic_push_retry(tmp_path, repo, remote, monkeypatch):
-    from fastbot.publication import canonical_https_remote_key, publish_tree, validate_branch_name
-    from fastbot.risk_policy import RiskDenied, RiskPolicy, publication_approval
-    from fastbot.store import EffectNotStarted, EffectStore
-    from fastbot.worker import queue_for, submit_publication_approval
-    from fastbot.workspace import Workspace, WorkspaceError
+    from fastbot.capabilities.coding.publication import canonical_https_remote_key, publish_tree, validate_branch_name
+    from fastbot.runtime.risk_policy import RiskDenied, RiskPolicy, publication_approval
+    from fastbot.runtime.storage.store import EffectNotStarted, EffectStore
+    from fastbot.scheduling.worker import queue_for, submit_publication_approval
+    from fastbot.capabilities.coding.workspace import Workspace, WorkspaceError
 
     base_url = "HTTPS://Example.COM.:443/Org/Repo/"
     assert canonical_https_remote_key(base_url) == canonical_https_remote_key("https://example.com/Org/Repo.git")

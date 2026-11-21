@@ -13,20 +13,22 @@ from pathlib import Path
 
 import pytest
 
-from fastbot.memory import MemoryPrincipal, MemoryStore
-from fastbot.runner import (
+from fastbot.memory.memory import MemoryPrincipal, MemoryStore
+from fastbot.capabilities.coding.runner import (
     ToolBlockedError,
     ToolExecutionError,
     ToolRunner,
     _codex_result,
     _claude_command,
+    coder_session_root,
+)
+from fastbot.runtime.models.gateway import (
     _claude_request,
     _Endpoint,
     _gemini_request,
     _model_capability,
-    coder_session_root,
 )
-from fastbot.sandbox import LinuxSandbox, ProcessResult, SandboxLimits
+from fastbot.runtime.sandbox import LinuxSandbox, ProcessResult, SandboxLimits
 
 
 def test_codex_events_require_an_explicit_successful_turn():
@@ -60,7 +62,7 @@ def test_restricted_claude_file_tools_and_session_binding(tmp_path, monkeypatch)
     monkeypatch.setattr(runner, "preflight", lambda: None)
     monkeypatch.setattr(runner, "_prepare_state", lambda: state)
     monkeypatch.setattr(_Endpoint, "from_environment", lambda _: None)
-    monkeypatch.setattr("fastbot.runner._model_capability",
+    monkeypatch.setattr("fastbot.capabilities.coding.runner._model_capability",
                         lambda *_: nullcontext((tmp_path / "model.sock", tmp_path)))
     session_id = "019dd34a-7d50-7a71-ac49-2de2871a88a1"
     calls = []
@@ -266,7 +268,7 @@ def test_systemd_reclaims_scope_after_controller_is_killed(tmp_path):
     sandbox.preflight()
     launch = """
 from pathlib import Path
-from fastbot.sandbox import LinuxSandbox
+from fastbot.runtime.sandbox import LinuxSandbox
 
 hostile = "import signal, time; from pathlib import Path; " \\
           "signal.signal(signal.SIGTERM, signal.SIG_IGN); Path('started').touch(); " \\
@@ -587,14 +589,16 @@ def test_model_gateway_request_hardening_and_zero_success_cli_error(tmp_path, mo
     from types import SimpleNamespace
     from urllib.parse import urlsplit
 
-    from fastbot.runner import (
+    from fastbot.capabilities.coding.runner import (
+        ToolBlockedError,
+        ToolRunner,
+    )
+    from fastbot.runtime.models.gateway import (
         _LAST_CAPABILITY_DIAGNOSTICS,
         _Endpoint,
         _claude_request,
         _gemini_request,
         _model_request,
-        ToolBlockedError,
-        ToolRunner,
     )
 
     claude_ep = _Endpoint(urlsplit("https://api.example.invalid/v1"), "k", "claude")
@@ -664,7 +668,7 @@ def test_model_gateway_request_hardening_and_zero_success_cli_error(tmp_path, mo
 
     monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", "https://api.example.invalid/v1")
     monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "secret-key")
-    monkeypatch.setattr("fastbot.runner._model_capability", fake_capability)
+    monkeypatch.setattr("fastbot.capabilities.coding.runner._model_capability", fake_capability)
     runner = ToolRunner(tmp_path / "state", FakeSandbox(), tmp_path / "codex", "m", "m")
     with pytest.raises(ToolBlockedError, match="before completing an admitted model request"):
         runner._invoke("hi", tmp_path, None, tmp_path / "home", "m")

@@ -8,12 +8,12 @@ from threading import Event
 
 import pytest
 
-from fastbot.cli import _run_worker, main
-from fastbot.engine import RelayEngine, RelayError, task_lock
-from fastbot import workspace as workspace_module
-from fastbot.runner import CodeResult, ReviewResult, TestResult as RunTestResult, ToolBlockedError, ToolExecutionError
-from fastbot.scheduler import TaskConflict
-from fastbot.worker import CodingWorker, queue_for, submit_coding_task
+from fastbot.entrypoints.cli import _run_worker, main
+from fastbot.workflows.engine import RelayEngine, RelayError, task_lock
+from fastbot.capabilities.coding import workspace as workspace_module
+from fastbot.capabilities.coding.runner import CodeResult, ReviewResult, TestResult as RunTestResult, ToolBlockedError, ToolExecutionError
+from fastbot.scheduling.scheduler import TaskConflict
+from fastbot.scheduling.worker import CodingWorker, queue_for, submit_coding_task
 
 from test_workspace import git, repo
 
@@ -176,7 +176,9 @@ def test_known_prelaunch_failure_can_retry_without_repeating_completed_code(tmp_
 
 
 def test_cli_approved_patch_is_exported_without_running_tools(tmp_path, repo, capsys):
-    from fastbot.store import ArtifactStore
+    from unittest.mock import patch
+
+    from fastbot.runtime.storage.store import ArtifactStore
 
     state = tmp_path / "state"
     runner = FixtureRunner()
@@ -193,7 +195,10 @@ def test_cli_approved_patch_is_exported_without_running_tools(tmp_path, repo, ca
     status = json.loads(capsys.readouterr().out)
     assert status["status"] == "succeeded"
     artifacts = ArtifactStore(state / "relay.sqlite")
-    orphan = artifacts.put("cli", "unused.txt", "unreferenced bytes")
+    # This fixture is already expired when the CLI starts collection.
+    with patch("fastbot.runtime.storage.store.time") as store_clock:
+        store_clock.time.return_value = 0
+        orphan = artifacts.put("cli", "unused.txt", "unreferenced bytes")
     assert main([*common, "bot", "gc", "--retention", "0"]) == 0
     assert json.loads(capsys.readouterr().out)["artifacts_removed"] >= 1
     with pytest.raises(KeyError):
@@ -207,8 +212,8 @@ def test_cli_approved_patch_is_exported_without_running_tools(tmp_path, repo, ca
 
 
 def test_finalized_relay_schedules_p3_reflection_and_reflection_failure_cannot_change_delivery(tmp_path, repo, monkeypatch):
-    from fastbot.performance import PerformanceStore
-    from fastbot.worker import CodingWorker, queue_for
+    from fastbot.bots.lifecycle.performance import PerformanceStore
+    from fastbot.scheduling.worker import CodingWorker, queue_for
 
     state = tmp_path / "state"
     runner = FixtureRunner()
@@ -237,7 +242,7 @@ def test_finalized_relay_schedules_p3_reflection_and_reflection_failure_cannot_c
 
 
 def test_reflection_sweep_closes_crash_after_queue_delivery(tmp_path, repo, monkeypatch):
-    from fastbot import worker as worker_module
+    from fastbot.scheduling import worker as worker_module
 
     state = tmp_path / "state"
     queue = worker_module.queue_for(state)
@@ -266,9 +271,9 @@ def test_authorized_p3_replays_once_with_bounded_usage_after_worker_recovery(tmp
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
-    from fastbot.model_router import ModelRouter
-    from fastbot.optimization import OptimizationStore
-    from fastbot.performance import PerformanceSample, PerformanceStore
+    from fastbot.runtime.models.model_router import ModelRouter
+    from fastbot.bots.lifecycle.optimization import OptimizationStore
+    from fastbot.bots.lifecycle.performance import PerformanceSample, PerformanceStore
 
     state = tmp_path / "state"
     report = RelayEngine(state, FixtureRunner).start(repo, "Set the answer", _TEST, task_id="source")
@@ -341,9 +346,9 @@ def test_authorized_p3_replays_once_with_bounded_usage_after_worker_recovery(tmp
 
 
 def test_live_relay_pins_qualified_canary_version_only_in_its_project(tmp_path, repo):
-    from fastbot.memory import MemoryStore
-    from fastbot.optimization import OptimizationStore, ReplayCase
-    from fastbot.performance import PerformanceSample, PerformanceStore
+    from fastbot.memory.memory import MemoryStore
+    from fastbot.bots.lifecycle.optimization import OptimizationStore, ReplayCase
+    from fastbot.bots.lifecycle.performance import PerformanceSample, PerformanceStore
 
     state = tmp_path / "state"
     engine = RelayEngine(state, FixtureRunner)
@@ -526,10 +531,10 @@ def test_follow_up_steer_rollback_on_cancel_watchdog_and_cli_model_preflight(tmp
     import sqlite3
     from types import SimpleNamespace
 
-    from fastbot import cli as cli_mod
-    from fastbot.engine import RelayCancelled
-    from fastbot.scheduler import TaskControl, TaskQueue
-    from fastbot.store import EffectStore
+    from fastbot.entrypoints import cli as cli_mod
+    from fastbot.workflows.engine import RelayCancelled
+    from fastbot.scheduling.scheduler import TaskControl, TaskQueue
+    from fastbot.runtime.storage.store import EffectStore
 
     # 1. Steer after review approval during follow_up re-routes to coder and hides approved_tree/patch.
     state = tmp_path / "steer_state"

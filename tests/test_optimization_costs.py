@@ -3,11 +3,11 @@ import sqlite3
 
 import pytest
 
-from fastbot.model_router import BudgetStore, ModelSpec, TokenUsage
-from fastbot.optimization import OptimizationStore, ReplayCase
-from fastbot.performance import PerformanceSample, PerformanceStore, observe_relay_result
-from fastbot.registry import BotCard, BotRegistry
-from fastbot.store import _json
+from fastbot.runtime.models.model_router import BudgetStore, ModelSpec, TokenUsage
+from fastbot.bots.lifecycle.optimization import OptimizationStore, ReplayCase
+from fastbot.bots.lifecycle.performance import PerformanceSample, PerformanceStore, observe_relay_result
+from fastbot.bots.registry import BotCard, BotRegistry
+from fastbot.runtime.storage.store import _json
 
 
 def _canary(state):

@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from fastbot import browser as browser_service
-from fastbot.cli import main
+from fastbot.capabilities.browser import browser as browser_service
+from fastbot.entrypoints.cli import main
 
 
 _FIXTURE = r"""

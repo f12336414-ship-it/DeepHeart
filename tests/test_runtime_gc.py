@@ -9,19 +9,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from fastbot.channels import LocalChannels
-from fastbot.assistant_runtime import AssistantJournal, assistant_checkpoint_root, assistant_operation_key
-from fastbot.engine import RelayEngine, RelayError, assistant_graph_thread, task_lock
-from fastbot.model_router import BudgetStore, ModelSpec, TokenUsage
-from fastbot.registry import BotCard, BotRegistry
-from fastbot.risk_policy import publication_approval
-from fastbot.runner import coder_session_root, review_session_root
-from fastbot import runtime_gc
-from fastbot.runtime_gc import collect_runtime
-from fastbot.runtime_stores import SQLiteCheckpointProvider, SQLiteRuntimeStores
-from fastbot.scheduler import TaskConflict, TaskQueue
-from fastbot.store import ArtifactStore, EffectStore, IndeterminateEffect
-from fastbot.worker import CodingWorker, queue_for, relay_thread, submit_publication_approval
+from fastbot.entrypoints.channels import LocalChannels
+from fastbot.capabilities.assistant.assistant_runtime import AssistantJournal, assistant_checkpoint_root, assistant_operation_key
+from fastbot.workflows.engine import RelayEngine, RelayError, assistant_graph_thread, task_lock
+from fastbot.runtime.models.model_router import BudgetStore, ModelSpec, TokenUsage
+from fastbot.bots.registry import BotCard, BotRegistry
+from fastbot.runtime.risk_policy import publication_approval
+from fastbot.capabilities.coding.runner import coder_session_root, review_session_root
+from fastbot.runtime.storage import runtime_gc
+from fastbot.runtime.storage.runtime_gc import collect_runtime
+from fastbot.runtime.storage.runtime_stores import SQLiteCheckpointProvider, SQLiteRuntimeStores
+from fastbot.scheduling.scheduler import TaskConflict, TaskQueue
+from fastbot.runtime.storage.store import ArtifactStore, EffectStore, IndeterminateEffect
+from fastbot.scheduling.worker import CodingWorker, queue_for, relay_thread, submit_publication_approval
 from test_assistance import _Scripted, call
 from test_publication import remote
 from test_relay import FixtureRunner, _TEST
@@ -445,9 +445,9 @@ def test_gc_recovers_unacknowledged_intakes_without_removing_accepted_or_active_
 import os
 import sys
 from pathlib import Path
-from fastbot.engine import task_lock
-from fastbot.store import ArtifactStore
-from fastbot.worker import relay_thread
+from fastbot.workflows.engine import task_lock
+from fastbot.runtime.storage.store import ArtifactStore
+from fastbot.scheduling.worker import relay_thread
 
 state = Path(sys.argv[1])
 thread = relay_thread('abandoned')
@@ -516,8 +516,8 @@ def test_gc_drops_digest_created_before_readonly_submission_was_accepted(tmp_pat
     crash = subprocess.run([sys.executable, "-c", """
 import os
 import sys
-from fastbot.cli import main
-from fastbot.scheduler import TaskQueue
+from fastbot.entrypoints.cli import main
+from fastbot.scheduling.scheduler import TaskQueue
 
 def exit_before_accepting(*args, **kwargs):
     os._exit(23)
@@ -528,7 +528,9 @@ main(['--state-dir', sys.argv[1], 'submit-assist', '--task-id', 'abandoned',
 """, str(state), str(source)], timeout=20, check=False)
     assert crash.returncode == 23
     assert not queue_for(state).list_tasks()
-    assert collect_runtime(state, retention_seconds=0).artifacts_removed == 1
+    with sqlite3.connect(state / "relay.sqlite") as conn:
+        staged_at, = conn.execute("SELECT staged_at FROM artifact_intake").fetchone()
+    assert collect_runtime(state, retention_seconds=0, now=staged_at).artifacts_removed == 1
     with sqlite3.connect(state / "relay.sqlite") as conn:
         assert conn.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
         assert conn.execute("SELECT count(*) FROM artifact_intake").fetchone()[0] == 0

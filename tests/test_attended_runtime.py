@@ -8,10 +8,10 @@ from threading import Barrier
 
 import pytest
 
-from fastbot import attended, attended_runtime
-from fastbot.attended_runtime import AttendedRuntime
-from fastbot.engine import task_lock
-from fastbot.runtime_gc import collect_runtime
+from fastbot.capabilities.browser import attended, attended_runtime
+from fastbot.capabilities.browser.attended_runtime import AttendedRuntime
+from fastbot.workflows.engine import task_lock
+from fastbot.runtime.storage.runtime_gc import collect_runtime
 
 
 def test_gc_recovers_only_expired_owned_and_closed_attended_directories(tmp_path):
@@ -257,8 +257,8 @@ import os
 import sys
 import time
 from pathlib import Path
-from fastbot import attended, attended_runtime
-from fastbot.attended_runtime import browser_supervisor_command
+from fastbot.capabilities.browser import attended, attended_runtime
+from fastbot.capabilities.browser.attended_runtime import browser_supervisor_command
 
 state, browser, release = map(Path, sys.argv[1:])
 attended_runtime.browser_supervisor_command = lambda runtime, _, **options: browser_supervisor_command(
@@ -297,13 +297,13 @@ with attended._launch_browser(state, Path(sys.executable), 'synthetic', 10, lamb
 def test_supervise_writes_closed_lease_even_when_launch_wait_errors(tmp_path, monkeypatch):
     from contextlib import nullcontext
 
-    from fastbot.attended_runtime import _supervise, attended_runtime
+    from fastbot.capabilities.browser.attended_runtime import _supervise, attended_runtime
 
     state = tmp_path / "state"
     expires = time.time() + 60
     with attended_runtime(state, expires) as runtime:
         runtime.write_lease(expires, "launching")
-        monkeypatch.setattr("fastbot.attended_runtime._single_process_job", lambda: nullcontext(), raising=False)
+        monkeypatch.setattr("fastbot.capabilities.browser.attended_runtime._single_process_job", lambda: nullcontext(), raising=False)
         with pytest.raises(OSError):
             _supervise(runtime, [str(tmp_path / "missing-browser-exe")])
         assert runtime.lease()["phase"] == "closed"

@@ -4,10 +4,10 @@ from contextlib import closing
 
 import pytest
 
-from fastbot.cli import main
-from fastbot.scheduler import TaskConflict, TaskQueue, TaskSubmission
-from fastbot.triggers import IntervalEvent
-from fastbot.worker import CodingWorker, queue_for
+from fastbot.entrypoints.cli import main
+from fastbot.scheduling.scheduler import TaskConflict, TaskQueue, TaskSubmission
+from fastbot.entrypoints.triggers import IntervalEvent
+from fastbot.scheduling.worker import CodingWorker, queue_for
 
 from test_relay import _TEST, FixtureRunner
 from test_workspace import git, repo
@@ -86,8 +86,8 @@ def test_idle_and_work_are_mutually_exclusive_even_with_a_legacy_trigger_receipt
 
 
 def test_worker_detects_empty_approved_patch_for_scheduled_relay(tmp_path, repo):
-    from fastbot.runner import CodeResult, ReviewResult, TestResult
-    from fastbot.triggers import ExternalEvent, submit_triggered_coding
+    from fastbot.capabilities.coding.runner import CodeResult, ReviewResult, TestResult
+    from fastbot.entrypoints.triggers import ExternalEvent, submit_triggered_coding
 
     class NoChange:
         def preflight(self):
@@ -116,7 +116,7 @@ def test_worker_detects_empty_approved_patch_for_scheduled_relay(tmp_path, repo)
 def test_scheduled_gc_uses_actual_cleanups_and_replays_the_same_slot(tmp_path, monkeypatch, capsys):
     import time
 
-    from fastbot.memory import MemoryPrincipal, MemoryStore
+    from fastbot.memory.memory import MemoryPrincipal, MemoryStore
 
     state = tmp_path / "state"
     now = 2_000_000_000.0

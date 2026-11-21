@@ -3,9 +3,9 @@ import json
 
 import pytest
 
-from fastbot.cli import main
-from fastbot.recipes import approve_import, import_recipe, inspect_import
-from fastbot.registry import BotCard, BotRegistry
+from fastbot.entrypoints.cli import main
+from fastbot.bots.recipes import approve_import, import_recipe, inspect_import
+from fastbot.bots.registry import BotCard, BotRegistry
 
 
 def test_reviewed_roundtrip_excludes_private_payload_and_imports_without_grants(tmp_path, monkeypatch, capsys):
@@ -71,9 +71,9 @@ def test_import_recipe_atomic_rollback_no_double_approve_and_cold_archive(tmp_pa
     import hashlib
     import sqlite3
 
-    from fastbot.cold_storage import pack_bot
-    from fastbot.recipes import approve_import, import_recipe, inspect_import
-    from fastbot.registry import BotRegistry
+    from fastbot.bots.lifecycle.cold_storage import pack_bot
+    from fastbot.bots.recipes import approve_import, import_recipe, inspect_import
+    from fastbot.bots.registry import BotRegistry
 
     prompt_text = "Public cold-restorable recipe prompt"
     prompt_sha = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()

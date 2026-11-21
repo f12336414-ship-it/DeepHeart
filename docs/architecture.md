@@ -211,20 +211,21 @@ fastbot/
 ├── pyproject.toml
 ├── docs/architecture.md
 ├── src/fastbot/
-│   ├── models.py          # 领域模型：BotCard / RelayBaton / Task / ModelSpec / Artifact / Event
-│   ├── ports/             # 4 个对外抽象出口 + TriggerSource（不绑定具体 UI/IM）
-│   ├── storage/           # 抽象仓储/队列/记忆/检查点接口 + 默认 SQLite(WAL/FTS5/sqlite-vec) 实现
-│   ├── isolation/         # BwrapSandbox(BaseSandbox)、cgroup v2、UDS代理、只读 ArtifactStore、虚拟屏管理
-│   ├── registry/          # Bot 注册中心（纯通讯录：登记、匹配查询、归档复活、绩效记账）
-│   ├── router/            # 多模型路由器（档位、升/降档、异构审查、健康熔断与 Fallback 链）
-│   ├── scheduler/         # 前台 Intake、Task DAG、4档优先级分池队列、Lease心跳、防抖防重入、账单总闸
-│   ├── engine/            # 外层 LangGraph 单节点接力图 + 内层 DeepAgents 组装工厂 + 默认种子 Bot
-│   ├── memory/            # 统一记忆中枢（3级ACL + Memory MCP + 规则自动投影 + 后台轨迹收割）
-│   ├── security/          # CredentialBroker、可配置高危策略、幂等账本、Skill 三关安全体检
-│   ├── evolution/         # Bot 生成器（复活优先/安全Skill装配/超时降级）、后台复盘优化与秒回滚、4级降温GC
-│   ├── external/          # Codex/Claude/AGY(隔离+worktree+控制面代push) 与 browser-use/computer_use 隔离封装
-│   ├── sharing/           # Bot 配方包脱敏导出 / 导入降级
-│   └── adapters/          # 极简 CLI 调试壳（后期并行扩展 Web / 飞书 / Telegram）
+│   ├── entrypoints/       # CLI、任务与审批接口、事件触发
+│   ├── scheduling/        # 队列、租约、worker、定时检查
+│   ├── workflows/         # 任务规划、接力状态、并行分支和交付条件
+│   ├── capabilities/      # 执行任务所需的工具
+│   │   ├── coding/        # 编码、测试、工作区与 Git 发布
+│   │   ├── browser/       # 浏览器、交互扩展与虚拟屏
+│   │   ├── documents/     # 文档检索与预览
+│   │   └── assistant/     # 只读助手与隔离运行入口
+│   ├── runtime/           # 沙箱与操作权限
+│   │   ├── models/        # 模型路由、请求网关与用量
+│   │   └── storage/       # 存储初始化、产物、操作回执与清理
+│   ├── bots/              # 角色注册与配方
+│   │   ├── skills/        # 技能验证、签核与装配
+│   │   └── lifecycle/     # 使用统计、复盘、优化与归档
+│   └── memory/            # 项目记忆、检索、权限与 MCP
 └── tests/
 ```
 

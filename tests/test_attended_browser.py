@@ -10,14 +10,14 @@ from queue import Queue
 import pytest
 from langchain_core.messages import ToolMessage
 
-from fastbot import attended
-from fastbot.attended import serve_handoff
-from fastbot.browser import DEEPSEEK_RESEARCH_URL
-from fastbot.channels import LocalChannels
-from fastbot.cli import main
-from fastbot.runtime_gc import collect_runtime
-from fastbot.scheduler import TaskConflict
-from fastbot.worker import CodingWorker, relay_thread
+from fastbot.capabilities.browser import attended
+from fastbot.capabilities.browser.attended import serve_handoff
+from fastbot.capabilities.browser.browser import DEEPSEEK_RESEARCH_URL
+from fastbot.entrypoints.channels import LocalChannels
+from fastbot.entrypoints.cli import main
+from fastbot.runtime.storage.runtime_gc import collect_runtime
+from fastbot.scheduling.scheduler import TaskConflict
+from fastbot.scheduling.worker import CodingWorker, relay_thread
 
 from test_assistance import _Scripted, call
 
@@ -160,7 +160,7 @@ def test_cli_open_bootstraps_and_reports_bound_sign_in(tmp_path, monkeypatch, ca
     launches = []
 
     def start_fixture(argv, **kwargs):
-        assert argv[1:4] == ["-I", "-m", "fastbot.attended_runtime"]
+        assert argv[1:4] == ["-I", "-m", "fastbot.capabilities.browser.attended_runtime"]
         assert Path(argv[6]) == executable
         profile = Path(next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--user-data-dir=")))
         extension = Path(next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--load-extension=")))

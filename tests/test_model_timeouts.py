@@ -16,10 +16,10 @@ import httpx
 import pytest
 from openai import APIStatusError, APITimeoutError
 
-from fastbot.assistance import _ModelBudgetCallback, choose_role, configured_model
-from fastbot.model_router import BudgetStore, ModelRequest, ModelRouter, ModelSpec, ModelSpend, ModelUnavailable
-from fastbot.runner import _Endpoint, _MODEL_PATH, _ModelHandler, _model_capability
-from fastbot.store import EffectStore
+from fastbot.capabilities.assistant.assistance import _ModelBudgetCallback, choose_role, configured_model
+from fastbot.runtime.models.model_router import BudgetStore, ModelRequest, ModelRouter, ModelSpec, ModelSpend, ModelUnavailable
+from fastbot.runtime.models.gateway import _Endpoint, _MODEL_PATH, _ModelHandler, _model_capability
+from fastbot.runtime.storage.store import EffectStore
 
 
 class _UnixClient(http.client.HTTPConnection):
@@ -260,7 +260,7 @@ def test_claude_gateway_stops_forwarding_after_call_limit_or_upstream_rate_limit
     provider.mode = upstream_status if upstream_status != 200 else "ok"
     # Keep quota available after an upstream 429 so the blocked retry tests the
     # rate-limit path separately from exhausting the per-turn call count.
-    monkeypatch.setattr("fastbot.runner._MAX_MODEL_CALLS", 2 if upstream_status == 429 else 1)
+    monkeypatch.setattr("fastbot.runtime.models.gateway._MAX_MODEL_CALLS", 2 if upstream_status == 429 else 1)
     router, _ = _routing(tmp_path, "claude")
     spend = router.prepare(ModelRequest("quota-check", "reviewer"), protocol="claude")
     endpoint = _Endpoint(urlsplit(provider.url.removesuffix("/v1")), "local-only", "claude")
@@ -411,7 +411,7 @@ def test_tls_connect_timeout_cools_gateway_without_charging_undispatched_request
 
 
 def test_usage_observer_handles_multiline_sse_null_deltas_and_codex_failed():
-    from fastbot.model_usage import ModelUsageObserver
+    from fastbot.runtime.models.model_usage import ModelUsageObserver
 
     claude = ModelUsageObserver("claude", "text/event-stream")
     claude.feed(

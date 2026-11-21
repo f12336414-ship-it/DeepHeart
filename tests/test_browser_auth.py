@@ -5,12 +5,12 @@ from uuid import uuid4
 
 import pytest
 
-from fastbot.browser import AuthorizedOrigin, BrowserService
-from fastbot.channels import LocalChannels
-from fastbot.cli import main
-from fastbot.sandbox import LinuxSandbox, SandboxLimits
-from fastbot.scheduler import TaskConflict
-from fastbot.worker import CodingWorker
+from fastbot.capabilities.browser.browser import AuthorizedOrigin, BrowserService
+from fastbot.entrypoints.channels import LocalChannels
+from fastbot.entrypoints.cli import main
+from fastbot.runtime.sandbox import LinuxSandbox, SandboxLimits
+from fastbot.scheduling.scheduler import TaskConflict
+from fastbot.scheduling.worker import CodingWorker
 from test_browser import _http, _native_tools
 
 _BODY = "private-verification-body-fixture"
@@ -152,10 +152,10 @@ def test_native_authentication_redirect_pauses_cli_and_queue_without_persisting_
 def test_events_redact_all_on_auth_and_gc_and_cancel_cleanup_handoff(tmp_path):
     from uuid import uuid4
 
-    from fastbot.browser import BrowserService, _json, collect_browser_runtime
-    from fastbot.channels import LocalChannels
-    from fastbot.engine import private_state_directory
-    from fastbot.sandbox import LinuxSandbox
+    from fastbot.capabilities.browser.browser import BrowserService, _json, collect_browser_runtime
+    from fastbot.entrypoints.channels import LocalChannels
+    from fastbot.workflows.engine import private_state_directory
+    from fastbot.runtime.sandbox import LinuxSandbox
 
     state = tmp_path / "state"
     private_state_directory(state)

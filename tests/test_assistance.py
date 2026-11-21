@@ -13,10 +13,10 @@ import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from fastbot.assistance import IntakeDecision, choose_role, configured_model
-from fastbot.engine import RelayEngine, RelayError
-from fastbot.memory import MemoryPrincipal, MemoryStore
-from fastbot.runner import ToolBlockedError
+from fastbot.capabilities.assistant.assistance import IntakeDecision, choose_role, configured_model
+from fastbot.workflows.engine import RelayEngine, RelayError
+from fastbot.memory.memory import MemoryPrincipal, MemoryStore
+from fastbot.capabilities.coding.runner import ToolBlockedError
 from test_workspace import repo
 
 
@@ -37,8 +37,8 @@ def call(tool_name, call_id, **args):
 
 @pytest.mark.parametrize("max_hops", [1, 2])
 def test_queued_readonly_steering_fences_a_completed_failure(tmp_path, max_hops):
-    from fastbot.channels import LocalChannels
-    from fastbot.worker import CodingWorker, relay_thread
+    from fastbot.entrypoints.channels import LocalChannels
+    from fastbot.scheduling.worker import CodingWorker, relay_thread
 
     channels = LocalChannels(tmp_path / "state")
     attachment = tmp_path / "hours.txt"
@@ -190,7 +190,7 @@ def test_default_assistant_fails_closed_before_opening_a_model_channel(tmp_path,
 
 
 def test_assistant_scope_binds_state_root_and_operation(tmp_path):
-    from fastbot.sandbox import LinuxSandbox
+    from fastbot.runtime.sandbox import LinuxSandbox
 
     identity = "a" * 64
     first = tmp_path / "first-instance" / "assistant-checkpoints" / identity
@@ -227,7 +227,7 @@ def test_native_assistant_uses_only_scoped_mcp_and_model_sockets(tmp_path, monke
         models[1]["capabilities"].append("tool_choice")
     routing.write_text(json.dumps({"billing": {"daily": "1"}, "models": models}), encoding="utf-8")
     monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(routing))
-    from fastbot import assistant_runtime
+    from fastbot.capabilities.assistant import assistant_runtime
 
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
@@ -345,7 +345,7 @@ async def interrupt_after_model_receipt(self, *args, **kwargs):
     os._exit(38)
 ChatOpenAI._agenerate = interrupt_after_model_receipt
 """
-        bootstrap = normal_bootstrap.replace("from fastbot.assistant_runtime", fault + "\nfrom fastbot.assistant_runtime")
+        bootstrap = normal_bootstrap.replace("from fastbot.capabilities.assistant.assistant_runtime", fault + "\nfrom fastbot.capabilities.assistant.assistant_runtime")
         monkeypatch.setattr(assistant_runtime, "_BOOTSTRAP", bootstrap)
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -398,7 +398,7 @@ ChatOpenAI._agenerate = interrupt_after_model_receipt
             assert conn.execute("SELECT status, count(*) FROM model_billing GROUP BY status ORDER BY status").fetchall() == [
                 ("reserved", 1), ("settled", 1),
             ]
-        from fastbot.runtime_gc import collect_runtime
+        from fastbot.runtime.storage.runtime_gc import collect_runtime
 
         gc = collect_runtime(state, retention_seconds=0)
         assert gc.assistant_checkpoints_removed == gc.assistant_model_bodies_compacted == 0
@@ -433,7 +433,7 @@ ChatOpenAI._agenerate = interrupt_after_model_receipt
         with sqlite3.connect(state / "models.sqlite") as conn:
             assert conn.execute("SELECT status, count(*) FROM model_billing GROUP BY status").fetchall() == [("settled", 4)]
     if interruption == "none":
-        from fastbot.runtime_gc import collect_runtime
+        from fastbot.runtime.storage.runtime_gc import collect_runtime
 
         checkpoints = state / "assistant-checkpoints"
         assert len(list(checkpoints.rglob("graph.sqlite"))) == 1
@@ -454,8 +454,8 @@ ChatOpenAI._agenerate = interrupt_after_model_receipt
 
 
 def test_assistant_tool_retries_bind_call_id_to_original_request(tmp_path):
-    from fastbot.assistant_runtime import AssistantJournal
-    from fastbot.store import EffectConflict, EffectStore
+    from fastbot.capabilities.assistant.assistant_runtime import AssistantJournal
+    from fastbot.runtime.storage.store import EffectConflict, EffectStore
 
     journal = AssistantJournal(EffectStore(tmp_path / "relay.sqlite"), tmp_path, "task", "hop")
     request = {"name": "lookup_registry", "arguments": {"keyword": "inventorynotes"}}
@@ -474,8 +474,8 @@ def test_assistant_tool_retries_bind_call_id_to_original_request(tmp_path):
 
 @pytest.mark.parametrize("old_directory", [False, True])
 def test_legacy_tool_responses_recover_without_reexecution_or_duplicate_audit(tmp_path, old_directory):
-    from fastbot.assistant_runtime import AssistantJournal, assistant_operation_key
-    from fastbot.store import EffectConflict, EffectStore, IndeterminateEffect, submission_digest
+    from fastbot.capabilities.assistant.assistant_runtime import AssistantJournal, assistant_operation_key
+    from fastbot.runtime.storage.store import EffectConflict, EffectStore, IndeterminateEffect, submission_digest
 
     store = EffectStore(tmp_path / "relay.sqlite")
     if old_directory:
@@ -510,7 +510,7 @@ def test_legacy_tool_responses_recover_without_reexecution_or_duplicate_audit(tm
 def test_assistant_checkpoint_replays_only_undelivered_legacy_queries():
     from types import SimpleNamespace
 
-    from fastbot.assistant_runtime import _checkpoint_tool_calls
+    from fastbot.capabilities.assistant.assistant_runtime import _checkpoint_tool_calls
 
     first = call("lookup_registry", "first", keyword="inventorynotes")
     second = call("lookup_registry", "second", keyword="inventorynotes")
@@ -613,11 +613,11 @@ def test_readonly_internal_bot_retrieves_same_project_memory_from_external_bot(t
 
 @pytest.mark.parametrize("legacy_ids", [False, True])
 def test_native_fork_correlates_lane_outcomes_and_preserves_partial_success(tmp_path, monkeypatch, legacy_ids):
-    from fastbot.assistance import AgentLane
-    from fastbot.engine import assistant_graph_thread, fork_graph_thread
-    from fastbot.parallel import run_fork
-    from fastbot.runtime_gc import collect_runtime
-    from fastbot.runtime_stores import SQLiteRuntimeStores
+    from fastbot.capabilities.assistant.assistance import AgentLane
+    from fastbot.workflows.engine import assistant_graph_thread, fork_graph_thread
+    from fastbot.workflows.parallel import run_fork
+    from fastbot.runtime.storage.runtime_gc import collect_runtime
+    from fastbot.runtime.storage.runtime_stores import SQLiteRuntimeStores
 
     barrier = Barrier(2, timeout=12)
     opening = _Scripted(responses=[
@@ -709,12 +709,12 @@ def test_native_fork_correlates_lane_outcomes_and_preserves_partial_success(tmp_
 def test_queued_fork_reflection_attributes_usage_failure_and_steering_once(tmp_path, repo, monkeypatch, capsys):
     from dataclasses import asdict, replace
 
-    from fastbot.channels import LocalChannels
-    from fastbot.cli import main
-    from fastbot.model_router import TokenUsage
-    from fastbot.performance import PerformanceStore, record_relay_result
-    from fastbot.registry import BotCard, BotRegistry
-    from fastbot.worker import CodingWorker, relay_thread
+    from fastbot.entrypoints.channels import LocalChannels
+    from fastbot.entrypoints.cli import main
+    from fastbot.runtime.models.model_router import TokenUsage
+    from fastbot.bots.lifecycle.performance import PerformanceStore, record_relay_result
+    from fastbot.bots.registry import BotCard, BotRegistry
+    from fastbot.scheduling.worker import CodingWorker, relay_thread
 
     state = tmp_path / "state"
     registry = BotRegistry(state / "relay.sqlite")

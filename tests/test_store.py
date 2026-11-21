@@ -7,7 +7,7 @@ from threading import Event
 
 import pytest
 
-from fastbot.store import (
+from fastbot.runtime.storage.store import (
     ArtifactConflict, ArtifactLimit, ArtifactStore, EffectConflict, EffectNotStarted, EffectStore, IndeterminateEffect,
 )
 
@@ -99,7 +99,7 @@ def test_effects_block_replay_after_process_hard_exit_until_reconciled(tmp_path)
 import os
 import sys
 from pathlib import Path
-from fastbot.store import EffectStore
+from fastbot.runtime.storage.store import EffectStore
 
 def action(operation_id):
     with Path(sys.argv[2]).open('x', encoding='utf-8') as output:

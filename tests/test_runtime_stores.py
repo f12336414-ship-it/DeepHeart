@@ -6,15 +6,15 @@ from uuid import uuid4
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
-from fastbot.cli import main
-from fastbot.engine import RelayEngine
-from fastbot.model_router import BudgetStore, ModelRouter, ModelSpec, TokenUsage
-from fastbot.optimization import OptimizationStore
-from fastbot.runner import ToolRunner
-from fastbot.runtime_gc import collect_runtime
-from fastbot.runtime_stores import RuntimeStoreExtensions, SQLiteRuntimeStores
-from fastbot.sandbox import ProcessResult
-from fastbot.skill_catalog import SkillCatalog
+from fastbot.entrypoints.cli import main
+from fastbot.workflows.engine import RelayEngine
+from fastbot.runtime.models.model_router import BudgetStore, ModelRouter, ModelSpec, TokenUsage
+from fastbot.bots.lifecycle.optimization import OptimizationStore
+from fastbot.capabilities.coding.runner import ToolRunner
+from fastbot.runtime.storage.runtime_gc import collect_runtime
+from fastbot.runtime.storage.runtime_stores import RuntimeStoreExtensions, SQLiteRuntimeStores
+from fastbot.runtime.sandbox import ProcessResult
+from fastbot.bots.skills.skill_catalog import SkillCatalog
 from test_assistance import _Scripted, call
 from test_relay import FixtureRunner, _TEST
 from test_skill_catalog import _local_smoke, _location, _manifest, _skill
@@ -113,8 +113,8 @@ def test_cli_coding_and_reflection_use_external_runtime_ledgers(tmp_path, repo, 
         budget.settle(reservation.id, TokenUsage(2, 3))
         yield tmp_path / "fixture.sock", tmp_path
 
-    monkeypatch.setattr("fastbot.runner._model_capability", fixture_gateway)
-    monkeypatch.setattr("fastbot.memory_mcp.memory_stdio_socket", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr("fastbot.capabilities.coding.runner._model_capability", fixture_gateway)
+    monkeypatch.setattr("fastbot.memory.memory_mcp.memory_stdio_socket", lambda *args, **kwargs: nullcontext())
     executable = tmp_path / "codex"
     executable.write_bytes(b"\x7fELF")
 

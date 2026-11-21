@@ -14,9 +14,9 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import pytest
 
-from fastbot import live_view
-from fastbot.browser import BrowserService
-from fastbot.live_view import BrowserLiveView, LiveSnapshot, serve_local_view
+from fastbot.capabilities.browser import live_view
+from fastbot.capabilities.browser.browser import BrowserService
+from fastbot.capabilities.browser.live_view import BrowserLiveView, LiveSnapshot, serve_local_view
 
 from test_browser import _http, _native_tools
 

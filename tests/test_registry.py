@@ -2,7 +2,7 @@ from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
-from fastbot.registry import BotCard, BotRegistry, RegistryConflict
+from fastbot.bots.registry import BotCard, BotRegistry, RegistryConflict
 
 
 def test_directory_is_create_only_and_replay_safe_across_restarts(tmp_path):

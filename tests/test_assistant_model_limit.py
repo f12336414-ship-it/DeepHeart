@@ -9,11 +9,11 @@ from threading import Thread
 
 import pytest
 
-from fastbot import assistant_runtime
-from fastbot.assistant_runtime import AssistantJournal, _model_identity
-from fastbot.engine import RelayEngine
-from fastbot.model_router import ModelSpec
-from fastbot.store import EffectStore
+from fastbot.capabilities.assistant import assistant_runtime
+from fastbot.capabilities.assistant.assistant_runtime import AssistantJournal, _model_identity
+from fastbot.workflows.engine import RelayEngine
+from fastbot.runtime.models.model_router import ModelSpec
+from fastbot.runtime.storage.store import EffectStore
 
 
 @pytest.fixture
@@ -128,7 +128,7 @@ async def stop_after_model(self, *args, **kwargs):
     os._exit(38)
 ChatOpenAI._agenerate = stop_after_model
 """
-    bootstrap = assistant_runtime._BOOTSTRAP.replace("from fastbot.assistant_runtime", fault + "\nfrom fastbot.assistant_runtime")
+    bootstrap = assistant_runtime._BOOTSTRAP.replace("from fastbot.capabilities.assistant.assistant_runtime", fault + "\nfrom fastbot.capabilities.assistant.assistant_runtime")
     with monkeypatch.context() as patch:
         patch.setattr(assistant_runtime, "_BOOTSTRAP", bootstrap)
         interrupted = RelayEngine(state).start_assistance("Check a fictional report", task_id="legacy")

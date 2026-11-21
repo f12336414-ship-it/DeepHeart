@@ -11,14 +11,14 @@ from threading import Event, Timer
 
 import pytest
 
-from fastbot import document_view, document_viewer
-from fastbot.channels import LocalChannels
-from fastbot.desktop_view import DesktopDisplay
-from fastbot.engine import task_lock
-from fastbot.runtime_stores import SQLiteRuntimeStores
-from fastbot.runtime_gc import collect_runtime
-from fastbot.sandbox import LinuxSandbox
-from fastbot.worker import relay_thread
+from fastbot.capabilities.documents import document_view, document_viewer
+from fastbot.entrypoints.channels import LocalChannels
+from fastbot.capabilities.browser.desktop_view import DesktopDisplay
+from fastbot.workflows.engine import task_lock
+from fastbot.runtime.storage.runtime_stores import SQLiteRuntimeStores
+from fastbot.runtime.storage.runtime_gc import collect_runtime
+from fastbot.runtime.sandbox import LinuxSandbox
+from fastbot.scheduling.worker import relay_thread
 from test_documents import _pdf_fixture
 
 
@@ -54,7 +54,7 @@ def test_abrupt_view_exit_reclaims_only_expired_abandoned_storage(tmp_path):
 import os
 import sys
 from pathlib import Path
-from fastbot.document_view import _view_storage
+from fastbot.capabilities.documents.document_view import _view_storage
 with _view_storage(Path(sys.argv[1]), 'ordinary-pdf', float(sys.argv[3])) as view:
     (view / 'source.pdf').write_bytes(Path(sys.argv[2]).read_bytes())
     (view / 'page-1.png').write_bytes(b'Synthetic rendered page')

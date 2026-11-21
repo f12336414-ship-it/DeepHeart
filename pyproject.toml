@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.scripts]
-fastbot = "fastbot.cli:main"
+fastbot = "fastbot.entrypoints.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8.4,<10"]
@@ -31,4 +31,4 @@ build-backend = "setuptools.build_meta"
 testpaths = ["tests"]
 
 [tool.setuptools.package-data]
-fastbot = ["browser_worker.cjs", "attended_chat.cjs", "csdn_search.cjs", "attended_extension/*"]
+"fastbot.capabilities.browser" = ["browser_worker.cjs", "attended_chat.cjs", "csdn_search.cjs", "attended_extension/*"]

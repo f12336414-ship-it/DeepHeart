@@ -8,8 +8,8 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from fastbot.memory import MemoryPrincipal, MemoryStore
-from fastbot.memory_mcp import memory_stdio_socket, write_grant_file
+from fastbot.memory.memory import MemoryPrincipal, MemoryStore
+from fastbot.memory.memory_mcp import memory_stdio_socket, write_grant_file
 
 
 def test_stdio_tool_grants_cannot_change_identity_or_upgrade_write_scope(tmp_path):
@@ -102,7 +102,7 @@ def test_unix_capability_carries_real_stdio_and_closes_at_end(tmp_path):
 
 
 def test_memory_tool_functions_enforce_call_and_save_caps(tmp_path):
-    from fastbot.memory_mcp import memory_tool_functions
+    from fastbot.memory.memory_mcp import memory_tool_functions
 
     store = MemoryStore(tmp_path / "memory.sqlite")
     principal = MemoryPrincipal("task-cap", "coder", "repo-cap", True)

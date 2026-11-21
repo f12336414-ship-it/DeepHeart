@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from fastbot import cli
-from fastbot.sandbox import ToolBlockedError
+from fastbot.entrypoints import cli
+from fastbot.runtime.sandbox import ToolBlockedError
 
 
 @pytest.mark.parametrize("failure", [False, True])

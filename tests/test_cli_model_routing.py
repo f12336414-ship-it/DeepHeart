@@ -4,11 +4,11 @@ from threading import Thread
 
 import pytest
 
-from fastbot.assistance import configured_model
-from fastbot.cli import main
-from fastbot.engine import RelayEngine
-from fastbot.model_router import ModelRouter
-from fastbot.worker import queue_for
+from fastbot.capabilities.assistant.assistance import configured_model
+from fastbot.entrypoints.cli import main
+from fastbot.workflows.engine import RelayEngine
+from fastbot.runtime.models.model_router import ModelRouter
+from fastbot.scheduling.worker import queue_for
 from test_relay import FixtureRunner, _TEST
 from test_workspace import repo
 

@@ -11,13 +11,13 @@ import pytest
 ])
 def test_automatic_opened_receipt(scenario):
     fixture = Path(__file__).with_name("attended_extension_fixture.cjs")
-    extension = fixture.parents[1] / "src" / "fastbot" / "attended_extension"
+    extension = fixture.parents[1] / "src" / "fastbot" / "capabilities" / "browser" / "attended_extension"
     subprocess.run(["node", str(fixture), str(extension), "--opened-fixture", scenario], check=True, timeout=10)
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="Node is required to run the offline extension fixture")
 def test_worker_pair_whitelists_storage_fields():
-    worker = Path(__file__).parents[1] / "src" / "fastbot" / "attended_extension" / "worker.js"
+    worker = Path(__file__).parents[1] / "src" / "fastbot" / "capabilities" / "browser" / "attended_extension" / "worker.js"
     script = r"""
 const assert = require("node:assert/strict");
 const fs = require("node:fs");

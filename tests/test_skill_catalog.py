@@ -9,17 +9,17 @@ from time import monotonic, sleep
 import pytest
 from langchain_core.messages import HumanMessage, ToolMessage
 
-from fastbot.assistance import AgentDecision, assistant_tools
-from fastbot.cli import main
-from fastbot.engine import RelayEngine
-from fastbot.memory import MemoryPrincipal, MemoryStore
-from fastbot.registry import BotCard, BotRegistry
-from fastbot._skill_probe import probe
-from fastbot.runtime_gc import collect_runtime
-from fastbot.scheduler import TaskQueue
-from fastbot.skill_catalog import SkillCatalog, _smoke
-from fastbot.store import ArtifactStore, EffectNotStarted, IndeterminateEffect
-from fastbot.worker import CodingWorker, queue_for, relay_thread
+from fastbot.capabilities.assistant.assistance import AgentDecision, assistant_tools
+from fastbot.entrypoints.cli import main
+from fastbot.workflows.engine import RelayEngine
+from fastbot.memory.memory import MemoryPrincipal, MemoryStore
+from fastbot.bots.registry import BotCard, BotRegistry
+from fastbot.bots.skills._skill_probe import probe
+from fastbot.runtime.storage.runtime_gc import collect_runtime
+from fastbot.scheduling.scheduler import TaskQueue
+from fastbot.bots.skills.skill_catalog import SkillCatalog, _smoke
+from fastbot.runtime.storage.store import ArtifactStore, EffectNotStarted, IndeterminateEffect
+from fastbot.scheduling.worker import CodingWorker, queue_for, relay_thread
 
 from test_assistance import _Scripted, call
 from test_workspace import git, repo
@@ -326,7 +326,7 @@ def test_reviewed_skill_is_pinned_on_a_real_specialist_hop(tmp_path, monkeypatch
     approved = _skill(local, "release-summary", "Use approved release headings.")
     manifest = _manifest(tmp_path, local=[_location(local, "local", {"release-summary": approved})])
     monkeypatch.setenv("FASTBOT_SKILL_CATALOG", str(manifest))
-    monkeypatch.setattr("fastbot.skill_catalog._smoke", _local_smoke)
+    monkeypatch.setattr("fastbot.bots.skills.skill_catalog._smoke", _local_smoke)
     specialist = f"aux-skill-{approved['sha256'][:20]}"
 
     class LookupModel(_Scripted):
@@ -449,7 +449,7 @@ def test_background_recovery_survives_worker_exit_and_reuses_only_operator_docum
         check = _smoke if native_bwrap else _local_smoke
         check(skill, cancel=cancel, timeout=timeout)
 
-    monkeypatch.setattr("fastbot.skill_catalog._smoke", fixture_smoke)
+    monkeypatch.setattr("fastbot.bots.skills.skill_catalog._smoke", fixture_smoke)
     args = ["--state-dir", str(state)]
 
     def timeout(*args, **kwargs):
@@ -558,7 +558,7 @@ def test_cancelled_skill_recovery_cannot_register_a_role(tmp_path, monkeypatch, 
     def interrupt(*args, **kwargs):
         assert queue.cancel(job.task_id).cancel_requested
 
-    monkeypatch.setattr("fastbot.skill_catalog._smoke", interrupt)
+    monkeypatch.setattr("fastbot.bots.skills.skill_catalog._smoke", interrupt)
     assert main([*args, "worker", "--pool", "light", "--once"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "cancelled"
     bot_id = f"doc-skill-{approved['sha256'][:40]}"
@@ -599,10 +599,10 @@ def test_spawn_bot_blocks_aux_skill_prefix_and_catalog_revokes_and_cli_archives(
     import hashlib
     from threading import Event
 
-    from fastbot.cli import main
-    from fastbot.engine import RelayEngine
-    from fastbot.registry import BotCard, BotRegistry
-    from fastbot.skill_catalog import SkillCatalog
+    from fastbot.entrypoints.cli import main
+    from fastbot.workflows.engine import RelayEngine
+    from fastbot.bots.registry import BotCard, BotRegistry
+    from fastbot.bots.skills.skill_catalog import SkillCatalog
 
     state = tmp_path / "state"
     messages_seen = []

@@ -13,8 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from fastbot.browser import AuthorizedOrigin, BrowserService
-from fastbot.sandbox import LinuxSandbox, SandboxLimits, ToolBlockedError
+from fastbot.capabilities.browser.browser import AuthorizedOrigin, BrowserService
+from fastbot.runtime.sandbox import LinuxSandbox, SandboxLimits, ToolBlockedError
 
 
 def test_authorized_origin_is_pinned_and_private_destinations_are_rejected(monkeypatch):
@@ -160,8 +160,8 @@ def test_native_playwright_handoff_and_read_only_egress(tmp_path):
 import os
 import sys
 from pathlib import Path
-from fastbot.browser import BrowserService
-from fastbot.sandbox import LinuxSandbox, SandboxLimits
+from fastbot.capabilities.browser.browser import BrowserService
+from fastbot.runtime.sandbox import LinuxSandbox, SandboxLimits
 
 state, task, version = sys.argv[1:]
 service = BrowserService(
@@ -286,7 +286,7 @@ document.querySelector('input').addEventListener('input', (e) => {
 def test_validate_worker_payload_and_egress_closed_gateway(tmp_path):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    from fastbot.browser import AuthorizedOrigin, _MAX_WORKER_TEXT_BYTES, _OriginGateway, _socket_gateway, _validate_worker_payload
+    from fastbot.capabilities.browser.browser import AuthorizedOrigin, _MAX_WORKER_TEXT_BYTES, _OriginGateway, _socket_gateway, _validate_worker_payload
 
     with pytest.raises(ValueError, match="unsupported fields"):
         _validate_worker_payload({"status": "complete", "url": "https://a.invalid", "title": "t", "text": "x", "extra": 1}, allow_terminal=True)

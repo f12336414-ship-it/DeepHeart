@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from fastbot.workspace import Workspace, WorkspaceError, _git
+from fastbot.capabilities.coding.workspace import Workspace, WorkspaceError, _git
 
 
 def git(repo: Path, *args: str) -> str:
@@ -87,7 +87,7 @@ def test_capture_rejects_uppercase_git_and_redacts_extraheader_variants(repo, tm
     import os
     import sys
 
-    from fastbot.workspace import WorkspaceLimitError, _redact_git_message
+    from fastbot.capabilities.coding.workspace import WorkspaceLimitError, _redact_git_message
 
     workspace = Workspace.create(tmp_path / "workspaces", repo)
     if sys.platform == "win32":

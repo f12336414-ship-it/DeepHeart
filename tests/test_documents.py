@@ -9,13 +9,13 @@ from pathlib import Path
 import pytest
 from langchain_core.messages import ToolMessage
 
-from fastbot.channels import LocalChannels
-from fastbot.documents import DocumentError, DocumentSearch, capture_documents
-from fastbot.engine import RelayEngine
-from fastbot.memory import MemoryPrincipal, MemoryStore
-from fastbot.performance import observe_relay_result
-from fastbot.store import ArtifactStore
-from fastbot.worker import CodingWorker, relay_thread
+from fastbot.entrypoints.channels import LocalChannels
+from fastbot.capabilities.documents.documents import DocumentError, DocumentSearch, capture_documents
+from fastbot.workflows.engine import RelayEngine
+from fastbot.memory.memory import MemoryPrincipal, MemoryStore
+from fastbot.bots.lifecycle.performance import observe_relay_result
+from fastbot.runtime.storage.store import ArtifactStore
+from fastbot.scheduling.worker import CodingWorker, relay_thread
 from test_assistance import _Scripted, call
 
 
@@ -239,7 +239,7 @@ def test_pdf_queue_defers_parsing_and_reuses_the_worker_receipt(tmp_path, monkey
 def test_extract_pdf_rejects_unexpected_extra_files_and_non_regular_output(tmp_path):
     from types import SimpleNamespace
 
-    from fastbot.documents import _extract_pdf
+    from fastbot.capabilities.documents.documents import _extract_pdf
 
     class ExtraOutputSandbox:
         def run(self, _command, output, **_kwargs):

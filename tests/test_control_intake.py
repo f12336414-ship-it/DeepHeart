@@ -5,9 +5,9 @@ from threading import Thread
 
 import pytest
 
-from fastbot.channels import LocalChannels
-from fastbot.cli import main
-from fastbot.planning import ControlDecision, RequestDecision
+from fastbot.entrypoints.channels import LocalChannels
+from fastbot.entrypoints.cli import main
+from fastbot.workflows.planning import ControlDecision, RequestDecision
 
 
 class _Planner:
@@ -323,8 +323,8 @@ def test_resolve_request_passes_live_visible_tasks_to_apply_control(tmp_path, mo
     import subprocess
     import sys
 
-    from fastbot.channels import LocalChannels
-    from fastbot.planning import resolve_request
+    from fastbot.entrypoints.channels import LocalChannels
+    from fastbot.workflows.planning import resolve_request
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -343,7 +343,7 @@ def test_resolve_request_passes_live_visible_tasks_to_apply_control(tmp_path, mo
     channels.submit_coding(repo, "Second coding job", test_cmd, task_id="beta")
 
     monkeypatch.setattr(
-        "fastbot.planning._intake",
+        "fastbot.workflows.planning._intake",
         lambda *_a, **_kw: {
             "action": "cancel",
             "task_id": "alpha",

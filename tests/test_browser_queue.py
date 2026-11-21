@@ -9,14 +9,14 @@ from threading import Event
 import pytest
 from langchain_core.messages import ToolMessage
 
-from fastbot.browser import BrowserService
-from fastbot.channels import LocalChannels
-from fastbot.cli import main
-from fastbot.sandbox import LinuxSandbox, SandboxLimits
-from fastbot.engine import RelayError
-from fastbot.runtime_gc import collect_runtime
-from fastbot.scheduler import TaskConflict
-from fastbot.worker import CodingWorker
+from fastbot.capabilities.browser.browser import BrowserService
+from fastbot.entrypoints.channels import LocalChannels
+from fastbot.entrypoints.cli import main
+from fastbot.runtime.sandbox import LinuxSandbox, SandboxLimits
+from fastbot.workflows.engine import RelayError
+from fastbot.runtime.storage.runtime_gc import collect_runtime
+from fastbot.scheduling.scheduler import TaskConflict
+from fastbot.scheduling.worker import CodingWorker
 
 from test_assistance import _Scripted, call
 from test_browser import _http, _native_tools
@@ -26,7 +26,7 @@ def test_browser_submission_only_authorizes_an_explicit_source(tmp_path, monkeyp
     def unexpected_dns(*args, **kwargs):
         pytest.fail("The front door must enqueue before doing DNS or loading a browser")
 
-    monkeypatch.setattr("fastbot.browser.socket.getaddrinfo", unexpected_dns)
+    monkeypatch.setattr("fastbot.capabilities.browser.browser.socket.getaddrinfo", unexpected_dns)
     state = tmp_path / "state"
     args = [
         "--state-dir", str(state), "request", "--task-id", "web", "--url", "https://docs.example.invalid/example",

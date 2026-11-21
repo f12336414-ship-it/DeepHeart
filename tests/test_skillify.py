@@ -5,9 +5,9 @@ from pathlib import Path
 import pytest
 from langchain_core.messages import HumanMessage, ToolMessage
 
-from fastbot.cli import main
-from fastbot.engine import RelayEngine
-from fastbot.worker import queue_for
+from fastbot.entrypoints.cli import main
+from fastbot.workflows.engine import RelayEngine
+from fastbot.scheduling.worker import queue_for
 
 from test_assistance import _Scripted, call
 from test_relay import FixtureRunner, _TEST
@@ -25,7 +25,7 @@ def test_explicit_draft_needs_operator_approval_before_the_next_task_loads_it(tm
     manifest = _manifest(tmp_path)
     original_manifest = manifest.read_bytes()
     monkeypatch.setenv("FASTBOT_SKILL_CATALOG", str(manifest))
-    monkeypatch.setattr("fastbot.skill_catalog._smoke", _local_smoke)
+    monkeypatch.setattr("fastbot.bots.skills.skill_catalog._smoke", _local_smoke)
     cli = ["--state-dir", str(state)]
     source = tmp_path / "private-evidence-filename.txt"
     source.write_bytes(b"private-evidence-content")
