@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from filelock import Timeout
 
-from . import attended, browser, document_view, lifecycle_admin, memory_admin
+from . import attended, browser, document_view, lifecycle_admin, memory_admin, skillify
 from .assistance import configured_model
 from .channels import LocalChannels
 from .engine import RelayEngine, RelayError, queued_task
@@ -151,6 +151,9 @@ def _parser() -> argparse.ArgumentParser:
     publish.add_argument("--branch", required=True, help="existing destination branch at the source commit")
     memory_admin.configure(commands.add_parser("memory", help="manage scoped memory and verified rules"))
     lifecycle_admin.configure(commands.add_parser("bot", help="manage bot versions, recipes and workspace retention"))
+    skillify.configure(commands.add_parser(
+        "skillify", aliases=["/skillify"], help="draft a documentation skill for operator review",
+    ))
     browser.configure(commands.add_parser("web", help="run scoped browser research and operator handoffs"))
     document_view.configure(commands.add_parser("document", help="open authorized document snapshots"))
     return parser
@@ -246,6 +249,9 @@ def main(
         state_dir = args.state_dir.resolve()
         make_runner = lambda: runner_factory(state_dir / "runner")
         provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
+        if args.command in {"skillify", "/skillify"}:
+            _print(skillify.draft(args, state_dir, stores=provider))
+            return 0
         engine = RelayEngine(state_dir, make_runner, assistant_model_factory=assistant_model_factory, stores=provider)
         channels = LocalChannels(state_dir, stores=provider)
         models = _model_options(getattr(args, "model", ()))

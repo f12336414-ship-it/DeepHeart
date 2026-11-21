@@ -51,13 +51,22 @@ def _reviewed_skill(
 
 
 def _approved_content(path: Path, digest: str) -> dict[str, str]:
-    if path.is_symlink() or not path.is_file() or not _DIGEST.fullmatch(digest):
-        raise PermissionError("Public recipe content must be a regular file with its approved SHA-256 digest")
-    with path.open("rb") as file:
-        content = file.read(_CONTENT_LIMIT + 1)
-    if not content or len(content) > _CONTENT_LIMIT or hashlib.sha256(content).hexdigest() != digest:
+    if not _DIGEST.fullmatch(digest):
+        raise PermissionError("Public recipe content must have its approved SHA-256 digest")
+    content = read_recipe_content(path)
+    if hashlib.sha256(content).hexdigest() != digest:
         raise PermissionError("Recipe content does not match its approved digest or size")
     return {"text": content.decode("utf-8"), "sha256": digest}
+
+
+def read_recipe_content(path: Path) -> bytes:
+    if path.is_symlink() or not path.is_file():
+        raise PermissionError("Recipe content must be a regular file")
+    with path.open("rb") as file:
+        content = file.read(_CONTENT_LIMIT + 1)
+    if not content or len(content) > _CONTENT_LIMIT:
+        raise PermissionError("Recipe content must be nonempty and at most 64 KiB")
+    return content
 
 
 def export_recipe(

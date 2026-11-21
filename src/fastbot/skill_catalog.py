@@ -18,7 +18,7 @@ from threading import BoundedSemaphore, Event
 import yaml
 
 from ._skill_probe import READ_ONLY_FILESYSTEM, SKILL_ROOT, SMOKE_RECEIPT
-from .recipes import _reviewed_skill
+from .recipes import _SKILL_NAME, _reviewed_skill
 from .registry import BotCard, BotRegistry, RegistryConflict
 from .sandbox import LinuxSandbox, SandboxLimits, ToolBlockedError
 from .store import _json, _SQLite
@@ -326,6 +326,14 @@ def _approve(
     if any(path.name != "SKILL.md" for path in (root / name).iterdir()):
         raise PermissionError("Documentation skills may contain one reviewed SKILL.md")
     text = reviewed["text"]
+    if documentation_skill_metadata(text) != (name, approval["description"]):
+        raise PermissionError("Documentation skill metadata does not match the operator approval")
+    return ReadOnlySkill(name, approval["description"], text, reviewed["sha256"], source,
+                         approval["reviewer"], approval["approval_ref"])
+
+
+def documentation_skill_metadata(text: str) -> tuple[str, str]:
+    """Validate a single documentation-only skill and read its discovery metadata."""
     front = text.splitlines()
     if not front or front[0] != "---":
         raise ValueError("Documentation skill needs YAML front matter")
@@ -333,15 +341,22 @@ def _approve(
         end = front.index("---", 1)
     except ValueError as exc:
         raise ValueError("Documentation skill needs closed YAML front matter") from exc
-    metadata = yaml.safe_load("\n".join(front[1:end]))
+    try:
+        metadata = yaml.safe_load("\n".join(front[1:end]))
+    except yaml.YAMLError as exc:
+        raise ValueError("Documentation skill has invalid YAML front matter") from exc
     if (
         not isinstance(metadata, dict) or not set(metadata) <= _TRUSTED_METADATA
-        or metadata.get("name") != name or metadata.get("description") != approval["description"]
         or _ACTIVE_CONTENT.search(text) or not "\n".join(front[end + 1:]).strip()
     ):
         raise PermissionError("Documentation skill failed the static content check")
-    return ReadOnlySkill(name, metadata["description"], text, reviewed["sha256"], source,
-                         approval["reviewer"], approval["approval_ref"])
+    name = metadata.get("name")
+    description = metadata.get("description")
+    if not isinstance(name, str) or not _SKILL_NAME.fullmatch(name):
+        raise ValueError("Skill name must contain 1–64 lowercase letters, digits or hyphens and start with a letter or digit")
+    if not isinstance(description, str) or not description.strip():
+        raise ValueError("Documentation skill needs a description")
+    return name, description
 
 
 def _smoke(skill: ReadOnlySkill, *, cancel: Event, timeout: float) -> None:

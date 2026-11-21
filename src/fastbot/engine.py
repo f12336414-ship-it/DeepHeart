@@ -169,6 +169,13 @@ class RelayReport(TypedDict):
     steer_version: int
 
 
+@dataclass(frozen=True, slots=True)
+class AssistanceWorkflow:
+    cited_evidence: bool
+    handed_off: bool
+    parallel: bool
+
+
 def _limit(value: int | None, name: str) -> None:
     if value is not None and value < 1:
         raise RelayError(f"{name} must be at least 1")
@@ -513,6 +520,21 @@ class RelayEngine:
             snapshot = graph.get_state({"configurable": {"thread_id": task_id}})
             self._state(snapshot, task_id)
             return self._report(snapshot)
+
+    def completed_assistance_workflow(self, task_id: str) -> AssistanceWorkflow:
+        """Read workflow facts without exposing private task content to skill authoring."""
+        self._require_checkpoint_file(task_id)
+        with self._graph() as graph:
+            snapshot = graph.get_state({"configurable": {"thread_id": task_id}})
+            state = self._state(snapshot, task_id)
+        if snapshot.next or state.get("task_kind") != "assistance" or state["outcome"] != "succeeded":
+            raise RelayError("Skill drafting requires a successfully completed read-only task")
+        trace = state["trace"]
+        return AssistanceWorkflow(
+            cited_evidence=bool(trace and trace[-1]["artifact_ids"]),
+            handed_off=any(hop["outcome"] == "handoff" for hop in trace),
+            parallel=any(hop["outcome"] == "parallel" for hop in trace),
+        )
 
     def approved_patch(self, task_id: str) -> bytes:
         report = self.status(task_id)
