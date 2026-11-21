@@ -72,8 +72,16 @@ const control = (path, value) => new Promise((resolve, reject) => {
   socket.end(body);
 });
 
+function truncateUtf8(raw, limit = 96 * 1024) {
+  const buf = Buffer.from(raw, 'utf8');
+  if (buf.length <= limit) return raw;
+  let end = limit;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+  return buf.subarray(0, end).toString('utf8');
+}
+
 async function observe(page) {
-  return page.evaluate((selector) => {
+  const snapshot = await page.evaluate((selector) => {
     if (document.querySelector(selector)) return { sensitive: true };
     const forms = [...document.forms].filter((form) => form.getClientRects().length);
     const form = forms.length === 1 ? forms[0] : null;
@@ -95,6 +103,13 @@ async function observe(page) {
       form: fingerprint,
     };
   }, sensitiveSelector);
+  if (typeof snapshot.text === 'string') {
+    snapshot.text = truncateUtf8(snapshot.text);
+  }
+  if (typeof snapshot.title === 'string') {
+    snapshot.title = truncateUtf8(snapshot.title, 1024);
+  }
+  return snapshot;
 }
 
 function requiresOperator() {
@@ -156,7 +171,8 @@ async function capture(page, view, state, reason) {
     const preview = '/browser-state/view.png';
     await page.screenshot({ path: preview, timeout: 6000 });
     if (await hasSensitiveControls(page)) return requiresOperator();
-    fs.copyFileSync(preview, '/session/view.png');
+    fs.copyFileSync(preview, '/session/.view.png.tmp');
+  fs.renameSync('/session/.view.png.tmp', '/session/view.png');
   }
   const discarded = desktop && state !== 'complete';
   return {

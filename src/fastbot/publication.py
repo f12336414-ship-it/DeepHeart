@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 from .store import EffectNotStarted, EffectStore
 from .workspace import Workspace, WorkspaceError, _git
@@ -23,17 +24,55 @@ _DEFAULT_LOCAL_CONFIG = frozenset({
 })
 
 
-def _https_identity(url: str) -> tuple[str, str, int, str]:
-    parts = urlsplit(url)
-    path = parts.path.rstrip("/")
-    port = 443 if parts.port is None else parts.port
+def canonical_https_remote_key(url: str) -> tuple[str, str, int, str]:
+    """Return a canonical HTTPS remote identity tuple (scheme, host, port, path)."""
+    if not isinstance(url, str) or not url or any(ord(char) <= 32 or char in {"\\", "%"} for char in url):
+        raise WorkspaceError("Use an explicit HTTPS Git repository URL without credentials or query parameters")
+    try:
+        parts = urlsplit(url)
+        port = 443 if parts.port is None else parts.port
+    except ValueError as exc:
+        raise WorkspaceError("Use an explicit HTTPS Git repository URL without credentials or query parameters") from exc
     if (
-        parts.scheme != "https" or not parts.hostname or not path.startswith("/")
+        parts.scheme.lower() != "https" or not parts.hostname
         or parts.username is not None or parts.password is not None
-        or port < 1 or parts.query or parts.fragment or any(char.isspace() for char in url)
+        or not 1 <= port <= 65535 or parts.query or parts.fragment
     ):
         raise WorkspaceError("Use an explicit HTTPS Git repository URL without credentials or query parameters")
-    return parts.scheme, parts.hostname, port, path
+    try:
+        host = parts.hostname.encode("idna").decode("ascii").lower().rstrip(".")
+    except UnicodeError as exc:
+        raise WorkspaceError("Use an explicit HTTPS Git repository URL without credentials or query parameters") from exc
+    if not host or host.startswith(".") or ".." in host:
+        raise WorkspaceError("Use an explicit HTTPS Git repository URL without credentials or query parameters")
+    raw_path = parts.path.rstrip("/")
+    if not raw_path.startswith("/"):
+        raise WorkspaceError("Use an explicit HTTPS Git repository URL without credentials or query parameters")
+    segments = raw_path[1:].split("/")
+    if not segments or any(segment in {"", ".", ".."} for segment in segments):
+        raise WorkspaceError("Use an explicit HTTPS Git repository URL without credentials or query parameters")
+    if segments[-1].lower().endswith(".git"):
+        trimmed = segments[-1][:-4]
+        if not trimmed:
+            raise WorkspaceError("Use an explicit HTTPS Git repository URL without credentials or query parameters")
+        segments[-1] = trimmed
+    canonical_path = "/" + "/".join(segments)
+    return "https", host, port, canonical_path
+
+
+def validate_branch_name(branch: str) -> str:
+    """Validate a bare Git branch name (without refs/heads/ prefix)."""
+    if (
+        not isinstance(branch, str) or not branch or branch != branch.strip()
+        or any(ord(char) <= 32 for char in branch) or branch.startswith("refs/")
+    ):
+        raise WorkspaceError("Use an explicit Git branch name without whitespace or refs/ prefix")
+    _git("check-ref-format", f"refs/heads/{branch}")
+    return branch
+
+
+def _https_identity(url: str) -> tuple[str, str, int, str]:
+    return canonical_https_remote_key(url)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,11 +83,17 @@ class _Target:
 
     @classmethod
     def parse(cls, remote: str, branch: str) -> _Target:
+        validate_branch_name(branch)
         ref = f"refs/heads/{branch}"
-        _git("check-ref-format", ref)
-        if remote.startswith("https://"):
-            _https_identity(remote)
-            return cls(remote.rstrip("/"), ref, False)
+        if remote[:8].lower() == "https://":
+            _scheme, host, port, _canonical_path = _https_identity(remote)
+            parts = urlsplit(remote)
+            raw_path = parts.path.rstrip("/")
+            netloc = f"[{host}]" if ":" in host else host
+            if port != 443:
+                netloc = f"{netloc}:{port}"
+            normalized = urlunsplit(("https", netloc, raw_path, "", ""))
+            return cls(normalized, ref, False)
         path = Path(remote)
         if not path.is_absolute():
             raise WorkspaceError("Publication requires an absolute local bare repository path or an HTTPS URL")
@@ -77,12 +122,17 @@ class _Target:
         path = Path(self.url)
         config_file = path / "config"
         hooks = path / "hooks"
-        if os.name == "posix":
-            metadata = path.stat()
-            if metadata.st_uid != os.getuid() or metadata.st_mode & 0o022:
-                raise WorkspaceError("The local bare repository must be owned and writable only by the controller")
         if config_file.is_symlink() or hooks.is_symlink():
             raise WorkspaceError("The local bare repository has an unsupported config or hooks path")
+        if os.name == "posix":
+            uid = os.getuid()
+            for candidate in (path, config_file, hooks):
+                try:
+                    metadata = os.lstat(candidate)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(metadata.st_mode) or metadata.st_uid != uid or metadata.st_mode & 0o022:
+                    raise WorkspaceError("The local bare repository must be owned and writable only by the controller")
         if hooks.exists() and (not hooks.is_dir() or any(not entry.name.endswith(".sample") for entry in hooks.iterdir())):
             raise WorkspaceError("Local publication targets with active hook files are unsupported")
         entries = _git("-C", self.url, "config", "--local", "--no-includes", "--null", "--name-only", "--list")
@@ -154,11 +204,21 @@ def publish_tree(
             object_format = _git(workspace.objects, "rev-parse", "--show-object-format").decode().strip()
             _git("init", "--bare", "--template=", f"--object-format={object_format}", temp)
             repository = f"--git-dir={temp}"
-            _git(
-                repository, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-                "--filter=blob:none", f"--depth={_RECONCILE_DEPTH}", "--", target.url, observed,
-                config=config, timeout=_READ_TIMEOUT,
-            )
+            try:
+                _git(
+                    repository, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+                    "--filter=blob:none", f"--depth={_RECONCILE_DEPTH}", "--", target.url, observed,
+                    config=config, timeout=_READ_TIMEOUT,
+                )
+            except WorkspaceError:
+                _git(
+                    repository, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+                    "--", target.url, f"+{target.ref}:refs/remotes/origin/tip",
+                    config=config, timeout=_READ_TIMEOUT,
+                )
+                observed = _git(repository, "rev-parse", "refs/remotes/origin/tip").decode().strip()
+                if observed == commit:
+                    return receipt
             return receipt if _contains(repository, commit, observed) else None
 
     def push(_operation_id: str):
@@ -180,10 +240,26 @@ def publish_tree(
             raise EffectNotStarted(str(exc)) from exc
         if authorize is not None:
             authorize()
-        _git(
-            workspace.objects, "push", f"--force-with-lease={target.ref}:{workspace.base}",
-            "--", target.url, f"{commit}:{target.ref}", config=config, timeout=_PUSH_TIMEOUT,
-        )
+        try:
+            _git(
+                workspace.objects, "push", f"--force-with-lease={target.ref}:{workspace.base}",
+                "--", target.url, f"{commit}:{target.ref}", config=config, timeout=_PUSH_TIMEOUT,
+            )
+        except WorkspaceError as exc:
+            message = str(exc).lower()
+            markers = (
+                "authentication failed", "permission denied", "could not read username",
+                "the requested url returned error: 401", "the requested url returned error: 403",
+                "[remote rejected]", "[rejected]", "stale info",
+            )
+            if any(marker in message for marker in markers):
+                try:
+                    current_tip = remote_tip()
+                except WorkspaceError:
+                    current_tip = None
+                if current_tip != commit:
+                    raise EffectNotStarted(f"Publication was rejected by the remote: {exc}") from exc
+            raise
         return receipt
 
     request = {key: receipt[key] for key in ("remote", "ref", "commit", "base_commit")}

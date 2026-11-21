@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import sysconfig
 from collections.abc import Callable, Iterator, Mapping
@@ -112,7 +113,23 @@ class SkillCatalog:
         if not reusable_skill_id(card.bot_id):
             return True
         skill = self.binding(_OPERATOR_SCOPE, card.bot_id)
-        return skill is not None and replace(card, status="active") == _reusable_card(skill)
+        if skill is None or replace(card, status="active") != _reusable_card(skill):
+            return False
+        if self._path is None:
+            return True
+        try:
+            snapshot = self._snapshot()
+        except (OSError, PermissionError, ValueError):
+            return False
+        for root, source, name, approval in _entries(snapshot):
+            if approval.get("reuse") is True:
+                try:
+                    live = _approve(root, source, name, approval, frozenset())
+                except (OSError, ValueError, yaml.YAMLError):
+                    continue
+                if live.sha256 == skill.sha256 and _reusable_card(live).bot_id == card.bot_id:
+                    return True
+        return False
 
     def recovery_revision(self) -> str | None:
         if self._path is None:
@@ -161,6 +178,14 @@ class SkillCatalog:
             registered = registry.register(card, operation_id=f"reviewed-skill/reusable/{skill.sha256}")
             if self.accepts(registered) and card.bot_id not in published:
                 published.append(card.bot_id)
+        check()
+        for existing_card in registry.list_all():
+            if (
+                reusable_skill_id(existing_card.bot_id)
+                and existing_card.status != "archived"
+                and existing_card.bot_id not in published
+            ):
+                registry.set_archived(existing_card.bot_id, True)
         return {"published": published, "rejected": rejected, "catalog_changed": False}
 
     def match(
@@ -221,8 +246,43 @@ class SkillCatalog:
             raise
 
     def _snapshot(self) -> dict:
-        with self._path.open("rb") as catalog:
-            data = catalog.read(128 * 1024 + 1)
+        if os.name == "posix":
+            dir_fd = os.open(self._path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW)
+            try:
+                fd = os.open(
+                    self._path.name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd,
+                )
+                try:
+                    meta = os.fstat(fd)
+                    if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or (meta.st_mode & 0o022):
+                        raise PermissionError("Skill catalog must be owned and writable only by the controller")
+                    chunks: list[bytes] = []
+                    total = 0
+                    limit = 128 * 1024
+                    while total <= limit:
+                        chunk = os.read(fd, limit + 1 - total)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                    data = b"".join(chunks)
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(dir_fd)
+        else:
+            parent_meta = os.lstat(self._path.parent)
+            meta = os.lstat(self._path)
+            if (
+                stat.S_ISLNK(parent_meta.st_mode)
+                or self._path.parent.is_junction()
+                or stat.S_ISLNK(meta.st_mode)
+                or self._path.is_junction()
+                or not stat.S_ISREG(meta.st_mode)
+            ):
+                raise PermissionError("Skill catalog must be a non-symlink regular file")
+            with self._path.open("rb") as catalog:
+                data = catalog.read(128 * 1024 + 1)
         if len(data) > 128 * 1024:
             raise ValueError("Skill catalog exceeds 128 KiB")
         config = json.loads(data)

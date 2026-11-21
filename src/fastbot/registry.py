@@ -196,6 +196,30 @@ class BotRegistry:
         task_id: str | None = None,
         pinned: bool = False,
     ) -> BotCard:
+        with self._db.write() as conn:
+            return self._register_in_tx(
+                conn,
+                card,
+                creator_id=creator_id,
+                creator_permissions=creator_permissions,
+                creator_tools=creator_tools,
+                operation_id=operation_id,
+                task_id=task_id,
+                pinned=pinned,
+            )
+
+    def _register_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        card: BotCard,
+        *,
+        creator_id: str | None = None,
+        creator_permissions: Iterable[str] | None = None,
+        creator_tools: Iterable[str] | None = None,
+        operation_id: str | None = None,
+        task_id: str | None = None,
+        pinned: bool = False,
+    ) -> BotCard:
         if task_id == "" or operation_id == "":
             raise ValueError("Task and operation IDs must be nonempty when supplied")
         if creator_id is not None and (task_id is None or card.lifecycle != "ephemeral" or card.status != "active"):
@@ -206,60 +230,59 @@ class BotRegistry:
             raise PermissionError("Only trusted persistent bots can be pinned")
         encoded = _encode(card)
         scope = task_id or ""
-        with self._db.write() as conn:
-            if creator_id is not None:
-                creator = _decode(self._visible_row(conn, creator_id, task_id))
-                permissions = creator.permissions
-                if creator_permissions is not None:
-                    permissions = permissions.intersection(creator_permissions)
-                tools = frozenset(self._effective_tools(creator, permissions))
-                if creator_tools is not None:
-                    tools = tools.intersection(creator_tools)
-                if creator.status != "active" or not card.permissions <= permissions:
-                    raise PermissionError(f"Bot {creator_id!r} cannot delegate the requested permissions")
-                if not set(card.tools) <= tools or self._effective_tools(card, card.permissions) != card.tools:
-                    raise PermissionError(f"Bot {creator_id!r} cannot delegate the requested tools")
+        if creator_id is not None:
+            creator = _decode(self._visible_row(conn, creator_id, task_id))
+            permissions = creator.permissions
+            if creator_permissions is not None:
+                permissions = permissions.intersection(creator_permissions)
+            tools = frozenset(self._effective_tools(creator, permissions))
+            if creator_tools is not None:
+                tools = tools.intersection(creator_tools)
+            if creator.status != "active" or not card.permissions <= permissions:
+                raise PermissionError(f"Bot {creator_id!r} cannot delegate the requested permissions")
+            if not set(card.tools) <= tools or self._effective_tools(card, card.permissions) != card.tools:
+                raise PermissionError(f"Bot {creator_id!r} cannot delegate the requested tools")
 
-            if operation_id is not None:
-                existing = conn.execute(
-                    "SELECT * FROM bot_registry WHERE task_scope = ? AND operation_id = ?",
-                    (scope, operation_id),
-                ).fetchone()
-                if existing is not None:
-                    initial = conn.execute(
-                        "SELECT card FROM bot_versions WHERE task_scope = ? AND bot_id = ? ORDER BY version LIMIT 1",
-                        (scope, existing["bot_id"]),
-                    ).fetchone()
-                    fingerprint = conn.execute(
-                        "SELECT initial_digest FROM bot_registration_fingerprints WHERE task_scope = ? AND bot_id = ?",
-                        (scope, existing["bot_id"]),
-                    ).fetchone()
-                    expected = fingerprint["initial_digest"] if fingerprint else hashlib.sha256(initial["card"].encode()).hexdigest()
-                    if (expected, existing["creator_id"]) != (hashlib.sha256(encoded.encode()).hexdigest(), creator_id):
-                        raise RegistryConflict(f"Registration operation {operation_id!r} already has different data")
-                    return _decode(existing)
-
-            collision = conn.execute(
-                "SELECT 1 FROM bot_registry WHERE bot_id = ? AND (? = '' OR task_scope IN ('', ?))",
-                (card.bot_id, scope, scope),
+        if operation_id is not None:
+            existing = conn.execute(
+                "SELECT * FROM bot_registry WHERE task_scope = ? AND operation_id = ?",
+                (scope, operation_id),
             ).fetchone()
-            if collision is not None:
-                raise RegistryConflict(f"Bot {card.bot_id!r} is already registered")
-            conn.execute(
-                "INSERT INTO bot_registry VALUES (?, ?, ?, ?, ?, ?)",
-                (scope, card.bot_id, encoded, card.status, creator_id, operation_id),
-            )
-            conn.execute(
-                "INSERT INTO bot_versions (task_scope, bot_id, version, card, evidence) VALUES (?, ?, ?, ?, ?)",
-                (scope, card.bot_id, card.version, encoded, "initial registration"),
-            )
-            conn.execute("INSERT INTO bot_registration_fingerprints VALUES (?, ?, ?)",
-                         (scope, card.bot_id, hashlib.sha256(encoded.encode()).hexdigest()))
-            conn.execute(
-                "INSERT INTO bot_usage VALUES (?, ?, ?, ?, ?)",
-                (scope, card.bot_id, time.time(), card.status,
-                 pinned or (not scope and creator_id is None and (operation_id or "").startswith("seed/"))),
-            )
+            if existing is not None:
+                initial = conn.execute(
+                    "SELECT card FROM bot_versions WHERE task_scope = ? AND bot_id = ? ORDER BY version LIMIT 1",
+                    (scope, existing["bot_id"]),
+                ).fetchone()
+                fingerprint = conn.execute(
+                    "SELECT initial_digest FROM bot_registration_fingerprints WHERE task_scope = ? AND bot_id = ?",
+                    (scope, existing["bot_id"]),
+                ).fetchone()
+                expected = fingerprint["initial_digest"] if fingerprint else hashlib.sha256(initial["card"].encode()).hexdigest()
+                if (expected, existing["creator_id"]) != (hashlib.sha256(encoded.encode()).hexdigest(), creator_id):
+                    raise RegistryConflict(f"Registration operation {operation_id!r} already has different data")
+                return _decode(existing)
+
+        collision = conn.execute(
+            "SELECT 1 FROM bot_registry WHERE bot_id = ? AND (? = '' OR task_scope IN ('', ?))",
+            (card.bot_id, scope, scope),
+        ).fetchone()
+        if collision is not None:
+            raise RegistryConflict(f"Bot {card.bot_id!r} is already registered")
+        conn.execute(
+            "INSERT INTO bot_registry VALUES (?, ?, ?, ?, ?, ?)",
+            (scope, card.bot_id, encoded, card.status, creator_id, operation_id),
+        )
+        conn.execute(
+            "INSERT INTO bot_versions (task_scope, bot_id, version, card, evidence) VALUES (?, ?, ?, ?, ?)",
+            (scope, card.bot_id, card.version, encoded, "initial registration"),
+        )
+        conn.execute("INSERT INTO bot_registration_fingerprints VALUES (?, ?, ?)",
+                     (scope, card.bot_id, hashlib.sha256(encoded.encode()).hexdigest()))
+        conn.execute(
+            "INSERT INTO bot_usage VALUES (?, ?, ?, ?, ?)",
+            (scope, card.bot_id, time.time(), card.status,
+             pinned or (not scope and creator_id is None and (operation_id or "").startswith("seed/"))),
+        )
         return card
 
     def get(self, bot_id: str, *, task_id: str | None = None) -> BotCard:

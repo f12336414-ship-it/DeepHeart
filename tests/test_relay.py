@@ -520,3 +520,111 @@ def test_resubmitting_same_coding_request_reuses_the_first_source_base(tmp_path,
             state, repo, "Set the answer", _TEST, task_id="pinned", priority=1, max_hops=4,
             publish_remote=str(tmp_path / "different.git"), publish_branch="main",
         )
+
+
+def test_follow_up_steer_rollback_on_cancel_watchdog_and_cli_model_preflight(tmp_path, repo, monkeypatch):
+    import sqlite3
+    from types import SimpleNamespace
+
+    from fastbot import cli as cli_mod
+    from fastbot.engine import RelayCancelled
+    from fastbot.scheduler import TaskControl, TaskQueue
+    from fastbot.store import EffectStore
+
+    # 1. Steer after review approval during follow_up re-routes to coder and hides approved_tree/patch.
+    state = tmp_path / "steer_state"
+    steered_flag = {"active": False}
+
+    class ApprovingRunner(FixtureRunner):
+        def code(self, prompt, worktree, inputs=None, session_id=None, *, rules=None, memory=None):
+            result = super().code(prompt, worktree, inputs, session_id, rules=rules, memory=memory)
+            (worktree / "answer.txt").write_bytes(b"2\n")
+            return result
+
+        def review(self, prompt, worktree, inputs=None, *, rules=None, memory=None):
+            return ReviewResult(decision="approve", summary="Approved")
+
+    class SteerableEngine(RelayEngine):
+        pass
+
+    runner = ApprovingRunner()
+    paused = RelayEngine(
+        state, lambda: runner,
+    ).start(repo, "Set the answer", _TEST, task_id="follow-steer", follow_up="Write notes", hops=2)
+    assert paused["next_role"] == "aux-delivery"
+
+    control = lambda: TaskControl(False, 1 if steered_flag["active"] else 0, {"instruction": "fix edge case"} if steered_flag["active"] else None)
+    steered_flag["active"] = True
+    redirected = SteerableEngine(state, lambda: runner, control=control).resume("follow-steer", hops=1)
+    assert redirected["next_role"] == "coder"
+    assert redirected["approved_tree"] is None and redirected["approved_patch_id"] is None
+
+    stale_snapshot = SimpleNamespace(
+        values={
+            "task_id": "stale-report",
+            "outcome": "succeeded",
+            "steer_version": 1,
+            "current_role": "aux-delivery",
+            "trace": [],
+            "final_summary": "done",
+            "base_commit": "0" * 40,
+            "space_id": "space",
+            "candidate": {"tree": "t" * 40, "patch_id": "p" * 64, "test_returncode": 0, "steer_version": 0},
+            "error": None,
+        },
+        next=(),
+        tasks=(),
+    )
+    stale_report = RelayEngine._report(stale_snapshot)
+    assert stale_report["approved_tree"] is None and stale_report["approved_patch_id"] is None
+
+    # 2. EffectStore.execute with rollback_on resets pending operation back to ready and re-raises RelayCancelled.
+    effects = EffectStore(tmp_path / "effects.sqlite")
+    with pytest.raises(RelayCancelled, match="cancelled mid-op"):
+        effects.execute(
+            "op-cancel",
+            {"step": 1},
+            lambda _op: (_ for _ in ()).throw(RelayCancelled("cancelled mid-op")),
+            rollback_on=(RelayCancelled,),
+        )
+    assert effects.operation_status("op-cancel") == "ready"
+    assert effects.operations_count("", status="pending") == 0
+
+    # 3. CodingWorker._watch tolerates transient OperationalError up to _WATCHDOG_SQL_RETRIES and stops on threshold.
+    q_state = tmp_path / "watch_state"
+    queue = queue_for(q_state)
+    queue.submit({"kind": "assistance"}, task_id="watch-task", pool="light")
+    lease = queue.claim("w")
+    worker = CodingWorker(q_state, "w", lambda: None, pool="light")
+    calls = {"n": 0}
+    cancel_ev = Event()
+    done_ev = Event()
+
+    def flaky_control(_lease):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            done_ev.set()
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(worker.queue, "control", flaky_control)
+    worker._watch(lease, done_ev, cancel_ev, None)
+    assert not cancel_ev.is_set()
+
+    cancel_ev2 = Event()
+    done_ev2 = Event()
+    monkeypatch.setattr(worker.queue, "control", lambda _l: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+    worker._watch(lease, done_ev2, cancel_ev2, None)
+    assert cancel_ev2.is_set()
+
+    # 4. cli request pre-validates --model before calling resolve_request.
+    cfg = tmp_path / "models.json"
+    cfg.write_text(json.dumps({
+        "billing": {"currency": "USD"},
+        "models": [{"id": "valid-m", "name": "valid-m", "tier": "fast", "provider": "p", "protocol": "codex",
+                    "priority": 1, "input_per_million": "1", "output_per_million": "1",
+                    "context_tokens": 8192, "max_output_tokens": 512, "capabilities": ["tools"]}],
+    }), encoding="utf-8")
+    monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(cfg))
+    monkeypatch.setattr(cli_mod, "resolve_request", lambda *_a, **_kw: pytest.fail("resolve_request should not run"))
+    assert main(["--state-dir", str(tmp_path / "cli_state"), "request", "--repo", str(repo),
+                 "--request", "Edit", "--model", "coder=nonexistent-model", "--test", *_TEST]) == 1

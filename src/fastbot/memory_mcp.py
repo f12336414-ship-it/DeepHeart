@@ -9,22 +9,50 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
 
 from .memory import CandidateKind, MemoryPrincipal, MemoryStore
 
+_MAX_MCP_CALLS = 64
+_MAX_MEMORY_SAVES = 16
+_MAX_MCP_LINE = 64 * 1024
 
-def memory_tool_functions(store: MemoryStore, principal: Callable[[], MemoryPrincipal]) -> tuple[Callable, ...]:
+
+def memory_tool_functions(
+    store: MemoryStore,
+    principal: Callable[[], MemoryPrincipal],
+    *,
+    enforce_caps: bool = False,
+) -> tuple[Callable, ...]:
     """Use the same identity-bound tools inside the controller and over MCP."""
+    gate = Lock()
+    calls = 0
+    saves = 0
+
+    def take_call(*, is_save: bool = False) -> None:
+        nonlocal calls, saves
+        if not enforce_caps:
+            return
+        with gate:
+            if calls >= _MAX_MCP_CALLS:
+                raise PermissionError("Memory session tool call limit reached")
+            if is_save and saves >= _MAX_MEMORY_SAVES:
+                raise PermissionError("Memory session save limit reached")
+            calls += 1
+            if is_save:
+                saves += 1
+
     def memory_search(query: str, limit: int = 20) -> list[dict[str, Any]]:
         """Find visible memory, with source and verification status on each record."""
+        take_call()
         return store.search(principal(), query, limit=limit)
 
     def memory_get_rules() -> list[dict[str, Any]]:
         """Read the controller-published rules for the current memory session."""
+        take_call()
         return store.get_rules(principal())
 
     def memory_save(
@@ -33,6 +61,7 @@ def memory_tool_functions(store: MemoryStore, principal: Callable[[], MemoryPrin
         """Share a short memory with its source, labeled unverified until confirmed."""
         if scope not in {"space", "bot"}:
             raise PermissionError("Memory grants can only propose space or bot memories")
+        take_call(is_save=True)
         candidate_id = store.save_candidate(
             principal(), key, text, source_ref=source_ref, kind=kind, scope=scope,
         )
@@ -40,6 +69,7 @@ def memory_tool_functions(store: MemoryStore, principal: Callable[[], MemoryPrin
 
     def memory_recent(limit: int = 20) -> list[dict[str, Any]]:
         """Read recent visible entries and their verification status."""
+        take_call()
         return store.recent(principal(), limit=limit)
 
     return memory_search, memory_get_rules, memory_save, memory_recent
@@ -49,7 +79,7 @@ def create_memory_server(store: MemoryStore, token: str) -> FastMCP:
     """Bind every MCP tool invocation to the controller-issued session grant."""
     store.principal_for_grant(token)
     server = FastMCP("FastBot memory")
-    for function in memory_tool_functions(store, lambda: store.principal_for_grant(token)):
+    for function in memory_tool_functions(store, lambda: store.principal_for_grant(token), enforce_caps=True):
         server.tool()(function)
 
     return server
@@ -125,13 +155,70 @@ def _serve_stdio(listener: socket.socket, db: Path, grant: Path, ended: Event) -
         except TimeoutError:
             continue
         with client, subprocess.Popen(
-            command, stdin=client, stdout=client, stderr=subprocess.DEVNULL,
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             cwd=grant.parent, env=environment,
         ) as child:
+            assert child.stdin is not None and child.stdout is not None
+            client.settimeout(0.2)
+            done = Event()
+
+            def forward_in() -> None:
+                pending = bytearray()
+                try:
+                    while not ended.is_set() and not done.is_set():
+                        try:
+                            chunk = client.recv(4096)
+                        except TimeoutError:
+                            continue
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        pending.extend(chunk)
+                        while b"\n" in pending:
+                            idx = pending.index(b"\n")
+                            line = bytes(pending[:idx + 1])
+                            del pending[:idx + 1]
+                            if len(line) > _MAX_MCP_LINE:
+                                child.kill()
+                                return
+                            child.stdin.write(line)
+                            child.stdin.flush()
+                        if len(pending) > _MAX_MCP_LINE:
+                            child.kill()
+                            return
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    try:
+                        child.stdin.close()
+                    except OSError:
+                        pass
+
+            def forward_out() -> None:
+                try:
+                    fd = child.stdout.fileno()
+                    while not ended.is_set():
+                        chunk = os.read(fd, 8192)
+                        if not chunk:
+                            break
+                        client.sendall(chunk)
+                except OSError:
+                    pass
+                finally:
+                    done.set()
+
+            reader = Thread(target=forward_in, daemon=True)
+            writer = Thread(target=forward_out, daemon=True)
+            reader.start()
+            writer.start()
             while child.poll() is None:
                 if ended.wait(0.1):
                     child.kill()
                     break
+            done.set()
+            reader.join(timeout=0.5)
+            writer.join(timeout=0.5)
 
 
 def main() -> None:

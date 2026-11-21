@@ -143,3 +143,32 @@ def test_native_desktop_controller_death_expires_without_named_authorization(wor
         assert title not in windows()
         collect_desktop_runtime(now=handoff["expires_at"] + 21)
         assert not folders[0].exists()
+
+
+def test_verified_socket_rejects_missing_regular_file_and_symlink(tmp_path, monkeypatch):
+    import stat as stat_mod
+
+    from fastbot.sandbox import verified_socket
+
+    missing = tmp_path / "missing.sock"
+    with pytest.raises(ToolBlockedError, match="unavailable"):
+        verified_socket(missing, "display socket")
+
+    regular = tmp_path / "regular.sock"
+    regular.write_text("not a socket", encoding="utf-8")
+    with pytest.raises(ToolBlockedError, match="Unix domain socket"):
+        verified_socket(regular, "display socket")
+
+    real_lstat = os.lstat
+
+    def fake_lstat(path):
+        result = real_lstat(path)
+        if os.fspath(path) == os.fspath(regular):
+            values = list(result)
+            values[0] = stat_mod.S_IFLNK | 0o777
+            return os.stat_result(values)
+        return result
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    with pytest.raises(ToolBlockedError, match="non-symlink"):
+        verified_socket(regular, "display socket")

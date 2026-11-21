@@ -152,3 +152,19 @@ def test_live_local_embedding_model_can_search_through_mcp(tmp_path, monkeypatch
                 result = json.loads(response.readline())["result"]
                 assert not result["isError"]
                 assert [entry["id"] for entry in result["structuredContent"]["result"]] == [rule["id"]]
+
+
+def test_unverified_value_candidate_spam_does_not_starve_verified_semantic_hits(tmp_path):
+    embedder = _Synonyms()
+    store = MemoryStore(
+        tmp_path / "memory.sqlite",
+        vector_index=MemoryVectorIndex(tmp_path / "vectors.sqlite", embedder, 3),
+    )
+    verified = _rule(store, "yard-rule", "Leave the automobile at the south gate.", space="alpha")
+    writer = MemoryPrincipal("spam-task", "writer", "alpha", True)
+    reader = MemoryPrincipal("spam-task", "reader", "alpha")
+    for i in range(5):
+        store.save_candidate(writer, f"note-{i}", f"Unverified vehicle parking rumor #{i}", source_ref=f"ref:{i}")
+
+    found = store.search(reader, "vehicle", limit=2)
+    assert found[0]["id"] == verified["id"] and found[0]["verified"] is True

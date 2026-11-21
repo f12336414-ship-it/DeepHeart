@@ -163,3 +163,28 @@ def test_failed_driver_cleans_owned_browser_and_search_can_retry(tmp_path, monke
     monkeypatch.setenv("FASTBOT_TEST_CSDN_MODE", "same-tab")
     assert main(_search_command(state)) == 0
     assert json.loads(capsys.readouterr().out)["title"] == "可见文章标题"
+
+
+def test_csdn_url_allowlist_and_route_filter():
+    script_file = Path(browser_service.__file__).with_name("csdn_search.cjs")
+    source = script_file.read_text(encoding="utf-8")
+    check = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+const match = src.match(/function isAllowedCsdnUrl[\s\S]*?\n\}/);
+assert.ok(match);
+const isAllowedCsdnUrl = vm.runInNewContext(`(${match[0]})`, { URL });
+assert.equal(isAllowedCsdnUrl('https://so.csdn.net/so/search?q=x'), true);
+assert.equal(isAllowedCsdnUrl('https://blog.csdn.net/user/article/details/1'), true);
+assert.equal(isAllowedCsdnUrl('https://img-home.csdnimg.cn/a.png'), true);
+assert.equal(isAllowedCsdnUrl('http://blog.csdn.net/user/article/details/1'), false);
+assert.equal(isAllowedCsdnUrl('https://evil.example.com/blog.csdn.net'), false);
+assert.equal(isAllowedCsdnUrl('https://u:p@blog.csdn.net/a'), false);
+assert.equal(isAllowedCsdnUrl('https://blog.csdn.net:8443/a'), false);
+"""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is required to verify CSDN URL allowlist logic")
+    subprocess.run([node, "-e", check, str(script_file)], check=True, timeout=10)

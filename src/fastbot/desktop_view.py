@@ -19,7 +19,15 @@ from threading import Event
 
 from filelock import FileLock, Timeout
 
-from .sandbox import DisplayMounts, LinuxSandbox, PresenterMounts, SandboxLimits, ToolBlockedError, ToolExecutionError
+from .sandbox import (
+    DisplayMounts,
+    LinuxSandbox,
+    PresenterMounts,
+    SandboxLimits,
+    ToolBlockedError,
+    ToolExecutionError,
+    verified_socket,
+)
 
 _DISPLAY = re.compile(r":([0-9]{1,5})(?:\.0)?")
 _COOKIE = re.compile(rb"[0-9a-fA-F]{32}")
@@ -115,8 +123,9 @@ class DesktopDisplay:
             raise ToolBlockedError("desktop handoff requires a local X11/XWayland DISPLAY")
         number = int(match[1])
         parent = Path(os.getenv("FASTBOT_PARENT_X11_SOCKET", f"/tmp/.X11-unix/X{number}"))
-        if not parent.is_absolute() or not parent.is_socket():
+        if not parent.is_absolute():
             raise ToolBlockedError("desktop handoff requires the parent X11 Unix socket")
+        verified_socket(parent, "the parent X11 Unix socket")
         executable = sandbox._executable(Path(os.getenv("FASTBOT_XEPHYR_BIN", "/usr/bin/Xephyr")))
         xkbcomp = sandbox._executable(Path(os.getenv("FASTBOT_XKBCOMP_BIN", "/usr/bin/xkbcomp")))
         xauth = sandbox._executable(Path(os.getenv("FASTBOT_XAUTH_BIN", "/usr/bin/xauth")))
@@ -198,7 +207,11 @@ class DesktopDisplay:
                 try:
                     wait_until = min(time.monotonic() + 10, time.monotonic() + max(0, deadline - time.time()))
                     while not closed.is_set() and time.monotonic() < wait_until:
-                        if child_socket.is_socket():
+                        try:
+                            verified_socket(child_socket, "the local Xephyr window socket")
+                        except ToolBlockedError:
+                            pass
+                        else:
                             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                                 try:
                                     client.settimeout(0.2)

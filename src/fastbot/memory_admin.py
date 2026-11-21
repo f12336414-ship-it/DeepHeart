@@ -26,12 +26,19 @@ def configure(parser: argparse.ArgumentParser) -> None:
 
     pending = commands.add_parser("candidates", help="Read pending proposals for review")
     pending.add_argument("repo", type=Path)
+    pending.add_argument("--limit", type=int, default=20)
+    pending.add_argument("--offset", type=int, default=0)
 
     confirm = commands.add_parser("confirm", help="Publish a candidate after verifying its evidence")
     confirm.add_argument("candidate_id")
     confirm.add_argument("--by", required=True)
     confirm.add_argument("--evidence", required=True)
     confirm.add_argument("--supersedes", type=int)
+
+    reject = commands.add_parser("reject", help="Reject an unconfirmed memory candidate")
+    reject.add_argument("candidate_id")
+    reject.add_argument("--by", required=True)
+    reject.add_argument("--reason", default="")
 
     grant = commands.add_parser("grant", help="Create a private, scoped MCP stdio grant file")
     grant.add_argument("repo", type=Path)
@@ -62,10 +69,16 @@ def run(args: argparse.Namespace, state_dir: Path, *, stores: RuntimeStoreProvid
                 supersedes=args.supersedes,
             )
         elif args.memory_action == "candidates":
-            record = store.pending_candidates(space_id=store.space_for_repo(repository_root(args.repo)))
+            record = store.pending_candidates(
+                space_id=store.space_for_repo(repository_root(args.repo)),
+                limit=args.limit,
+                offset=args.offset,
+            )
         elif args.memory_action == "confirm":
             record = store.confirm_candidate(args.candidate_id, verifier=args.by, evidence=args.evidence,
                                              supersedes=args.supersedes)
+        elif args.memory_action == "reject":
+            record = store.reject_candidate(args.candidate_id, reviewer=args.by, reason=args.reason)
         elif args.memory_action == "grant":
             space = store.space_for_repo(repository_root(args.repo))
             principal = MemoryPrincipal(args.task, args.bot, space, args.write)

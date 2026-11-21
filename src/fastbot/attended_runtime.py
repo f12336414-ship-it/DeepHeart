@@ -8,6 +8,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -250,23 +251,36 @@ def launch_browser_process(state_dir: Path, expires_at: float, on_cleanup_pendin
                 on_cleanup_pending(root)
 
 
-def _linux_children() -> Callable[[], None]:
+def _linux_children() -> tuple[Callable[[float | None], None], Callable[[subprocess.Popen], None]]:
     libc = ctypes.CDLL(None, use_errno=True)
     # PR_SET_CHILD_SUBREAPER. Descendants orphaned by Chromium are adopted here even if they changed sessions.
     if libc.prctl(36, ctypes.c_ulong(1), ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_ulong()) != 0:
         raise OSError(ctypes.get_errno(), "Could not supervise the attended browser's descendants")
 
-    def wait() -> None:
+    def wait(deadline: float | None = None) -> None:
         while True:
             try:
-                os.wait()
+                pid, _ = os.waitpid(-1, os.WNOHANG if deadline is not None else 0)
             except ChildProcessError:
                 return
+            if pid == 0:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return
+                time.sleep(0.05)
 
-    return wait
+    def kill_tree(browser: subprocess.Popen) -> None:
+        with suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(browser.pid, signal.SIGKILL)
+
+    return wait, kill_tree
 
 
-def _windows_children() -> Callable[[], None]:
+def _windows_children() -> tuple[
+    Callable[[float | None], None],
+    Callable[[subprocess.Popen], None],
+    Callable[[subprocess.Popen], None],
+    Callable[[], None],
+]:
     from ctypes import wintypes
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -275,35 +289,91 @@ def _windows_children() -> Callable[[], None]:
         _fields_ = [("times", ctypes.c_int64 * 4), ("page_faults", wintypes.DWORD), ("total", wintypes.DWORD),
                     ("active", wintypes.DWORD), ("terminated", wintypes.DWORD)]
 
+    class BasicLimit(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class IoCounters(ctypes.Structure):
+        _fields_ = [("ReadOperationCount", ctypes.c_uint64), ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64), ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64), ("OtherTransferCount", ctypes.c_uint64)]
+
+    class ExtendedLimit(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", BasicLimit),
+            ("IoInfo", IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
     kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
     kernel.CreateJobObjectW.restype = wintypes.HANDLE
     kernel.GetCurrentProcess.restype = wintypes.HANDLE
     kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
     kernel.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p)
+    kernel.SetInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+    kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
     job = kernel.CreateJobObjectW(None, None)
     if not job:
         raise ctypes.WinError(ctypes.get_last_error())
-    # Join before creating Chromium so every descendant inherits the job. No breakaway flags are set.
+    # Join outer accounting job without KILL_ON_JOB_CLOSE so closing it cannot terminate this supervisor.
     if not kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess()):
         error = ctypes.WinError(ctypes.get_last_error())
         kernel.CloseHandle(job)
         raise error
 
-    def wait() -> None:
+    child_job = kernel.CreateJobObjectW(None, None)
+    if child_job:
+        limits = ExtendedLimit()
+        limits.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        with suppress(OSError):
+            kernel.SetInformationJobObject(child_job, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+
+    def attach_child(browser: subprocess.Popen) -> None:
+        if child_job and hasattr(browser, "_handle"):
+            with suppress(OSError):
+                kernel.AssignProcessToJobObject(child_job, wintypes.HANDLE(int(browser._handle)))
+
+    def wait(deadline: float | None = None) -> None:
         try:
             accounting = Accounting()
             while True:
                 # JobObjectBasicAccountingInformation. The supervisor itself is the remaining member.
                 if not kernel.QueryInformationJobObject(job, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None):
                     raise ctypes.WinError(ctypes.get_last_error())
-                if accounting.active == 1:
+                if accounting.active <= 1:
+                    return
+                if deadline is not None and time.monotonic() >= deadline:
                     return
                 time.sleep(0.1)
         finally:
             kernel.CloseHandle(job)
 
-    return wait
+    def kill_tree(browser: subprocess.Popen) -> None:
+        if child_job:
+            with suppress(OSError):
+                kernel.TerminateJobObject(child_job, 1)
+        with suppress(OSError):
+            browser.kill()
+
+    def close_child_job() -> None:
+        if child_job:
+            with suppress(OSError):
+                kernel.CloseHandle(child_job)
+
+    return wait, kill_tree, attach_child, close_child_job
 
 
 def _supervise(runtime: AttendedRuntime, command: list[str], *, graceful: bool = False,
@@ -323,41 +393,59 @@ def _supervise(runtime: AttendedRuntime, command: list[str], *, graceful: bool =
             runtime.write_lease(lease["expires_at"], "closed")
             return 0
         wait_for_children = None
+        kill_tree = None
+        attach_child = None
+        close_child_job = None
         with suppress(OSError):
             if sys.platform == "linux":
-                wait_for_children = _linux_children()
+                wait_for_children, kill_tree = _linux_children()
             elif sys.platform == "win32":
-                wait_for_children = _windows_children()
+                wait_for_children, kill_tree, attach_child, close_child_job = _windows_children()
         if stop_with_controller and wait_for_children is None:
             runtime.write_lease(lease["expires_at"], "closed")
             return 1
         try:
-            browser = subprocess.Popen(command, stdin=subprocess.DEVNULL)
+            browser = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, start_new_session=(os.name == "posix"),
+            )
+            if attach_child is not None:
+                attach_child(browser)
         except OSError:
+            if close_child_job is not None:
+                close_child_job()
             runtime.write_lease(lease["expires_at"], "closed")
             raise
-        stop_deadline = stop_requested = None
-        while browser.poll() is None:
-            if stop_deadline is None and should_stop():
-                now = time.monotonic()
-                if stop_requested is None:
-                    stop_requested = now
-                    if stop_with_controller:
-                        runtime.stop_request.touch(exist_ok=True)
-                if not graceful or now >= stop_requested + _DRIVER_CLOSE_SECONDS:
+        try:
+            stop_deadline = stop_requested = None
+            forced_stop = False
+            while browser.poll() is None:
+                if stop_deadline is None and should_stop():
+                    now = time.monotonic()
+                    if stop_requested is None:
+                        stop_requested = now
+                        if stop_with_controller:
+                            runtime.stop_request.touch(exist_ok=True)
+                    if not graceful or now >= stop_requested + _DRIVER_CLOSE_SECONDS:
+                        with suppress(ProcessLookupError):
+                            browser.terminate()
+                        stop_deadline = now + BROWSER_STOP_GRACE
+                elif stop_deadline is not None and time.monotonic() >= stop_deadline:
+                    forced_stop = True
+                    if kill_tree is not None:
+                        kill_tree(browser)
                     with suppress(ProcessLookupError):
-                        browser.terminate()
-                    stop_deadline = now + BROWSER_STOP_GRACE
-            elif stop_deadline is not None and time.monotonic() >= stop_deadline:
-                with suppress(ProcessLookupError):
-                    browser.kill()
-                browser.wait()
-                break
-            time.sleep(0.1)
-        if wait_for_children is not None:
-            wait_for_children()
+                        browser.kill()
+                    browser.wait(timeout=2)
+                    break
+                time.sleep(0.1)
+            if wait_for_children is not None:
+                drain_deadline = (time.monotonic() + 5.0) if (forced_stop or stop_deadline is not None) else None
+                wait_for_children(drain_deadline)
             runtime.write_lease(lease["expires_at"], "closed")
-        return browser.returncode
+            return browser.returncode
+        finally:
+            if close_child_job is not None:
+                close_child_job()
 
 
 if __name__ == "__main__":

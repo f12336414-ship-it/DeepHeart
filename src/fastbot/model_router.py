@@ -311,7 +311,15 @@ class BudgetStore:
         ).fetchone()
         return BudgetStatus(self.currency, day, month, row["daily"], row["monthly"], self.daily, self.monthly)
 
-    def reserve(self, request_id: str, spec: ModelSpec, upper_bound: TokenUsage, *, fingerprint: str = "") -> Reservation:
+    def reserve(
+        self,
+        request_id: str,
+        spec: ModelSpec,
+        upper_bound: TokenUsage,
+        *,
+        fingerprint: str = "",
+        allow_reopen_released: bool = False,
+    ) -> Reservation:
         if not request_id:
             raise ValueError("A budget request ID is required")
         config = _json([spec.id, str(spec.input_per_million), str(spec.output_per_million), str(spec.cached_per_million),
@@ -320,11 +328,23 @@ class BudgetStore:
         maximum = spec.charge(upper_bound)
         with self._db.write() as conn:
             stored = conn.execute("SELECT * FROM model_billing WHERE request_id = ?", (request_id,)).fetchone()
+            current = self._status(conn)
             if stored is not None:
+                if allow_reopen_released and stored["status"] == "released":
+                    if not _fits(current, maximum):
+                        raise BudgetLimit(f"Model request would exceed the configured {self.currency} budget")
+                    conn.execute(
+                        """
+                        UPDATE model_billing
+                        SET request = ?, day = ?, month = ?, reserved = ?, actual = NULL, usage = NULL, status = 'reserved'
+                        WHERE request_id = ? AND status = 'released'
+                        """,
+                        (config, current.day, current.month, maximum, request_id),
+                    )
+                    return Reservation(request_id, maximum, "reserved", True)
                 if stored["request"] != config:
                     raise ValueError("Budget reservation ID already belongs to a different model request")
                 return Reservation(request_id, stored["reserved"], stored["status"], False)
-            current = self._status(conn)
             if not _fits(current, maximum):
                 raise BudgetLimit(f"Model request would exceed the configured {self.currency} budget")
             conn.execute(
@@ -379,15 +399,28 @@ def _fits(status: BudgetStatus, amount: int) -> bool:
             and (status.monthly_limit is None or status.month_reserved_or_spent + amount <= status.monthly_limit))
 
 
+def is_count_tokens_path(path: str) -> bool:
+    """Return True when the upstream HTTP path is a non-generative token counting endpoint."""
+    base = path.split("?", 1)[0]
+    return base.endswith(":countTokens") or base.endswith("/messages/count_tokens")
+
+
 @dataclass(frozen=True, slots=True)
 class ModelSpend:
     router: ModelRouter
     spec: ModelSpec
     operation_id: str
 
-    def reserve(self, sequence: int | str, body: bytes, *, path: str) -> tuple[bytes, Reservation]:
-        if path.endswith(":countTokens"):
-            maximum = 0
+    def reserve(
+        self,
+        sequence: int | str,
+        body: bytes,
+        *,
+        path: str,
+        allow_reopen_released: bool = False,
+    ) -> tuple[bytes, Reservation]:
+        if is_count_tokens_path(path):
+            usage_bound = TokenUsage(0, 0)
         else:
             payload = json.loads(body)
             params = payload.setdefault("generationConfig", {}) if self.spec.protocol == "agy" else payload
@@ -396,9 +429,14 @@ class ModelSpend:
             maximum = min(params.get(cap_key, self.spec.max_output_tokens), self.spec.max_output_tokens)
             params[cap_key] = maximum
             body = _json(payload).encode("utf-8")
+            usage_bound = self.spec.upper_bound(maximum)
         fingerprint = hashlib.sha256(path.encode("utf-8") + b"\0" + body).hexdigest()
         return body, self.router.budget.reserve(
-            _json([self.operation_id, sequence]), self.spec, self.spec.upper_bound(maximum), fingerprint=fingerprint,
+            _json([self.operation_id, sequence]),
+            self.spec,
+            usage_bound,
+            fingerprint=fingerprint,
+            allow_reopen_released=allow_reopen_released,
         )
 
 
@@ -454,6 +492,10 @@ class ModelRouter:
         permitted = [model for model in eligible if _fits(budget, model.charge(model.upper_bound(model.max_output_tokens)))]
         if not permitted:
             raise BudgetLimit(f"No matching model fits the configured {budget.currency} budget")
+        if request.priority == 3 and request.explicit_model is None and self._near_limit(budget):
+            fast_models = [model for model in permitted if model.tier == "fast"]
+            if fast_models:
+                permitted = fast_models
         return tuple(sorted(permitted, key=lambda model: (
             model.provider == request.previous_provider, tiers.index(model.tier), model.priority,
             model.charge(TokenUsage(max(1, request.min_context), model.max_output_tokens)), model.id,
@@ -467,7 +509,7 @@ class ModelRouter:
         with self.budget._db.connect() as conn:
             row = conn.execute(
                 """
-                SELECT request FROM model_billing WHERE status = 'settled'
+                SELECT request FROM model_billing WHERE status IN ('settled', 'reserved')
                 AND CASE WHEN json_valid(request_id) THEN json_extract(request_id, '$[0]') END = ?
                 ORDER BY rowid DESC LIMIT 1
                 """,

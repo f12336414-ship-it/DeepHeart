@@ -228,11 +228,13 @@ class LocalChannels:
     ) -> Task:
         task = self.queue.cancel(task_id, operation_id=operation_id, expected_version=expected_version)
         detail = task.pause_detail
-        if task.status == "cancelled" and isinstance(detail, dict) and detail.get("kind") == "browser_authentication":
+        if task.status == "cancelled" and isinstance(detail, dict) and detail.get("kind") in {
+            "browser_authentication", "browser_handoff",
+        }:
             try:
                 service = BrowserService.from_environment(self.state_dir)
                 snapshot = service.status(task.payload["browser_task_id"])
-                if authentication_needed(snapshot):
+                if snapshot.get("status") in {"awaiting_operator", "interrupted"} or authentication_needed(snapshot):
                     service.cancel(snapshot["task_id"], snapshot["version"], queue_owner=task_id)
             except (Timeout, OSError, ValueError):
                 pass  # The queue cancellation is durable; GC reconciles the owned browser record.

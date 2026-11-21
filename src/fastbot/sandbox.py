@@ -7,6 +7,7 @@ import math
 import os
 import selectors
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -62,6 +63,26 @@ class DisplayMounts:
     tk_runtime: Path | None = None
     tk_libraries: Path | None = None
     scratch_root: Path | None = None
+
+
+def verified_socket(path: Path, label: str) -> Path:
+    """Verify via lstat that path and its parent are non-symlink and path is a Unix socket."""
+    junction = getattr(path, "is_junction", None)
+    parent_junction = getattr(path.parent, "is_junction", None)
+    try:
+        parent_meta = os.lstat(path.parent)
+        meta = os.lstat(path)
+    except OSError as exc:
+        raise ToolBlockedError(f"{label} is unavailable: {exc}") from exc
+    if (
+        stat.S_ISLNK(parent_meta.st_mode)
+        or (parent_junction is not None and parent_junction())
+        or stat.S_ISLNK(meta.st_mode)
+        or (junction is not None and junction())
+        or not stat.S_ISSOCK(meta.st_mode)
+    ):
+        raise ToolBlockedError(f"{label} must be a non-symlink Unix domain socket")
+    return path
 
 
 @dataclass(frozen=True)
@@ -131,8 +152,9 @@ def local_socket_filter():
             for domain in range(socket.AF_INET + 1, socket.AF_INET6):
                 add(name, errno.EAFNOSUPPORT, Compare(0, equal, domain, 0))
             add(name, errno.EAFNOSUPPORT, Compare(0, greater_than, socket.AF_INET6, 0))
-        # io_uring can create sockets without issuing the socket syscall.
-        add(b'io_uring_setup', errno.EPERM)
+        # io_uring can create sockets without issuing the socket syscall; disable kernel keyring syscalls too.
+        for blocked in (b'io_uring_setup', b'add_key', b'request_key', b'keyctl'):
+            add(blocked, errno.EPERM)
         descriptor = os.memfd_create('fastbot-seccomp')
         if library.seccomp_export_bpf(context, descriptor):
             raise ValueError('seccomp program export failed')
@@ -369,19 +391,22 @@ class LinuxSandbox:
         if agent:
             options.extend(("--ro-bind", str(agent), f"/opt/fastbot/{agent_name}"))
         if capability:
+            capability = verified_socket(capability, "the model capability socket")
             options.extend(("--ro-bind", str(capability), "/run/fastbot-model.sock"))
             if assistant is None:
                 options.extend(("--ro-bind", str(self.socat.resolve()), "/opt/fastbot/socat"))
         if assistant:
             package = self._directory(assistant.package)
+            tools_socket = verified_socket(assistant.tools, "the assistant tools socket")
             options.extend(("--ro-bind", str(package), "/opt/fastbot/runtime/fastbot",
-                            "--ro-bind", str(assistant.tools), "/run/fastbot-tools.sock",
+                            "--ro-bind", str(tools_socket), "/run/fastbot-tools.sock",
                             "--bind", str(self._directory(assistant.checkpoint)), "/checkpoint"))
         for index, dependency in enumerate(assistant.dependencies if assistant else python_packages):
             options.extend(("--ro-bind", str(self._directory(dependency)), f"/opt/fastbot/deps/{index}"))
         if output_schema:
             options.extend(("--ro-bind", str(output_schema), "/run/fastbot-output-schema.json"))
         if memory:
+            memory = verified_socket(memory, "the memory socket")
             options.extend(("--ro-bind", str(memory), "/run/fastbot-memory.sock"))
         if memory_config:
             assert session is not None
@@ -392,14 +417,16 @@ class LinuxSandbox:
         if browser:
             driver = self._directory(browser.driver)
             chrome = self._executable(browser.chromium)
+            gateway = verified_socket(browser.gateway, "the browser gateway socket")
             options.extend(("--dir", "/opt/fastbot/playwright", "--dir", "/opt/fastbot/chromium",
-                            "--ro-bind", str(browser.gateway), "/run/fastbot-web.sock",
+                            "--ro-bind", str(gateway), "/run/fastbot-web.sock",
                             "--ro-bind", str(chrome), f"/opt/fastbot/chromium/{chrome.name}",
                             "--tmpfs", "/browser-state"))
             if display is not None and session is None:
                 options.extend(("--tmpfs", "/session"))
             if browser.live:
-                options.extend(("--ro-bind", str(browser.live), "/run/fastbot-live.sock"))
+                live = verified_socket(browser.live, "the live browser socket")
+                options.extend(("--ro-bind", str(live), "/run/fastbot-live.sock"))
             for filename in ("package.json", "browsers.json", "index.js", "lib"):
                 path = driver / filename
                 if path.is_symlink() or not path.exists():
@@ -416,8 +443,7 @@ class LinuxSandbox:
                 if Path(path).is_dir():
                     options.extend(("--ro-bind", path, path))
         if display:
-            if not display.socket.is_socket():
-                raise ToolBlockedError("the task display socket is unavailable")
+            verified_socket(display.socket, "the task display socket")
             options.extend(("--dir", "/tmp/.X11-unix",
                             "--ro-bind", str(display.socket), f"/tmp/.X11-unix/X{display.number}",
                             "--perms", "0600", "--ro-bind-data", str(display.authority), "/run/fastbot-display.auth",
@@ -446,8 +472,7 @@ class LinuxSandbox:
                     if Path(path).is_dir():
                         options.extend(("--ro-bind", path, path))
         if presenter:
-            if not presenter.parent_socket.is_socket():
-                raise ToolBlockedError("the presenter requires a local parent X11 socket")
+            verified_socket(presenter.parent_socket, "the presenter parent X11 socket")
             options.extend(("--bind", str(self._directory(presenter.sockets)), "/tmp/.X11-unix",
                             "--ro-bind", str(presenter.parent_socket), f"/tmp/.X11-unix/X{presenter.parent_number}",
                             "--ro-bind", str(self._executable(presenter.executable)), "/opt/fastbot/xephyr",

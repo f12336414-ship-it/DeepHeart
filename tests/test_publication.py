@@ -304,3 +304,66 @@ def test_risk_policy_change_after_target_read_still_blocks_dispatch(tmp_path, re
     assert paused.status == "paused" and paused.pause_detail["kind"] == "approval_required"
     assert queue_for(state).delivery(task.task_id) is None
     assert pushes == [] and git(remote, "rev-parse", "refs/heads/main") == task.payload["base_commit"]
+
+
+def test_canonical_remote_branch_validation_and_deterministic_push_retry(tmp_path, repo, remote, monkeypatch):
+    from fastbot.publication import canonical_https_remote_key, publish_tree, validate_branch_name
+    from fastbot.risk_policy import RiskDenied, RiskPolicy, publication_approval
+    from fastbot.store import EffectNotStarted, EffectStore
+    from fastbot.worker import queue_for, submit_publication_approval
+    from fastbot.workspace import Workspace, WorkspaceError
+
+    base_url = "HTTPS://Example.COM.:443/Org/Repo/"
+    assert canonical_https_remote_key(base_url) == canonical_https_remote_key("https://example.com/Org/Repo.git")
+    for bad in ("https://example.com/a%2Fb", "https://example.com/a\\b", "https://example.com/a/../b"):
+        with pytest.raises(WorkspaceError):
+            canonical_https_remote_key(bad)
+    for bad_branch in ("refs/heads/main", " main", "bad branch"):
+        with pytest.raises(WorkspaceError):
+            validate_branch_name(bad_branch)
+
+    policy_file = tmp_path / "risk.json"
+    policy_file.write_text(json.dumps({
+        "git_publication": {
+            "default": "deny",
+            "rules": [{"remote": "https://Example.COM./Org/Repo.git", "branch": "main", "decision": "allow"}],
+        },
+    }), encoding="utf-8")
+    monkeypatch.setenv("FASTBOT_RISK_POLICY", str(policy_file))
+    assert RiskPolicy.load().decide("git_publication", "https://example.com:443/Org/Repo", "main") == "allow"
+
+    policy_file.write_text(json.dumps({
+        "git_publication": {"default": "deny", "rules": [{"remote": "https://example.com/a/../b", "branch": "main", "decision": "allow"}]},
+    }), encoding="utf-8")
+    with pytest.raises(RiskDenied):
+        RiskPolicy.load()
+    monkeypatch.delenv("FASTBOT_RISK_POLICY", raising=False)
+
+    workspace = Workspace.create(tmp_path / "ws", repo)
+    (workspace.coder / "change.txt").write_text("hi\n", encoding="utf-8")
+    tree = workspace.capture()
+    effects = EffectStore(tmp_path / "effects.sqlite")
+    real_git = publication._git
+
+    def rejected_push(*args, **kwargs):
+        if "push" in args:
+            raise WorkspaceError("! [remote rejected] main -> main (protected branch hook)")
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(publication, "_git", rejected_push)
+    with pytest.raises(EffectNotStarted, match="rejected by the remote"):
+        publish_tree(workspace, tree, "t1", str(remote), "main", effects)
+    assert effects.operations_count("", status="pending") == 0
+
+    state = tmp_path / "queue_state"
+    approval = publication_approval(
+        "t1", "direct-1",
+        {"remote": str(remote), "branch": "main", "tree": tree, "base_commit": workspace.base, "steer_version": 0},
+        force=True,
+    )
+    first = submit_publication_approval(state, approval)
+    queue = queue_for(state)
+    lease = queue.claim("w")
+    queue.fail(lease, "rejected")
+    second = submit_publication_approval(state, approval)
+    assert second.task_id == f"{first.task_id}-r1" and second.status == "queued"

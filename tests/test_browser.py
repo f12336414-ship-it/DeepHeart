@@ -281,3 +281,49 @@ document.querySelector('input').addEventListener('input', (e) => {
         assert not session.is_alive()
         with pytest.raises(ValueError, match="version is no longer available"):
             service.live_command(expired["task_id"], expired["version"], "view")
+
+
+def test_validate_worker_payload_and_egress_closed_gateway(tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fastbot.browser import AuthorizedOrigin, _MAX_WORKER_TEXT_BYTES, _OriginGateway, _socket_gateway, _validate_worker_payload
+
+    with pytest.raises(ValueError, match="unsupported fields"):
+        _validate_worker_payload({"status": "complete", "url": "https://a.invalid", "title": "t", "text": "x", "extra": 1}, allow_terminal=True)
+    with pytest.raises(ValueError, match="Unsupported browser status"):
+        _validate_worker_payload({"status": "bogus"}, allow_terminal=True)
+    with pytest.raises(ValueError, match="bounded string"):
+        _validate_worker_payload({"status": "complete", "url": "https://a.invalid", "title": "t", "text": "x" * (_MAX_WORKER_TEXT_BYTES + 1)}, allow_terminal=True)
+    with pytest.raises(ValueError, match="form descriptor"):
+        _validate_worker_payload({"status": "awaiting_operator", "url": "https://a.invalid", "title": "t", "text": "ok", "form": {"action": "https://a.invalid", "fields": ["bad;field"]}}, allow_terminal=False)
+    with pytest.raises(ValueError, match="operator action"):
+        _validate_worker_payload({"status": "awaiting_operator", "operator_action": "authentication_required"}, allow_terminal=False)
+
+    if sys.platform != "win32":
+        import socket as socket_mod
+
+        class OriginHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), OriginHandler) as server:
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                target = AuthorizedOrigin.resolve(f"http://127.0.0.1:{server.server_port}/", allow_loopback=True)
+                closed = threading.Event()
+                closed.set()
+                with _socket_gateway("egress-test-", lambda sock: _OriginGateway(sock, target, closed), scratch=tmp_path) as sock_path:
+                    with socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM) as conn:
+                        conn.connect(str(sock_path))
+                        conn.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        reply = conn.recv(1024)
+                    assert b"403" in reply
+            finally:
+                server.shutdown()
+                t.join(timeout=1)

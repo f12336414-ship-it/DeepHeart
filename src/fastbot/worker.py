@@ -31,6 +31,8 @@ from .workspace import WorkspaceError, repository_head, repository_root
 _LEASE_SECONDS = 30
 _HEARTBEAT_SECONDS = 5
 _CONTROL_SECONDS = 0.2
+_SHUTDOWN_GRACE_SECONDS = 15.0
+_WATCHDOG_SQL_RETRIES = 3
 
 
 def queue_for(state_dir: Path, *, stores: RuntimeStoreProvider | None = None) -> TaskQueue:
@@ -49,10 +51,22 @@ def submit_publication_approval(
     destination = {"remote": action["remote"], "branch": action["branch"]}
     payload = {"kind": "git_publication", "source_thread": action["source_thread"], "tree": action["tree"],
                "base_commit": action["base_commit"], "publication": destination}
-    task_id = "publish-" + hashlib.sha256(_json(payload).encode("utf-8")).hexdigest()[:40]
+    base_id = "publish-" + hashlib.sha256(_json(payload).encode("utf-8")).hexdigest()[:40]
     with task_lock(state_dir, action["source_thread"]):
-        return queue_for(state_dir, stores=stores).submit(payload, task_id=task_id, priority=0, pool="code",
-                                                          resource_key="git-publication:" + action["remote"])
+        queue = queue_for(state_dir, stores=stores)
+        task_id = base_id
+        attempt = 1
+        while True:
+            try:
+                existing = queue.get(task_id)
+            except KeyError:
+                break
+            if existing.status not in {"cancelled", "failed"}:
+                break
+            task_id = f"{base_id}-r{attempt}"
+            attempt += 1
+        return queue.submit(payload, task_id=task_id, priority=0, pool="code",
+                            resource_key="git-publication:" + action["remote"])
 
 
 def submit_coding_task(
@@ -82,7 +96,7 @@ def submit_coding_task(
     digest = submission_digest(original)
     task_id = task_id if task_id is not None else uuid4().hex
     provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
-    if not provider.has_queue() and state_dir.is_relative_to(repository_root(repo)):
+    if not provider.has_queue() and state_dir.resolve().is_relative_to(repository_root(repo).resolve()):
         raise WorkspaceError("The FastBot state directory must be outside the source repository")
     with task_lock(state_dir, task_id):
         queue = queue_for(state_dir, stores=provider)
@@ -141,7 +155,7 @@ def coding_payload(
     require_publish_approval: bool = False,
 ) -> dict:
     repo = repository_root(repo)
-    if state_dir.is_relative_to(repo):
+    if state_dir.resolve().is_relative_to(repo.resolve()):
         raise WorkspaceError("The FastBot state directory must be outside the source repository")
     if not request.strip() or not test_command or not test_command[0] or max_hops < 1:
         raise RelayError("A user request, explicit test command and positive hop limit are required")
@@ -204,15 +218,33 @@ class CodingWorker:
 
     def _watch(self, lease: TaskLease, done: Event, cancel: Event, shutdown: Event | None) -> None:
         next_heartbeat = time.monotonic() + _HEARTBEAT_SECONDS
+        shutdown_started: float | None = None
+        sql_errors = 0
         while not done.is_set():
             try:
-                if (shutdown is not None and shutdown.is_set()) or self.queue.control(lease).cancel_requested:
+                now = time.monotonic()
+                if shutdown is not None and shutdown.is_set():
+                    if shutdown_started is None:
+                        shutdown_started = now
+                    elif now - shutdown_started >= _SHUTDOWN_GRACE_SECONDS:
+                        cancel.set()
+                        return
+                if self.queue.control(lease).cancel_requested:
                     cancel.set()
                     return
-                if time.monotonic() >= next_heartbeat:
-                    self.queue.heartbeat(lease, lease_seconds=_LEASE_SECONDS)
+                if now >= next_heartbeat:
+                    lease = self.queue.heartbeat(lease, lease_seconds=_LEASE_SECONDS)
                     next_heartbeat = time.monotonic() + _HEARTBEAT_SECONDS
-            except (LeaseLost, sqlite3.Error):
+                sql_errors = 0
+            except LeaseLost:
+                cancel.set()
+                return
+            except sqlite3.OperationalError:
+                sql_errors += 1
+                if sql_errors >= _WATCHDOG_SQL_RETRIES:
+                    cancel.set()
+                    return
+            except sqlite3.Error:
                 cancel.set()
                 return
             done.wait(_CONTROL_SECONDS)
@@ -251,7 +283,8 @@ class CodingWorker:
                     # A fenced worker may still be stopping its sandbox.
                     cancel.wait(_CONTROL_SECONDS)
                     continue
-                control()
+                if control().cancel_requested:
+                    raise RelayCancelled("Task was cancelled")
                 if report["status"] == "paused":
                     continue
                 if report["status"] == "blocked":
@@ -441,6 +474,8 @@ class CodingWorker:
                     browser_id, snapshot["version"], fields=approval["fields"],
                     skip_interaction=approval["skip_interaction"], queue_owner=task.task_id,
                 )
+            except Timeout:
+                return self.queue.pause(lease, {"summary": "Browser handoff is busy in another process."})
             except (ToolBlockedError, OSError, ValueError) as exc:
                 return pause(snapshot, str(exc))
             if snapshot["status"] in {"awaiting_operator", "interrupted"}:
@@ -449,7 +484,12 @@ class CodingWorker:
             return self.queue.fail(lease, "Browser task was cancelled")
         if snapshot["status"] != "complete":
             return self.queue.fail(lease, snapshot.get("error", f"Browser result: {snapshot['status']}"))
-        source = service.artifacts.read(browser_id, snapshot["text_artifact"])
+        try:
+            source = service.artifacts.read(browser_id, snapshot["text_artifact"])
+        except Timeout:
+            return self.queue.pause(lease, {"summary": "Browser capture is waiting for another operation to finish."})
+        except (ArtifactLimit, KeyError, ValueError) as exc:
+            return self.queue.fail(lease, f"Browser capture artifact is unavailable: {exc}")
         artifact = self._stores.artifacts().put(relay_thread(task.task_id), "browser-research.txt", source.content)
         capture = {
             key: snapshot[key] for key in ("task_id", "version", "url", "title", "text_artifact", "screenshot_artifact")
@@ -506,14 +546,17 @@ class CodingWorker:
 
         try:
             thread = lease.task.payload["thread"]
-            if thread.startswith("queue:") and self.queue.get(thread.removeprefix("queue:")).status not in {"completed", "failed"}:
-                raise RelayError("Source task is not finalized")
-            report = RelayEngine(self.state_dir, stores=self._stores).status(thread)
-            if report["status"] not in {"succeeded", "partial", "failed"}:
-                raise RelayError("Source checkpoint is resumable")
-            check()
-            samples = observe_relay_result(self.state_dir, report, stores=self._stores, strict=True)
-            harvest = harvest_finalized_coding(self.state_dir, report, stores=self._stores, check=check)
+            with task_lock(self.state_dir, thread):
+                if thread.startswith("queue:") and self.queue.get(thread.removeprefix("queue:")).status not in {"completed", "failed"}:
+                    raise RelayError("Source task is not finalized")
+                report = RelayEngine(self.state_dir, stores=self._stores).status(thread)
+                if report["status"] not in {"succeeded", "partial", "failed"}:
+                    raise RelayError("Source checkpoint is resumable")
+                check()
+                samples = observe_relay_result(self.state_dir, report, stores=self._stores, strict=True, check=check)
+                harvest = harvest_finalized_coding(self.state_dir, report, stores=self._stores, check=check)
+        except Timeout:
+            return self.queue.pause(lease, {"summary": "Automatic reflection is waiting for the source task lock."})
         except LeaseLost:
             raise
         except RelayCancelled as exc:

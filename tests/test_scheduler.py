@@ -109,3 +109,33 @@ def test_completion_is_fenced_against_steering_and_cancellation(tmp_path):
     assert queue.get(task.task_id).status == "running"
     queue.cancel(task.task_id)
     assert queue.finish(lease, "stale result", steer_version=version).status == "cancelled"
+
+
+def test_partial_upstream_blocks_dependents_and_queue_one_refreshes_base_commit(tmp_path):
+    from fastbot.scheduler import TaskSubmission
+
+    queue = TaskQueue(tmp_path / "dag.sqlite")
+    queue.submit_batch("b1", [
+        TaskSubmission("step-1", {"req": "a"}, pool="code"),
+        TaskSubmission("step-2", {"req": "b"}, pool="light", depends_on=("step-1",)),
+    ])
+    lease = queue.claim("w1", pool="code")
+    assert lease is not None and lease.task.task_id == "step-1"
+    finished = queue.finish(lease, {"status": "partial", "summary": "ran out of hops"})
+    assert finished.status == "completed"
+    assert queue.claim("w2", pool="light") is None
+    assert queue.get("step-2").status == "failed"
+
+    payload_1 = {"repo": "/repo/a", "base_commit": "1" * 40, "request": "r", "test_command": ["pytest"], "max_hops": 4}
+    payload_2 = {"repo": "/repo/a", "base_commit": "2" * 40, "request": "r", "test_command": ["pytest"], "max_hops": 4}
+    r1 = queue.submit_trigger(
+        "src-1", "evt-1", TaskSubmission("trig-1", payload_1, pool="code", resource_key="/repo/a"),
+        overlap="queue_one",
+    )
+    assert r1.outcome == "queued"
+    r2 = queue.submit_trigger(
+        "src-1", "evt-2", TaskSubmission("trig-2", payload_2, pool="code", resource_key="/repo/a"),
+        overlap="queue_one",
+    )
+    assert r2.outcome == "coalesced" and r2.task_id == "trig-1"
+    assert queue.get("trig-1").payload["base_commit"] == "2" * 40

@@ -154,6 +154,8 @@ class ArtifactStore:
     ) -> tuple[str, bool, bool]:
         if not task_id:
             raise ValueError("Artifact task ID is required")
+        if not isinstance(content, (str, bytes, bytearray)):
+            raise TypeError("Artifact content must be str or bytes")
         filename = _path_component(filename)
         data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
         digest = hashlib.sha256(filename.encode("utf-8") + b"\0" + data).hexdigest()
@@ -416,6 +418,7 @@ class EffectStore:
         *,
         reconcile: Callable[[str], Any | None] | None = None,
         resume: Callable[[str], Any | None] | None = None,
+        rollback_on: tuple[type[BaseException], ...] = (),
     ) -> Any:
         """Execute a new operation or reconcile it, with opt-in journaled continuation."""
         if not operation_id:
@@ -459,6 +462,13 @@ class EffectStore:
         except IndeterminateEffect:
             raise
         except Exception as error:
+            if dispatch and rollback_on and isinstance(error, rollback_on):
+                with self._db.write() as conn:
+                    conn.execute(
+                        "UPDATE effects SET status = 'ready' WHERE operation_id = ? AND status = 'pending'",
+                        (operation_id,),
+                    )
+                raise
             raise IndeterminateEffect(f"Operation {operation_id!r} has an unresolved outcome: {error}") from error
 
         try:

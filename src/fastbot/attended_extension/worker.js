@@ -66,7 +66,16 @@ async function pair(code, automatic = false) {
   const tab = await chrome.tabs.create({url: "about:blank", active: false});
   try {
     const receipt = await request(port, "pair", token, {tab_id: tab.id});
-    await storage.set({[bindingKey(tab.id)]: {port, ...receipt, awaitingSignIn: automatic}});
+    await storage.set({[bindingKey(tab.id)]: {
+      port,
+      task_id: receipt.task_id,
+      pause_version: receipt.pause_version,
+      selection_token: receipt.selection_token,
+      expires_at: receipt.expires_at,
+      login_only: Boolean(receipt.login_only),
+      chat_check: Boolean(receipt.chat_check),
+      awaitingSignIn: automatic,
+    }});
     await chrome.tabs.update(tab.id, {url: automatic ? signIn.href : source.href, active: true});
   } catch (error) {
     await chrome.tabs.remove(tab.id).catch(() => {});

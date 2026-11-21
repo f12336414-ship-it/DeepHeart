@@ -48,6 +48,9 @@ def configure(parser: argparse.ArgumentParser) -> None:
     revive = commands.add_parser("revive", help="Restore an archived bot to the directory")
     revive.add_argument("bot_id")
 
+    archive = commands.add_parser("archive", help="Archive an active bot in the directory")
+    archive.add_argument("bot_id")
+
     exporter = commands.add_parser("export", help="Emit a public bot recipe with local reviewed skill pins")
     exporter.add_argument("bot_id")
     exporter.add_argument("--skill", action="append", default=[])
@@ -148,6 +151,9 @@ def run(args: argparse.Namespace, state_dir: Path, *, stores: RuntimeStoreProvid
             select = registry.promote_version if action == "promote" else registry.rollback_version
             card = select(args.bot_id, args.version, expected_version=args.expected, evidence=args.evidence)
             record = {"bot": card.bot_id, "version": card.version}
+        elif action == "archive":
+            card = registry.set_archived(args.bot_id, True)
+            record = {"bot": card.bot_id, "status": card.status}
         elif action == "revive":
             try:
                 imported = inspect_import(registry, args.bot_id)

@@ -234,3 +234,26 @@ def test_pdf_queue_defers_parsing_and_reuses_the_worker_receipt(tmp_path, monkey
     failed = next_worker.run_once()
     assert failed.task_id == invalid.task_id and failed.status == "failed"
     assert "Poppler could not extract" in RelayEngine(state).status(relay_thread(invalid.task_id))["summary"]
+
+
+def test_extract_pdf_rejects_unexpected_extra_files_and_non_regular_output(tmp_path):
+    from types import SimpleNamespace
+
+    from fastbot.documents import _extract_pdf
+
+    class ExtraOutputSandbox:
+        def run(self, _command, output, **_kwargs):
+            (output / "document.txt").write_bytes(b"ok")
+            (output / "extra.txt").write_bytes(b"unexpected")
+            return SimpleNamespace(returncode=0, output="")
+
+    with pytest.raises(DocumentError, match="unexpected output"):
+        _extract_pdf(ExtraOutputSandbox(), b"%PDF-1.4\n", "report.pdf")
+
+    class NonRegularOutputSandbox:
+        def run(self, _command, output, **_kwargs):
+            (output / "document.txt").mkdir()
+            return SimpleNamespace(returncode=0, output="")
+
+    with pytest.raises(DocumentError, match="Poppler could not extract|unexpected|document"):
+        _extract_pdf(NonRegularOutputSandbox(), b"%PDF-1.4\n", "report.pdf")

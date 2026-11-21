@@ -108,12 +108,27 @@ def _extract_pdf(sandbox: LinuxSandbox, data: bytes, filename: str) -> tuple[byt
             ], output, inputs=incoming, writable=True, poppler=_poppler(), timeout=45)
         except ToolExecutionError as exc:
             raise DocumentError(f"PDF extraction did not complete for {filename!r}: {exc}") from exc
-        text = output / _TEXT
         if result.returncode == 127:
             raise ToolBlockedError("Poppler runtime libraries are unavailable in the PDF sandbox")
-        if result.returncode != 0 or not text.is_file():
+        if result.returncode != 0:
             raise DocumentError(f"Poppler could not extract {filename!r}; check the PDF and poppler-utils installation")
-        raw = text.read_bytes()
+        entries = os.listdir(output)
+        if set(entries) != {_TEXT}:
+            raise DocumentError(f"Poppler produced unexpected output for {filename!r}")
+        if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK"):
+            dir_fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                raw = _read_file(dir_fd, _TEXT, _MAX_FILE_BYTES)
+            finally:
+                os.close(dir_fd)
+        else:
+            text = output / _TEXT
+            if text.is_symlink() or not text.is_file():
+                raise DocumentError(f"Poppler could not extract {filename!r}; check the PDF and poppler-utils installation")
+            with text.open("rb") as file:
+                raw = file.read(_MAX_FILE_BYTES + 1)
+            if len(raw) > _MAX_FILE_BYTES:
+                raise DocumentError(f"Document {_TEXT!r} exceeds the file or corpus size limit")
     pages = raw.split(b"\f")
     if pages[-1] == b"":
         pages.pop()

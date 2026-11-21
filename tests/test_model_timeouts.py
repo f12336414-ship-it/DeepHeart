@@ -408,3 +408,36 @@ def test_tls_connect_timeout_cools_gateway_without_charging_undispatched_request
         assert effects.operations_count("tls/model/", status="pending") == 0
         assert effects.operations_count("tls/model/", status="completed") == 1
     assert router.prepare(ModelRequest("fresh", "coder"), protocol=protocol).spec.id == "fallback"
+
+
+def test_usage_observer_handles_multiline_sse_null_deltas_and_codex_failed():
+    from fastbot.model_usage import ModelUsageObserver
+
+    claude = ModelUsageObserver("claude", "text/event-stream")
+    claude.feed(
+        b'event: message_start\n'
+        b'data: {"type":"message_start",\n'
+        b'data:  "message":{"usage":{"input_tokens":15,"output_tokens":0,"cache_read_input_tokens":2}}}\n\n'
+        b'event: message_delta\n'
+        b'data: {"type":"message_delta","usage":{"input_tokens":null,"output_tokens":7}}\n\n'
+        b'event: message_stop\n'
+        b'data: {"type":"message_stop"}\n\n'
+    )
+    usage = claude.finish()
+    assert (usage.input_tokens, usage.output_tokens, usage.cached_tokens) == (17, 7, 2)
+
+    gemini = ModelUsageObserver("agy", "text/event-stream")
+    gemini.feed(
+        b'data: {"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":0,"totalTokenCount":5}}\n\n'
+        b'data: {"candidates":null,"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":3,"totalTokenCount":8}}\n\n'
+        b'data: {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":4,"totalTokenCount":9}}\n\n'
+    )
+    g_usage = gemini.finish()
+    assert (g_usage.input_tokens, g_usage.output_tokens) == (5, 4)
+
+    codex = ModelUsageObserver("codex", "text/event-stream")
+    codex.feed(
+        b'data: {"type":"response.failed","response":{"usage":{"input_tokens":11,"output_tokens":2,"input_tokens_details":{"cached_tokens":3}}}}\n\n'
+    )
+    x_usage = codex.finish()
+    assert (x_usage.input_tokens, x_usage.output_tokens, x_usage.cached_tokens) == (11, 2, 3)

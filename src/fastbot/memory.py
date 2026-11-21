@@ -62,10 +62,16 @@ CREATE TABLE IF NOT EXISTS memory_candidates (
     origin TEXT NOT NULL CHECK (origin IN ('tool', 'harvest')),
     source_ref TEXT NOT NULL,
     observed_current INTEGER,
-    confirmed_id INTEGER
+    confirmed_id INTEGER,
+    created_at REAL,
+    rejected_at REAL,
+    rejected_by TEXT,
+    reject_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS memory_candidates_scope ON memory_candidates (space_id, confirmed_id);
 """
+_MAX_TASK_CANDIDATES = 32
+_MAX_SPACE_PENDING_CANDIDATES = 200
 
 _VISIBLE = """
     e.current AND (e.scope = 'global' OR (e.space_id = ? AND (e.scope = 'space' OR e.bot_id = ?)))
@@ -106,6 +112,16 @@ class MemoryStore:
 
     def __init__(self, db_path: str | Path, *, vector_index: MemoryVectorIndex | None = None) -> None:
         self._db = _SQLite(db_path, _SCHEMA)
+        with self._db.write() as conn:
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(memory_candidates)")}
+            for column, col_type in (
+                ("created_at", "REAL"),
+                ("rejected_at", "REAL"),
+                ("rejected_by", "TEXT"),
+                ("reject_reason", "TEXT"),
+            ):
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE memory_candidates ADD COLUMN {column} {col_type}")
         self._configured_vectors = vector_index
 
     @property
@@ -175,9 +191,19 @@ class MemoryStore:
                 )
             records = [_entry(row) for row in rows]
             lexical_ids = {entry["id"] for entry in records}
-            records.extend(_visible_candidates(conn, principal, limit - len(records), query=query))
+            seen_candidate_ids: set[int] = set()
+            if len(records) < limit:
+                exact_hits = _visible_candidates(conn, principal, 1, query=query, exact_key=True)
+                if exact_hits:
+                    records.extend(exact_hits)
+                    seen_candidate_ids.update(entry["id"] for entry in exact_hits)
         if len(query) >= 3 and len(records) < limit:
             records.extend(self._semantic(principal, query, limit - len(records), lexical_ids))
+        if len(records) < limit:
+            with self._db.connect() as conn:
+                records.extend(_visible_candidates(
+                    conn, principal, limit - len(records), query=query, exclude_ids=seen_candidate_ids,
+                ))
         return records
 
     def _semantic_rows(self, scope: VectorScope, after: int, limit: int, ceiling: int) -> list[dict[str, str | int]]:
@@ -251,36 +277,96 @@ class MemoryStore:
         source_ref: str,
         origin: Literal["tool", "harvest"] = "tool",
     ) -> str:
+        from .memory_harvest import redact
+
         if not principal.can_write or scope not in {"space", "bot"}:
             raise PermissionError("Memory grant does not allow writing this scope")
         if kind not in {"fact", "lesson", "decision"} or origin not in {"tool", "harvest"}:
             raise ValueError("Invalid memory proposal kind or origin")
-        key, text = _text(key, "Memory key", 160), _text(text, "Memory body", 4000)
-        source_ref = _text(source_ref, "Source reference", 500)
+        key = _text(key, "Memory key", 160)
+        text = _text(redact(_text(text, "Memory body", 4000)), "Memory body", 4000)
+        source_ref = _text(redact(_text(source_ref, "Source reference", 500)), "Source reference", 500)
         owner_bot = principal.bot_id if scope == "bot" else ""
         candidate_id = _digest(_json([asdict(principal), scope, key, text, kind, origin, source_ref]))
+        now = time.time()
         with self._db.write() as conn:
+            if conn.execute("SELECT 1 FROM memory_candidates WHERE id = ?", (candidate_id,)).fetchone() is None:
+                task_count = conn.execute(
+                    "SELECT COUNT(*) FROM memory_candidates WHERE source_task = ? AND confirmed_id IS NULL AND rejected_at IS NULL",
+                    (principal.task_id,),
+                ).fetchone()[0]
+                if task_count >= _MAX_TASK_CANDIDATES:
+                    raise ValueError(f"Task {principal.task_id!r} reached the pending memory proposal limit")
+                space_count = conn.execute(
+                    "SELECT COUNT(*) FROM memory_candidates WHERE space_id = ? AND confirmed_id IS NULL AND rejected_at IS NULL",
+                    (principal.space_id,),
+                ).fetchone()[0]
+                if space_count >= _MAX_SPACE_PENDING_CANDIDATES:
+                    raise ValueError("Project reached the pending memory proposal limit")
             current = _current(conn, scope, principal.space_id, owner_bot, key)
             conn.execute(
                 """
                 INSERT INTO memory_candidates (
                     id, scope, space_id, bot_id, key, kind, value, source_task, source_bot, origin, source_ref,
-                    observed_current
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
+                    observed_current, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
                 """,
                 (candidate_id, scope, principal.space_id, owner_bot, key, kind, text, principal.task_id,
-                 principal.bot_id, origin, source_ref, current["id"] if current is not None else None),
+                 principal.bot_id, origin, source_ref, current["id"] if current is not None else None, now),
             )
         return candidate_id
 
-    def pending_candidates(self, *, space_id: str, limit: int = 20) -> list[dict[str, Any]]:
+    def pending_candidates(self, *, space_id: str, limit: int = 20, offset: int = 0) -> list[dict[str, Any]]:
         """List candidates in a trusted review session."""
         _limit(limit)
+        if type(offset) is not int or offset < 0:
+            raise ValueError("Memory offset must be a nonnegative integer")
         with self._db.connect() as conn:
             return [dict(row) for row in conn.execute(
-                "SELECT * FROM memory_candidates WHERE space_id = ? AND confirmed_id IS NULL ORDER BY rowid LIMIT ?",
-                (_text(space_id, "Space ID", 160), limit),
+                """
+                SELECT * FROM memory_candidates
+                WHERE space_id = ? AND confirmed_id IS NULL AND rejected_at IS NULL
+                ORDER BY rowid LIMIT ? OFFSET ?
+                """,
+                (_text(space_id, "Space ID", 160), limit, offset),
             )]
+
+    def reject_candidate(self, candidate_id: str, *, reviewer: str, reason: str = "") -> dict[str, Any]:
+        """Mark an unconfirmed memory candidate as rejected so it is hidden from search and pending review."""
+        reviewer = _text(reviewer, "Reviewer", 160)
+        reason_text = reason.strip()[:500] if isinstance(reason, str) else ""
+        if "\0" in reason_text:
+            raise ValueError("Rejection reason contains null bytes")
+        now = time.time()
+        with self._db.write() as conn:
+            candidate = conn.execute("SELECT * FROM memory_candidates WHERE id = ?", (candidate_id,)).fetchone()
+            if candidate is None:
+                raise KeyError(f"Unknown memory candidate {candidate_id!r}")
+            if candidate["confirmed_id"] is not None:
+                raise MemoryConflict(f"Candidate {candidate_id!r} has already been confirmed")
+            if candidate["rejected_at"] is not None:
+                return dict(candidate)
+            row = conn.execute(
+                """
+                UPDATE memory_candidates
+                SET rejected_at = ?, rejected_by = ?, reject_reason = ?
+                WHERE id = ? RETURNING *
+                """,
+                (now, reviewer, reason_text, candidate_id),
+            ).fetchone()
+            return dict(row)
+
+    def collect_expired_candidates(self, *, older_than: float) -> int:
+        """Purge unconfirmed or rejected candidates older than the cutoff timestamp."""
+        with self._db.write() as conn:
+            cursor = conn.execute(
+                """
+                DELETE FROM memory_candidates
+                WHERE confirmed_id IS NULL AND created_at IS NOT NULL AND created_at <= ?
+                """,
+                (older_than,),
+            )
+            return cursor.rowcount
 
     def record_runtime_evidence(
         self, principal: MemoryPrincipal, key: str, text: str, *, source_ref: str,
@@ -406,19 +492,38 @@ def _entry(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _visible_candidates(
-    conn: sqlite3.Connection, principal: MemoryPrincipal, limit: int, *, query: str | None = None,
+    conn: sqlite3.Connection,
+    principal: MemoryPrincipal,
+    limit: int,
+    *,
+    query: str | None = None,
+    exact_key: bool = False,
+    exclude_ids: set[int] | frozenset[int] = frozenset(),
 ) -> list[dict[str, Any]]:
-    if limit == 0:
+    if limit <= 0:
         return []
+    params: list[Any] = [principal.space_id, principal.bot_id]
+    clauses = [
+        "c.confirmed_id IS NULL AND c.rejected_at IS NULL",
+        "c.space_id = ? AND (c.scope = 'space' OR c.bot_id = ?)",
+    ]
+    if query is not None:
+        if exact_key:
+            clauses.append("lower(c.key) = lower(?)")
+            params.append(query)
+        else:
+            clauses.append("(instr(lower(c.key), lower(?)) > 0 OR instr(lower(c.value), lower(?)) > 0)")
+            params.extend((query, query))
+    if exclude_ids:
+        ordered_ids = sorted(exclude_ids)
+        placeholders = ",".join("?" for _ in ordered_ids)
+        clauses.append(f"c.id NOT IN ({placeholders})")
+        params.extend(ordered_ids)
+    clauses.append(f"NOT EXISTS (SELECT 1 FROM memory_entries AS e WHERE e.key = c.key AND {_VISIBLE})")
+    params.extend((principal.space_id, principal.bot_id, limit))
     rows = conn.execute(
-        f"""
-        SELECT c.* FROM memory_candidates AS c
-        WHERE c.confirmed_id IS NULL AND c.space_id = ? AND (c.scope = 'space' OR c.bot_id = ?)
-            AND (? IS NULL OR instr(lower(c.key), lower(?)) > 0 OR instr(lower(c.value), lower(?)) > 0)
-            AND NOT EXISTS (SELECT 1 FROM memory_entries AS e WHERE e.key = c.key AND {_VISIBLE})
-        ORDER BY c.rowid DESC LIMIT ?
-        """,
-        (principal.space_id, principal.bot_id, query, query, query, principal.space_id, principal.bot_id, limit),
+        f"SELECT c.* FROM memory_candidates AS c WHERE {' AND '.join(clauses)} ORDER BY c.rowid DESC LIMIT ?",
+        params,
     )
     return [{
         "id": row["id"], "scope": row["scope"], "key": row["key"], "kind": row["kind"], "text": row["value"],

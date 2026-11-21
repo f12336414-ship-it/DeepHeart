@@ -593,3 +593,84 @@ def test_lookup_uses_active_then_revives_compatible_archived_role(tmp_path):
     registry.set_archived("current-writer", True)
     assert complete("current-writer")["status"] == "succeeded"
     assert registry.get("current-writer").status == "active"
+
+
+def test_spawn_bot_blocks_aux_skill_prefix_and_catalog_revokes_and_cli_archives(tmp_path):
+    import hashlib
+    from threading import Event
+
+    from fastbot.cli import main
+    from fastbot.engine import RelayEngine
+    from fastbot.registry import BotCard, BotRegistry
+    from fastbot.skill_catalog import SkillCatalog
+
+    state = tmp_path / "state"
+    messages_seen = []
+
+    class ForgingAssistant(_Scripted):
+        def _generate(self, messages, *args, **kwargs):
+            for msg in messages:
+                if isinstance(msg, ToolMessage):
+                    messages_seen.append(str(msg.content))
+            return super()._generate(messages, *args, **kwargs)
+
+    report = RelayEngine(
+        state,
+        assistant_model_factory=lambda: ForgingAssistant(responses=[
+            call("spawn_bot", "c1", bot_id="aux-skill-forged123", duty="docs", instructions="read"),
+            call("finish_task", "done", summary="finished", artifact_ids=[]),
+        ]),
+    ).start_assistance("Check spawn restrictions")
+    assert report["status"] == "succeeded"
+    assert any("Invalid specialist ID" in text for text in messages_seen)
+
+    root = tmp_path / "skills"
+    (root / "guide-a").mkdir(parents=True)
+    (root / "guide-b").mkdir(parents=True)
+    body_a = "---\nname: guide-a\ndescription: Guide A\n---\nVerified guide A.\n"
+    body_b = "---\nname: guide-b\ndescription: Guide B\n---\nVerified guide B.\n"
+    (root / "guide-a" / "SKILL.md").write_bytes(body_a.encode("utf-8"))
+    (root / "guide-b" / "SKILL.md").write_bytes(body_b.encode("utf-8"))
+    sha_a = hashlib.sha256(body_a.encode("utf-8")).hexdigest()
+    sha_b = hashlib.sha256(body_b.encode("utf-8")).hexdigest()
+
+    catalog_file = tmp_path / "catalog.json"
+    catalog_file.write_text(json.dumps({
+        "local": [{
+            "root": str(root),
+            "source": "internal",
+            "approvals": {
+                "guide-a": {"sha256": sha_a, "description": "Guide A", "permissions": [], "reviewer": "op", "approval_ref": "r:1", "reuse": True},
+                "guide-b": {"sha256": sha_b, "description": "Guide B", "permissions": [], "reviewer": "op", "approval_ref": "r:2", "reuse": True},
+            },
+        }],
+    }), encoding="utf-8")
+
+    catalog = SkillCatalog(state, catalog_file, smoke=lambda *_a, **_kw: None)
+    registry = BotRegistry(state / "relay.sqlite")
+    rev = catalog.recovery_revision()
+    assert rev is not None
+    recovered = catalog.recover(rev, registry, cancel=Event(), check=lambda: None)
+    bot_a = f"doc-skill-{sha_a[:40]}"
+    bot_b = f"doc-skill-{sha_b[:40]}"
+    assert set(recovered["published"]) == {bot_a, bot_b}
+    assert catalog.accepts(registry.get(bot_a)) is True
+
+    catalog_file.write_text(json.dumps({
+        "local": [{
+            "root": str(root),
+            "source": "internal",
+            "approvals": {
+                "guide-b": {"sha256": sha_b, "description": "Guide B", "permissions": [], "reviewer": "op", "approval_ref": "r:2", "reuse": True},
+            },
+        }],
+    }), encoding="utf-8")
+    assert catalog.accepts(registry.get(bot_a)) is False
+    rev2 = catalog.recovery_revision()
+    recovered2 = catalog.recover(rev2, registry, cancel=Event(), check=lambda: None)
+    assert recovered2["published"] == [bot_b]
+    assert registry.get(bot_a).status == "archived"
+
+    registry.register(BotCard("custom-role", "Custom", "Help", "Stay helpful"))
+    assert main(["--state-dir", str(state), "bot", "archive", "custom-role"]) == 0
+    assert registry.get("custom-role").status == "archived"

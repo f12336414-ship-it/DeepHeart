@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, TypedDict
@@ -14,7 +14,7 @@ from .memory import MemoryPrincipal
 from .model_router import ModelAccounting
 from .runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
 from .skill_catalog import reusable_skill_id
-from .store import _json, _SQLite
+from .store import IndeterminateEffect, _json, _SQLite
 
 
 _SCHEMA = """
@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS reflection_sweep (id INTEGER PRIMARY KEY CHECK(id = 1
 """
 _FINAL = {"succeeded", "partial", "failed"}
 _NEGATIVE = {"rejected", "tests_failed", "failure", "resource_limit", "failed"}
+_REVIEWER_NEGATIVE = {"failure", "resource_limit", "failed"}
 _SUCCESSFUL_HOPS = {"candidate", "approved", "finish", "handoff", "forked", "succeeded"}
 
 
@@ -227,14 +228,15 @@ def record_relay_result(
         outcomes = [outcome for outcome, _, _ in hops]
         operations = [operation for _, operation, _ in hops if operation is not None]
         accounting = extensions.model_accounting(operations)
-        breakdown, unattributed_models = _model_breakdown(accounting, hops)
+        breakdown, unattributed_models = _model_breakdown(accounting, hops, role=role)
         unattributed_hops = unattributed.get((role, version), 0)
         complete_cost = _settled_cost_complete(accounting, hops, unattributed_hops)
         usage = None
         if accounting.settled_usage is not None:
             usage = asdict(accounting.settled_usage)
             usage["total_tokens"] = accounting.settled_usage.input_tokens + accounting.settled_usage.output_tokens
-        failures = sum(outcome in _NEGATIVE for outcome in outcomes)
+        negative = _REVIEWER_NEGATIVE if role == "reviewer" else _NEGATIVE
+        failures = sum(outcome in negative for outcome in outcomes)
         role_succeeded = failures == 0 if any(outcome in {"forked", "succeeded", "failed"} for outcome in outcomes) else None
         corrections = [count for _, _, count in hops if count is not None]
         sample = PerformanceSample(
@@ -296,11 +298,13 @@ def _settled_cost_complete(
 
 
 def _model_breakdown(
-    accounting: ModelAccounting, hops: list[tuple[str, str | None, int | None]],
+    accounting: ModelAccounting, hops: list[tuple[str, str | None, int | None]], *, role: str | None = None,
 ) -> tuple[list[ModelPerformance] | None, int | None]:
     bills_by_operation = getattr(accounting, "bills_by_operation", None)
     if bills_by_operation is None:
         return None, None
+    negative = _REVIEWER_NEGATIVE if role == "reviewer" else _NEGATIVE
+    positive = _SUCCESSFUL_HOPS | ({"rejected", "tests_failed"} if role == "reviewer" else frozenset())
     by_model: dict[str | None, ModelPerformance] = {}
     unattributed = 0
     for outcome, operation, _ in hops:
@@ -320,8 +324,8 @@ def _model_breakdown(
                 if bill.settled_cost is not None:
                     summary["settled_cost"] = (summary["settled_cost"] or 0) + bill.settled_cost
 
-        failed = outcome in _NEGATIVE
-        if not failed and outcome not in _SUCCESSFUL_HOPS:
+        failed = outcome in negative
+        if not failed and outcome not in positive:
             continue
         models = {bill.model_id for bill in bills}
         if len(models) == 1 and bills[0].model_id is not None and any(bill.settled_cost is not None for bill in bills):
@@ -338,7 +342,12 @@ def _model_breakdown(
 
 
 def observe_relay_result(
-    state_dir: Path, report: Mapping[str, Any], *, stores: RuntimeStoreProvider | None = None, strict: bool = False,
+    state_dir: Path,
+    report: Mapping[str, Any],
+    *,
+    stores: RuntimeStoreProvider | None = None,
+    strict: bool = False,
+    check: Callable[[], None] | None = None,
 ) -> list[PerformanceSample]:
     """Process final receipts independently of acknowledged task delivery."""
     from .registry import RegistryConflict
@@ -351,24 +360,37 @@ def observe_relay_result(
         optimization = RuntimeStoreExtensions(state_dir, provider).optimization()
         registry = provider.registry()
         observe_and_stage = getattr(optimization, "observe_and_stage", None)
+        first_indeterminate: IndeterminateEffect | None = None
         for sample in samples:
             if reusable_skill_id(sample.role):
                 continue
-            if not (callable(observe_and_stage) and observe_and_stage(registry, sample)):
-                # Older injected stores own the separate observation and proposal steps.
-                optimization.observe(sample)
-                current_trial = optimization.trial(sample.role, sample.space_id)
-                trigger = current_trial is None or (
-                    current_trial["phase"] == "promoted" and current_trial["candidate_version"] == sample.version
-                )
-                if (not sample.succeeded_for_role or sample.reworks) and trigger:
-                    try:
-                        if registry.get(sample.role).lifecycle == "persistent":
-                            optimization.stage(registry, sample.role, sample.space_id, signal=sample)
-                    except (KeyError, RegistryConflict):
-                        continue
-            if optimization.trial(sample.role, sample.space_id) is not None:
-                optimization.evaluate_authorized(registry, sample.role, sample.space_id)
+            if check is not None:
+                check()
+            try:
+                if not (callable(observe_and_stage) and observe_and_stage(registry, sample)):
+                    # Older injected stores own the separate observation and proposal steps.
+                    optimization.observe(sample)
+                    current_trial = optimization.trial(sample.role, sample.space_id)
+                    trigger = current_trial is None or (
+                        current_trial["phase"] == "promoted" and current_trial["candidate_version"] == sample.version
+                    )
+                    if (not sample.succeeded_for_role or sample.reworks) and trigger:
+                        try:
+                            if registry.get(sample.role).lifecycle == "persistent":
+                                optimization.stage(registry, sample.role, sample.space_id, signal=sample)
+                        except (KeyError, RegistryConflict):
+                            continue
+                if optimization.trial(sample.role, sample.space_id) is not None:
+                    optimization.evaluate_authorized(registry, sample.role, sample.space_id)
+            except IndeterminateEffect as exc:
+                if first_indeterminate is None:
+                    first_indeterminate = exc
+        if first_indeterminate is not None:
+            if strict:
+                raise first_indeterminate
+            logging.getLogger(__name__).error(
+                "Could not harvest finalized relay receipts. Replay with the reflection command."
+            )
         return samples
     except Exception:
         if strict:

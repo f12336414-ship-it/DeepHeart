@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
@@ -19,12 +20,13 @@ from filelock import Timeout
 from . import attended, browser, document_view, lifecycle_admin, memory_admin, skillify
 from .assistance import configured_model
 from .channels import LocalChannels
-from .engine import RelayEngine, RelayError, queued_task
-from .model_router import ASSISTANCE_MODEL_ROLES, CODING_MODEL_ROLES, model_selection
+from .engine import RelayEngine, RelayError, queued_task, validate_submission_models
+from .model_router import ASSISTANCE_MODEL_ROLES, CODING_MODEL_ROLES, BudgetLimit, ModelUnavailable, model_selection
 from .planning import BatchPlan, apply_control_request, enqueue_batch, resolve_request
-from .runner import ToolBlockedError, ToolRunner
+from .runner import ToolBlockedError, ToolExecutionError, ToolRunner
 from .risk_policy import ApprovalNeeded
 from .sandbox import LinuxSandbox
+from .scheduler import LeaseLost, TaskConflict
 from .store import EffectNotStarted, IndeterminateEffect, submission_digest
 from .runtime_stores import RuntimeStoreProvider, SQLiteRuntimeStores
 from .triggers import ExternalEvent, IntervalEvent, record_idle_trigger, submit_triggered_coding
@@ -300,6 +302,8 @@ def main(
                 raise RelayError("Coding authority requires both --repo and an explicit --test command")
             if args.batch_id and not args.enqueue:
                 raise RelayError("A batch ID requires --enqueue")
+            if models:
+                validate_submission_models(state_dir, models, stores=provider)
             authority = {
                 "repository": str(args.repo.absolute()) if args.repo else None,
                 "test": args.test or [], "inputs": [str(path.absolute()) for path in args.input],
@@ -490,8 +494,10 @@ def main(
     except Timeout:
         print("fastbot: This task is already running in another process.", file=sys.stderr)
         return 1
-    except (RelayError, ToolBlockedError, WorkspaceError, EffectNotStarted, IndeterminateEffect,
-            KeyError, ValueError, OSError) as exc:
+    except (
+        RelayError, ToolBlockedError, ToolExecutionError, WorkspaceError, EffectNotStarted, IndeterminateEffect,
+        BudgetLimit, ModelUnavailable, LeaseLost, TaskConflict, sqlite3.Error, KeyError, ValueError, OSError,
+    ) as exc:
         print(f"fastbot: {exc}", file=sys.stderr)
         return 1
 

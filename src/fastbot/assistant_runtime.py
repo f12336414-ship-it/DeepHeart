@@ -20,6 +20,7 @@ from .assistance import AgentDecision, _FORMAT_TOOLS, assistant_model_selection
 from .model_router import MAX_ASSISTANT_MODEL_CANDIDATES, ModelRequest, ModelRouter, ModelSpend, ModelUnavailable
 from .runner import _Endpoint, _gateway_timeout, _model_capability
 from .sandbox import AssistantMounts, LinuxSandbox, ToolBlockedError, ToolExecutionError
+from .scheduler import LeaseLost
 from .store import ArtifactStore, EffectConflict, EffectStore, IndeterminateEffect, submission_digest
 
 _TOOL_SOCKET = "/run/fastbot-tools.sock"
@@ -226,6 +227,7 @@ def run_assistant(
     def record(decision: AgentDecision) -> None:
         artifacts.put(task_id, "assistant-result.json", decision.model_dump_json(), artifact_id=record_id)
 
+    control_errors: list[BaseException] = []
     with _model_capability(endpoint, model, timeout, spend=spend,
                            receipts=(journal.effects, journal.prefix + "model/"),
                            routing=routing if spend else None, alternatives=tuple(alternatives)) as (model_socket, directory):
@@ -235,13 +237,15 @@ def run_assistant(
         workspace = directory / "workspace"
         workspace.mkdir(mode=0o700)
         with _tool_capability(directory / "tools.sock", tools, record, control, journal,
-                              resume=resume) as tool_socket:
+                              resume=resume, control_errors=control_errors) as tool_socket:
             result = sandbox.run(
                 ["/usr/bin/python3", "-I", "-S", "-c", _BOOTSTRAP,
                  *(f"/opt/fastbot/deps/{index}" for index in range(len(dependencies)))],
                 workspace, assistant=AssistantMounts(Path(__file__).resolve().parent, dependencies, tool_socket, checkpoint),
                 capability=model_socket, timeout=timeout, prompt=json.dumps(startup, ensure_ascii=False),
             )
+    if control_errors:
+        raise control_errors[0]
     decision = read_assistant_receipt(artifacts, task_id, operation_id)
     if decision is not None:
         return decision
@@ -261,7 +265,7 @@ def _model_identity(spec) -> dict:
 @contextmanager
 def _tool_capability(
     address: Path, tools: Sequence, record: Callable[[AgentDecision], None], control: Callable[[], object],
-    journal: AssistantJournal, *, resume: bool = False,
+    journal: AssistantJournal, *, resume: bool = False, control_errors: list[BaseException] | None = None,
 ) -> Iterator[Path]:
     import anyio
     import uvicorn
@@ -291,7 +295,18 @@ def _tool_capability(
                 return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text="Tool unavailable")])
             calls += 1
             try:
-                control()
+                def check_control() -> None:
+                    try:
+                        control()
+                    except LeaseLost:
+                        raise
+                    except Exception as exc:
+                        # Control cancellation interrupts (e.g. RelayCancelled) are propagated back to the caller.
+                        if type(exc).__name__ == "RelayCancelled":
+                            raise
+                        raise
+
+                check_control()
                 meta = server.request_context.meta
                 metadata = (meta.model_extra if meta is not None else None) or {}
                 call_id = metadata.get(_TOOL_CALL_ID)
@@ -308,19 +323,26 @@ def _tool_capability(
                                                recover_legacy=recover_legacy)
 
                 result = await anyio.to_thread.run_sync(execute, abandon_on_cancel=True)
-                control()
+                check_control()
                 if tool_name in _FORMAT_TOOLS and active.is_set() and sealed_by is None:
                     record(AgentDecision.model_validate_json(result))
                     sealed_by = identifier
-            except IndeterminateEffect:
-                active.clear()
-                return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text="Tool outcome unresolved")])
-            except EffectConflict:
-                return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text="Conflicting tool call ID")])
-            except ToolBlockedError as exc:
-                return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=str(exc))])
-            except Exception:
-                return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text="Tool request failed")])
+            except BaseException as exc:
+                if isinstance(exc, LeaseLost) or type(exc).__name__ == "RelayCancelled":
+                    active.clear()
+                    if control_errors is not None:
+                        control_errors.append(exc)
+                    return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text="Task control interrupted")])
+                if isinstance(exc, IndeterminateEffect):
+                    active.clear()
+                    return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text="Tool outcome unresolved")])
+                if isinstance(exc, EffectConflict):
+                    return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text="Conflicting tool call ID")])
+                if isinstance(exc, ToolBlockedError):
+                    return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text=str(exc))])
+                if isinstance(exc, Exception):
+                    return types.CallToolResult(isError=True, content=[types.TextContent(type="text", text="Tool request failed")])
+                raise
         text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
         return [types.TextContent(type="text", text=text)]
 

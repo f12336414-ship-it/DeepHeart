@@ -81,3 +81,58 @@ def test_git_subprocess_does_not_receive_controller_secrets(monkeypatch):
     assert b"FASTBOT_GIT_AUTHORIZATION" not in subprocess_env
     assert b"synthetic-model-canary" not in subprocess_env
     assert b"synthetic-git-canary" not in subprocess_env
+
+
+def test_capture_rejects_uppercase_git_and_redacts_extraheader_variants(repo, tmp_path, monkeypatch):
+    import os
+    import sys
+
+    from fastbot.workspace import WorkspaceLimitError, _redact_git_message
+
+    workspace = Workspace.create(tmp_path / "workspaces", repo)
+    if sys.platform == "win32":
+        real_scandir = os.scandir
+
+        class _FakeUpperGitEntry:
+            name = ".GIT"
+            path = str(workspace.coder / ".GIT")
+
+            @staticmethod
+            def is_file(*, follow_symlinks=True):
+                return True
+
+        class _ScandirCtx:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                entries = list(self._inner.__enter__())
+                entries.append(_FakeUpperGitEntry())
+                return iter(entries)
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+        monkeypatch.setattr(
+            os,
+            "scandir",
+            lambda p=None: _ScandirCtx(real_scandir(p)) if os.fspath(p) == os.fspath(workspace.coder) else real_scandir(p),
+        )
+    else:
+        (workspace.coder / ".GIT").write_text("gitdir: /outside\n", encoding="utf-8")
+    with pytest.raises(WorkspaceError, match="Nested Git metadata"):
+        workspace.capture()
+
+    config = {"http.https://example.com/r.extraHeader": "Authorization: Bearer TopSecretTok99"}
+    redacted = _redact_git_message(
+        "fatal: authorization: bearer TopSecretTok99 / failed TopSecretTok99 / bearer TopSecretTok99", config,
+    )
+    assert "TopSecretTok99" not in redacted and "[private header]" in redacted
+
+    with pytest.raises(WorkspaceError) as exc_info:
+        _git(
+            "-c", "alias.leak=!sh -c 'echo Authorization: Bearer SecretStreamTok >&2; exit 2'",
+            "leak", config={"http.https://example.com/r.extraHeader": "Authorization: Bearer SecretStreamTok"},
+            max_output_bytes=64,
+        )
+    assert "SecretStreamTok" not in str(exc_info.value) and not isinstance(exc_info.value, WorkspaceLimitError)

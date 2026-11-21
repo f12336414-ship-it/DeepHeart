@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -23,12 +24,18 @@ _MAX_SOURCE = 24 * 1024
 _MAX_EXCERPT = 10_000
 _MAX_POLICY_BYTES = 32 * 1024
 _SECRET_PATTERNS = (
-    re.compile(r"-----BEGIN [^-\r\n]{1,60}(?:PRIVATE KEY|CERTIFICATE)-----.*?-----END [^-\r\n]{1,60}-----", re.DOTALL),
-    re.compile(r"\b(?:sk-(?:proj-|ant-)?|ghp_|github_pat_|xox[baprs]-|AIza)[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"-----BEGIN [^-\r\n]{1,60}(?:PRIVATE KEY|CERTIFICATE)-----[\s\S]*?(?:-----END [^-\r\n]{1,60}-----|\Z)"),
+    re.compile(r"\b(?:sk-(?:proj-|ant-)?|gh[opusr]_|github_pat_|glpat-|hf_|xox[baprs]-|AIza)[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     re.compile(r"\b[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9_~+/.=-]{6,}"),
-    re.compile(r"(?i)\b(?:[a-z][a-z0-9_]*_)?(?:api[_-]?key|token|password|secret|credential)\b[\"']?\s*[:=]\s*(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;]+)"),
-    re.compile(r"\b(?:https?|postgres(?:ql)?|mongodb(?:\+srv)?|redis|mysql)://[^\s<>\"']+", re.IGNORECASE),
+    re.compile(
+        r"(?i)\b(?:[a-z][a-z0-9_]*_)?(?:api[_-]?key|api[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|"
+        r"access[_-]?token|client[_-]?secret|db[_-]?pass(?:word)?|token|password|secret|credential)\b"
+        r"[\"']?\s*[:=]\s*(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;]+)"
+    ),
+    re.compile(r"\b(?:https?|postgres(?:ql)?|mongodb(?:\+srv)?|rediss?|mysql|amqps?|s3|ftps?|ssh|mssql)://[^\s<>\"']+", re.IGNORECASE),
+    re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@[^\s<>\"']+", re.IGNORECASE),
     re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b"),
 )
 
@@ -147,7 +154,15 @@ def _project_grant(space: str) -> _ProjectGrant | None:
     policy = os.environ.get("FASTBOT_AUTO_HARVEST_CONFIG")
     if not policy or not re.fullmatch(r"repo-[0-9a-f]{64}", space):
         return None
-    with Path(policy).open("rb") as file:
+    policy_path = Path(policy)
+    if policy_path.is_symlink() or not policy_path.is_file():
+        raise ValueError("Automatic memory reflection policy must be a regular controller file")
+    with policy_path.open("rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or (
+            os.name == "posix" and (info.st_uid != os.getuid() or info.st_mode & 0o022)
+        ):
+            raise ValueError("Automatic memory reflection policy must be owned and writable only by the controller")
         raw = file.read(_MAX_POLICY_BYTES + 1)
     if len(raw) > _MAX_POLICY_BYTES:
         raise ValueError("Automatic memory reflection policy exceeds its size limit")
@@ -222,7 +237,12 @@ def _harvest(
             )
         except (BudgetLimit, ModelUnavailable, ToolBlockedError) as exc:
             raise EffectNotStarted(str(exc)) from exc
-        return extract_reusable_lessons(prepared, excerpt, max_attempts=1 if automatic else None)
+        try:
+            return extract_reusable_lessons(prepared, excerpt, max_attempts=1 if automatic else None)
+        except Exception as exc:
+            if isinstance(exc, BudgetLimit) or getattr(exc, "status_code", None) == 429 or type(exc).__name__ == "RateLimitError":
+                raise EffectNotStarted(str(exc)) from exc
+            raise
 
     if check is not None:
         check()

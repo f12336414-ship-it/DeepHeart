@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import re
@@ -8,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from .cold_storage import restore_bot
 from .model_router import MODEL_TIERS
 from .registry import BotCard, BotRegistry
 from .store import _json
@@ -134,23 +136,43 @@ def import_recipe(
     card = BotCard(bot_id or blueprint["bot_id"], blueprint["name"], blueprint["duty"], "", status="archived")
     serialized = _json(recipe)
     digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-    registered = registry.register(card, operation_id=f"recipe-import/{card.bot_id}/{digest}")
+    op_id = f"recipe-import/{card.bot_id}/{digest}"
     with registry._db.write() as conn:
         conn.execute(_SCHEMA)
-        conn.execute(
-            "INSERT INTO imported_bot_recipes (bot_id, digest, bundle) VALUES (?, ?, ?) ON CONFLICT(bot_id) DO NOTHING",
-            (card.bot_id, digest, serialized),
-        )
+        registered = registry._register_in_tx(conn, card, operation_id=op_id)
+        prior = conn.execute("SELECT digest FROM imported_bot_recipes WHERE bot_id = ?", (card.bot_id,)).fetchone()
+        if prior is not None:
+            if prior["digest"] != digest:
+                raise ValueError(f"Bot {card.bot_id!r} already belongs to another imported recipe")
+        else:
+            conn.execute(
+                "INSERT INTO imported_bot_recipes (bot_id, digest, bundle) VALUES (?, ?, ?)",
+                (card.bot_id, digest, serialized),
+            )
     return registered
+
+
+def _cold_bundle(conn, bot_id: str, expected_digest: str) -> dict[str, Any] | None:
+    cold = conn.execute("SELECT digest, payload FROM bot_cold_storage WHERE task_scope = '' AND bot_id = ?", (bot_id,)).fetchone()
+    if cold is None or not cold["payload"]:
+        return None
+    if hashlib.sha256(cold["payload"]).hexdigest() != cold["digest"]:
+        raise PermissionError("Cold recipe failed its integrity check")
+    record = json.loads(gzip.decompress(cold["payload"]))
+    recipe_raw = record.get("recipe")
+    if not isinstance(recipe_raw, str) or hashlib.sha256(recipe_raw.encode("utf-8")).hexdigest() != expected_digest:
+        raise PermissionError("Cold imported recipe no longer matches its quarantined digest")
+    return json.loads(recipe_raw)
 
 
 def inspect_import(registry: BotRegistry, bot_id: str) -> dict[str, Any]:
     with registry._db.write() as conn:
         conn.execute(_SCHEMA)
         row = conn.execute("SELECT * FROM imported_bot_recipes WHERE bot_id = ?", (bot_id,)).fetchone()
-    if row is None:
-        raise KeyError(f"Bot {bot_id!r} has no imported recipe")
-    return {"bot_id": bot_id, "digest": row["digest"], "bundle": json.loads(row["bundle"]) if row["bundle"] else None,
+        if row is None:
+            raise KeyError(f"Bot {bot_id!r} has no imported recipe")
+        bundle = json.loads(row["bundle"]) if row["bundle"] else _cold_bundle(conn, bot_id, row["digest"])
+    return {"bot_id": bot_id, "digest": row["digest"], "bundle": bundle,
             "reviewer": row["reviewer"], "approval_reference": row["approval_reference"]}
 
 
@@ -158,7 +180,24 @@ def approve_import(
     registry: BotRegistry, bot_id: str, *, digest: str, reviewer: str, approval_reference: str,
 ) -> BotCard:
     """Apply a reviewed bundle's prompt under the imported bot's existing zero authority."""
+    with registry._db.write() as conn:
+        conn.execute(_SCHEMA)
+        row = conn.execute("SELECT * FROM imported_bot_recipes WHERE bot_id = ?", (bot_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Bot {bot_id!r} has no imported recipe")
+        if row["reviewer"] is not None:
+            raise PermissionError("This imported recipe has already been approved")
+        if row["digest"] != digest or not reviewer.strip() or not approval_reference.strip():
+            raise PermissionError("Recipe approval must bind the exact bundle digest and an operator review reference")
+        if not row["bundle"]:
+            usage = conn.execute("SELECT cooling FROM bot_usage WHERE task_scope = '' AND bot_id = ?", (bot_id,)).fetchone()
+            reg_row = conn.execute("SELECT card FROM bot_registry WHERE task_scope = '' AND bot_id = ?", (bot_id,)).fetchone()
+            if usage is not None and reg_row is not None and usage["cooling"] == "cold":
+                restore_bot(conn, bot_id, reg_row["card"])
+                conn.execute("UPDATE bot_usage SET cooling = 'archived' WHERE task_scope = '' AND bot_id = ?", (bot_id,))
     imported = inspect_import(registry, bot_id)
+    if imported["reviewer"] is not None:
+        raise PermissionError("This imported recipe has already been approved")
     if imported["digest"] != digest or not reviewer.strip() or not approval_reference.strip():
         raise PermissionError("Recipe approval must bind the exact bundle digest and an operator review reference")
     current = registry.get(bot_id)
@@ -166,7 +205,7 @@ def approve_import(
         raise PermissionError("Automatic recipe approval requires a zero-capability imported bot")
     bundle = imported["bundle"]
     if bundle is None:
-        raise PermissionError("Revive the archived recipe before changing its approval")
+        raise PermissionError("Purged recipe content cannot be approved")
     blueprint = bundle["blueprint"]
     prompt = blueprint["prompt"]
     sections = [prompt["text"]] if prompt else []

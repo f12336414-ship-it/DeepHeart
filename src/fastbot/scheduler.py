@@ -364,7 +364,8 @@ class TaskQueue:
                                     WHERE running.status = 'running' AND running.resource_key = ready.resource_key)
                     AND NOT EXISTS (
                         SELECT 1 FROM task_dependencies AS d JOIN tasks AS upstream ON d.prerequisite = upstream.task_id
-                        WHERE d.task_id = ready.task_id AND upstream.status != 'completed'
+                        WHERE d.task_id = ready.task_id
+                          AND (upstream.status != 'completed' OR json_extract(upstream.result, '$.status') = 'partial')
                     )
                     AND NOT EXISTS (
                         SELECT 1 FROM trigger_tasks AS mine JOIN trigger_tasks AS other USING (source_id)
@@ -474,7 +475,7 @@ class TaskQueue:
                 raise TaskConflict("The event was already recorded without work")
 
             active = conn.execute(
-                """SELECT t.task_id, t.status, EXISTS(
+                """SELECT t.task_id, t.status, t.payload, EXISTS(
                        SELECT 1 FROM task_deliveries AS d WHERE d.task_id = t.task_id
                    ) AS sealed
                    FROM trigger_tasks AS g JOIN tasks AS t USING (task_id)
@@ -487,6 +488,18 @@ class TaskQueue:
                 outcome, task_id = "skipped", None
             elif pending and overlap == "queue_one":
                 outcome, task_id = "coalesced", pending["task_id"]
+                new_payload = submission.payload
+                old_payload = json.loads(pending["payload"])
+                if (
+                    isinstance(new_payload, dict)
+                    and isinstance(old_payload, dict)
+                    and submission.pool == "code"
+                    and old_payload.get("repo") == new_payload.get("repo")
+                    and "base_commit" in new_payload
+                    and old_payload.get("base_commit") != new_payload["base_commit"]
+                ):
+                    updated = {**old_payload, "base_commit": new_payload["base_commit"]}
+                    conn.execute("UPDATE tasks SET payload = ? WHERE task_id = ?", (_json(updated), task_id))
             if outcome == "queued":
                 if overlap == "replace":
                     for prior in active:
@@ -974,7 +987,10 @@ class TaskQueue:
         conn.execute(
             """
             WITH RECURSIVE blocked(task_id) AS (
-                SELECT task_id FROM tasks WHERE status IN ('failed', 'cancelled') AND (? IS NULL OR task_id = ?)
+                SELECT task_id FROM tasks
+                WHERE (status IN ('failed', 'cancelled')
+                       OR (status = 'completed' AND json_extract(result, '$.status') = 'partial'))
+                  AND (? IS NULL OR task_id = ?)
                 UNION
                 SELECT d.task_id FROM task_dependencies AS d JOIN blocked ON d.prerequisite = blocked.task_id
             )
@@ -1035,7 +1051,10 @@ class TaskQueue:
                         "summary": browser["summary"],
                     })),
                 )
-            if status in {"failed", "cancelled"}:
+            if status in {"failed", "cancelled"} or (
+                status == "completed" and (parsed := _read_json(result)) is not None
+                and isinstance(parsed, dict) and parsed.get("status") == "partial"
+            ):
                 self._block_dependents(conn, lease.task.task_id)
             if status in {"completed", "failed", "cancelled"}:
                 linked = conn.execute("SELECT source_id FROM trigger_tasks WHERE task_id = ?", (lease.task.task_id,)).fetchone()

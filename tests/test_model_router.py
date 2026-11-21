@@ -286,3 +286,51 @@ def test_gateway_releases_pre_admission_429_but_holds_interrupted_stream(tmp_pat
             server.shutdown()
             worker.join()
     assert actions == [("refuse", 20), ("slow", 20)]
+
+
+def test_budget_reopen_count_tokens_zero_cost_and_p3_fast_tier_filter(tmp_path):
+    from fastbot.model_router import (
+        BudgetStore,
+        ModelRequest,
+        ModelRouter,
+        ModelSpec,
+        TokenUsage,
+        is_count_tokens_path,
+    )
+
+    budget = BudgetStore(tmp_path / "models.sqlite", daily="10.00")
+    fast_spec = ModelSpec(
+        id="fast", name="Fast", provider="provider-a", protocol="agy", tier="fast",
+        capabilities=frozenset({"tools"}), context_tokens=200_000, max_output_tokens=8192,
+        input_per_million="1.0", output_per_million="1.0", priority=1,
+    )
+    work_spec = ModelSpec(
+        id="work", name="Work", provider="provider-b", protocol="agy", tier="workhorse",
+        capabilities=frozenset({"tools"}), context_tokens=200_000, max_output_tokens=8192,
+        input_per_million="5.0", output_per_million="5.0", priority=1,
+    )
+    router = ModelRouter([work_spec, fast_spec], budget, background_threshold="0.5")
+
+    first = budget.reserve("req-1", fast_spec, TokenUsage(100, 100))
+    assert first.created and first.status == "reserved"
+    budget.release(first.id)
+    assert budget.reserve("req-1", fast_spec, TokenUsage(100, 100), allow_reopen_released=False).status == "released"
+    reopened = budget.reserve("req-1", fast_spec, TokenUsage(100, 100), allow_reopen_released=True)
+    assert reopened.status == "reserved"
+    budget.release(reopened.id)
+
+    assert is_count_tokens_path("/v1beta/models/gemini:countTokens")
+    assert is_count_tokens_path("/v1/messages/count_tokens?beta=true")
+    spend = router.prepare(ModelRequest("op-count", "coder"), protocol="agy")
+    raw_body = b'{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}'
+    forwarded, count_res = spend.reserve(1, raw_body, path="/v1beta/models/gemini:countTokens")
+    assert forwarded == raw_body and count_res.amount == 0
+
+    budget.reserve('["op-pending", 1]', work_spec, TokenUsage(100, 100))
+    assert router.provider_for("op-pending") == "provider-b"
+
+    # Consume 6 USD (> 0.5 * 10.00 threshold) so P3 near-limit restricts candidates to fast tier when available.
+    filler = budget.reserve("req-near", work_spec, TokenUsage(1, 1))
+    budget.settle(filler.id, TokenUsage(600_000, 600_000))
+    selected = router.candidates(ModelRequest("p3-op", "analyst", priority=3), protocol="agy")
+    assert [spec.id for spec in selected] == ["fast"]

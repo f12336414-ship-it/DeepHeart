@@ -48,6 +48,7 @@ class CollectionResult:
     document_views_removed: int = 0
     desktop_runtime_dirs_removed: int = 0
     attended_browser_dirs_removed: int = 0
+    expired_memory_candidates: int = 0
 
 
 def _owned_dir(parent: Path, target: Path) -> bool:
@@ -293,7 +294,13 @@ def collect_runtime(
     provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
     registry = provider.registry() if provider.has_registry() else None
     artifacts = provider.artifacts() if provider.has_artifacts() else None
-    expired = provider.memory().collect_expired_grants(now=now) if provider.has_memory() else 0
+    if provider.has_memory():
+        memory_store = provider.memory()
+        expired = memory_store.collect_expired_grants(now=now)
+        expired_candidates = memory_store.collect_expired_candidates(older_than=cutoff)
+    else:
+        expired = 0
+        expired_candidates = 0
     queue = provider.queue() if provider.has_queue() else None
 
     def current_queue() -> TaskQueue | None:
@@ -440,5 +447,5 @@ def collect_runtime(
         tuple(removed), tuple(checkouts), tuple(cooled), withdrawn, expired, collected,
         browser_profiles, browser_artifacts, assistant_checkpoints, assistant_model_bodies,
         relay_histories, inner_agent_threads, coding_sessions, collect_document_views(state_dir, now=now),
-        collect_desktop_runtime(now=now), collect_attended_runtime(state_dir, now=now),
+        collect_desktop_runtime(now=now), collect_attended_runtime(state_dir, now=now), expired_candidates,
     )

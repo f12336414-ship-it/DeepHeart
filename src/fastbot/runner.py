@@ -25,7 +25,7 @@ from select import select
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import SplitResult, urlsplit
 
-from .model_router import BudgetLimit, ModelSpend, ModelUnavailable
+from .model_router import BudgetLimit, ModelSpend, ModelUnavailable, TokenUsage, is_count_tokens_path
 from .model_usage import ModelUsageObserver
 from .runtime_stores import SQLiteRuntimeStores
 from .sandbox import LinuxSandbox, ToolBlockedError, ToolExecutionError
@@ -151,16 +151,74 @@ class _Endpoint:
                   f"/v1beta/models/{model}:streamGenerateContent?alt=sse"}
         return prefix + path if path in routes else None
 
-    def auth_headers(self, headers) -> dict[str, str]:
+    def auth_headers(self, headers=None) -> dict[str, str]:
         if self.protocol == "codex":
             return {"Authorization": f"Bearer {self.api_key}"}
         if self.protocol == "agy":
             return {"x-goog-api-key": self.api_key}
-        result = {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
-        beta = headers.get("anthropic-beta", "")
-        if beta and len(beta) <= 512 and re.fullmatch(r"[a-zA-Z0-9, _-]+", beta):
-            result["anthropic-beta"] = beta
-        return result
+        return {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}
+
+
+_FORBIDDEN_OPENAI_KEYS = frozenset({"image_url", "file_url", "file_id", "input_file", "input_image"})
+_FORBIDDEN_GEMINI_KEYS = frozenset({"fileData", "file_data", "fileUri", "file_uri", "inlineData", "inline_data"})
+_GEMINI_GEN_KEYS = frozenset({
+    "temperature", "topP", "topK", "maxOutputTokens", "stopSequences",
+    "responseMimeType", "responseSchema", "responseJsonSchema", "thinkingConfig", "candidateCount",
+})
+
+
+def _contains_forbidden_keys(node: object, forbidden: frozenset[str]) -> bool:
+    if isinstance(node, dict):
+        return any(key in forbidden or _contains_forbidden_keys(value, forbidden) for key, value in node.items())
+    if isinstance(node, list):
+        return any(_contains_forbidden_keys(item, forbidden) for item in node)
+    return False
+
+
+def _validate_openai_tool_choice(choice: object) -> bool:
+    if choice is None or (isinstance(choice, str) and choice in {"auto", "none", "required"}):
+        return True
+    if not isinstance(choice, dict):
+        return False
+    kind = choice.get("type")
+    if kind in {"function", "custom"}:
+        return isinstance(choice.get("name"), str) and bool(choice["name"]) and set(choice) <= {"type", "name"}
+    if kind == "allowed_tools":
+        tools = choice.get("tools")
+        return (
+            choice.get("mode") in {"auto", "none", "required"}
+            and isinstance(tools, list)
+            and all(isinstance(t, dict) and t.get("type") in _LOCAL_TOOLS and isinstance(t.get("name"), str) for t in tools)
+            and set(choice) <= {"type", "mode", "tools"}
+        )
+    return False
+
+
+def _validate_openai_output_item(item: dict) -> bool:
+    kind = item.get("type")
+    if _contains_forbidden_keys(item, _FORBIDDEN_OPENAI_KEYS):
+        return False
+    if kind == "message":
+        content = item.get("content")
+        if isinstance(content, str):
+            return True
+        return isinstance(content, list) and all(
+            isinstance(part, dict)
+            and part.get("type") in {"input_text", "output_text", "refusal"}
+            and isinstance(part.get("refusal" if part.get("type") == "refusal" else "text"), str)
+            for part in content
+        )
+    if kind in {"function_call_output", "custom_tool_call_output"}:
+        out = item.get("output")
+        if isinstance(out, str):
+            return True
+        return isinstance(out, list) and all(
+            isinstance(part, dict)
+            and part.get("type") in {"input_text", "output_text", "text"}
+            and isinstance(part.get("text"), str)
+            for part in out
+        )
+    return True
 
 
 def _local_tool(tool: object) -> bool:
@@ -182,6 +240,8 @@ def _model_request(raw: bytes, expected_model: str) -> bytes:
     tools = request.get("tools", [])
     if not isinstance(tools, list) or not all(_local_tool(tool) for tool in tools):
         raise ValueError("provider-hosted tools are outside this capability")
+    if "tool_choice" in request and not _validate_openai_tool_choice(request["tool_choice"]):
+        raise ValueError("tool choice is outside this capability")
     include = request.get("include", [])
     if not isinstance(include, list) or any(item != "reasoning.encrypted_content" for item in include):
         raise ValueError("provider account resources are outside this capability")
@@ -192,13 +252,8 @@ def _model_request(raw: bytes, expected_model: str) -> bytes:
         for item in items:
             if not isinstance(item, dict) or item.get("type") not in _LOCAL_ITEMS:
                 raise ValueError("model input must contain inline conversation items")
-            if item["type"] == "message" and not isinstance(item.get("content"), str):
-                content = item.get("content")
-                if not isinstance(content, list) or not all(
-                    isinstance(part, dict) and part.get("type") in {"input_text", "output_text", "refusal"}
-                    for part in content
-                ):
-                    raise ValueError("model input must use inline text content")
+            if not _validate_openai_output_item(item):
+                raise ValueError("model input must use inline text content")
     output = {key: value for key, value in request.items() if key in _REQUEST_FIELDS}
     limit = output.get("max_output_tokens", 16_384)
     if type(limit) is not int or limit < 1:
@@ -225,6 +280,22 @@ def _claude_content(content: object, *, plain: bool = False) -> bool:
     return True
 
 
+def _validate_claude_tool_choice(choice: object) -> bool:
+    if not isinstance(choice, dict):
+        return False
+    kind = choice.get("type")
+    if kind not in {"auto", "any", "none", "tool"}:
+        return False
+    allowed = {"type", "disable_parallel_tool_use"} | ({"name"} if kind == "tool" else set())
+    if not set(choice) <= allowed:
+        return False
+    if kind == "tool" and (not isinstance(choice.get("name"), str) or not choice["name"]):
+        return False
+    if "disable_parallel_tool_use" in choice and type(choice["disable_parallel_tool_use"]) is not bool:
+        return False
+    return True
+
+
 def _claude_request(raw: bytes, model: str) -> bytes:
     request = json.loads(raw)
     if not isinstance(request, dict) or request.get("model") != model:
@@ -240,6 +311,8 @@ def _claude_request(raw: bytes, model: str) -> bytes:
     if not isinstance(tools, list) or not all(isinstance(tool, dict) and tool.get("type", "custom") == "custom"
             and isinstance(tool.get("name"), str) and isinstance(tool.get("input_schema"), dict) for tool in tools):
         raise ValueError("provider-hosted tools are outside this capability")
+    if "tool_choice" in request and not _validate_claude_tool_choice(request["tool_choice"]):
+        raise ValueError("tool choice is outside this capability")
     fields = {"model", "messages", "system", "tools", "tool_choice", "stream", "stop_sequences", "thinking",
               "max_tokens", "temperature", "top_p", "top_k", "output_config", "context_management"}
     output = {key: value for key, value in request.items() if key in fields}
@@ -255,10 +328,15 @@ def _gemini_content(content: object) -> bool:
     if not isinstance(content, dict) or not isinstance(content.get("parts"), list):
         return False
     fields = {"text", "thought", "thoughtSignature", "functionCall", "functionResponse"}
-    return all(isinstance(part, dict) and set(part) <= fields for part in content["parts"])
+    return all(
+        isinstance(part, dict)
+        and set(part) <= fields
+        and not _contains_forbidden_keys(part, _FORBIDDEN_GEMINI_KEYS)
+        for part in content["parts"]
+    )
 
 
-def _gemini_request(raw: bytes, model: str) -> bytes:
+def _gemini_request(raw: bytes, model: str, *, require_generation_config: bool = True) -> bytes:
     request = json.loads(raw)
     if not isinstance(request, dict) or request.get("model", f"models/{model}") not in (model, f"models/{model}"):
         raise ValueError("model is outside this operation's capability")
@@ -273,15 +351,20 @@ def _gemini_request(raw: bytes, model: str) -> bytes:
         raise ValueError("provider-hosted tools are outside this capability")
     fields = {"contents", "systemInstruction", "tools", "toolConfig", "generationConfig"}
     output = {key: value for key, value in request.items() if key in fields}
-    if "generationConfig" in output:
-        config = output["generationConfig"]
-        if not isinstance(config, dict):
+    if "generationConfig" in output or require_generation_config:
+        raw_config = output.get("generationConfig", {})
+        if not isinstance(raw_config, dict) or set(raw_config) - _GEMINI_GEN_KEYS:
             raise ValueError("invalid generation settings")
+        config = dict(raw_config)
         limit = config.get("maxOutputTokens", 16_384)
         if type(limit) is not int or limit < 1:
             raise ValueError("invalid output token limit")
         config["maxOutputTokens"] = min(limit, 16_384)
+        output["generationConfig"] = config
     return json.dumps(output, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+_LAST_CAPABILITY_DIAGNOSTICS = threading.local()
 
 
 class _ModelServer(socketserver.TCPServer):
@@ -301,6 +384,10 @@ class _ModelServer(socketserver.TCPServer):
         self.alternatives = alternatives
         self.deadline = time.monotonic() + timeout
         self.remaining_requests = _MAX_MODEL_CALLS
+        self.reservation_seq = 0
+        self.dispatched_requests = 0
+        self.successful_responses = 0
+        self.state_lock = threading.Lock()
         self.upstream_rate_limited = False
         self.connect_timeout = connect_timeout
         self.first_byte_timeout = first_byte_timeout
@@ -349,8 +436,11 @@ class _ModelHandler(BaseHTTPRequestHandler):
             if upstream_path is None:
                 self.send_error(404, "method or path outside model capability")
                 return
-            validate = {"codex": _model_request, "claude": _claude_request, "agy": _gemini_request}[endpoint.protocol]
-            body = validate(raw, self.server.model)
+            if endpoint.protocol == "agy":
+                body = _gemini_request(raw, self.server.model, require_generation_config=not is_count_tokens_path(upstream_path))
+            else:
+                validate = _model_request if endpoint.protocol == "codex" else _claude_request
+                body = validate(raw, self.server.model)
         except (ValueError, TypeError, RecursionError, TimeoutError):
             self.send_error(400, "model request outside capability")
             return
@@ -416,23 +506,33 @@ class _ModelHandler(BaseHTTPRequestHandler):
             except (BudgetLimit, ModelUnavailable):
                 active = set()
         result = {"status": 429, "error": "no configured assistant model is currently available"}
+        last_not_started: EffectNotStarted | None = None
         for index, spend, key, status in attempts[last_started:]:
             identifier = prefix + key
             if status != "completed" and ledger.operations_count(prefix, status="pending"):
                 raise IndeterminateEffect("a previous model request has an unresolved outcome")
-            if status is None:
-                if active is not None and spend.spec.id not in active:
+            if status in {None, "ready"}:
+                if active is not None and spend is not None and spend.spec.id not in active:
                     continue
-                if ledger.operations_count(prefix) >= _MAX_MODEL_CALLS:
+                if status is None and ledger.operations_count(prefix) >= _MAX_MODEL_CALLS:
                     return {"status": 429, "error": "model operation exhausted its durable request limit"}
             candidate_body = body if index == 0 else _model_request(
                 json.dumps({**request, "model": spend.spec.name}).encode("utf-8"), spend.spec.name,
             )
-            result = ledger.execute(identifier, {"sha256": signature}, lambda _: self._exchange(
-                endpoint, path, candidate_body, receipt=key, spend=spend,
-            ))
+            try:
+                result = ledger.execute(identifier, {"sha256": signature}, lambda _: self._exchange(
+                    endpoint, path, candidate_body, receipt=key, spend=spend,
+                ))
+            except EffectNotStarted as exc:
+                if self.server.revoked.is_set() or time.monotonic() >= self.server.deadline:
+                    raise
+                last_not_started = exc
+                continue
+            last_not_started = None
             if not result.get("admission_rejected"):
                 return result
+        if last_not_started is not None:
+            raise last_not_started
         return result
 
     @contextmanager
@@ -471,15 +571,28 @@ class _ModelHandler(BaseHTTPRequestHandler):
             return None
 
         if remaining <= 0 or self.server.revoked.is_set():
+            if receipt is not None:
+                raise EffectNotStarted("model capability closed before dispatch")
             return fail(429, "model capability exhausted")
         reservation = None
         if spend is not None:
             try:
-                key = receipt if receipt is not None else _MAX_MODEL_CALLS - self.server.remaining_requests
-                body, reservation = spend.reserve(key, body, path=upstream_path)
-            except BudgetLimit:
+                if receipt is not None:
+                    key = receipt
+                else:
+                    with self.server.state_lock:
+                        key = self.server.reservation_seq
+                        self.server.reservation_seq += 1
+                body, reservation = spend.reserve(
+                    key, body, path=upstream_path, allow_reopen_released=receipt is not None,
+                )
+            except BudgetLimit as exc:
+                if receipt is not None:
+                    raise EffectNotStarted("model request exceeds its configured spending limit") from exc
                 return fail(429, "model request exceeds its configured spending limit")
-            except (sqlite3.Error, ValueError):
+            except (sqlite3.Error, ValueError) as exc:
+                if receipt is not None:
+                    raise EffectNotStarted("model billing reservation is unavailable") from exc
                 return fail(503, "model billing reservation is unavailable")
             if not reservation.created:
                 if receipt is not None:
@@ -506,6 +619,8 @@ class _ModelHandler(BaseHTTPRequestHandler):
                 raise TimeoutError("model operation deadline elapsed before dispatch")
             sock.settimeout(min(self.server.first_byte_timeout, remaining))
             dispatch_started = True
+            with self.server.state_lock:
+                self.server.dispatched_requests += 1
             connection.request("POST", upstream_path, body=body, headers=headers)
             with self._upstream_wait(spend, self.server.first_byte_timeout) as timeout:
                 sock.settimeout(timeout)
@@ -516,18 +631,21 @@ class _ModelHandler(BaseHTTPRequestHandler):
                     self._note_upstream_timeout(spend)
                     if receipt is None:
                         self.server.unresolved = True
+                if reservation is not None and status in {400, 401, 403, 404, 422, 429}:
+                    spend.router.budget.release(reservation.id)
+                if status == 429:
+                    if receipt is None:
+                        self.server.upstream_rate_limited = True
+                        if spend is not None and endpoint.protocol != "claude":
+                            self.server.remaining_requests = 0
+                    if spend is not None:
+                        spend.router.note_rate_limit(spend.spec.id)
                 if receipt is not None and (status >= 500 or status in {408, 409}):
                     raise IndeterminateEffect("model gateway reported an unresolved request")
-                if status == 429 and spend is not None:
-                    if receipt is None:
-                        if endpoint.protocol == "claude":
-                            self.server.upstream_rate_limited = True
-                        else:
-                            self.server.remaining_requests = 0
-                    spend.router.budget.release(reservation.id)
-                    spend.router.note_rate_limit(spend.spec.id)
                 if status == 429 and receipt is not None:
                     return {"status": 429, "error": "configured model gateway rejected admission", "admission_rejected": True}
+                if status in {401, 403} and receipt is not None:
+                    raise EffectNotStarted(f"model gateway rejected request credentials ({status})")
                 return fail(status, "configured model gateway returned an error")
             content_type = upstream.headers.get_content_type()
             if receipt is not None and content_type != "application/json":
@@ -557,10 +675,15 @@ class _ModelHandler(BaseHTTPRequestHandler):
                 if not chunk:
                     if upstream.length is not None and upstream.length > 0:
                         raise http.client.IncompleteRead(b"")
-                    if observation is not None:
-                        usage = observation.finish()
-                        if usage is not None:
-                            spend.router.budget.settle(reservation.id, usage)
+                    with self.server.state_lock:
+                        self.server.successful_responses += 1
+                    if reservation is not None:
+                        if is_count_tokens_path(upstream_path):
+                            spend.router.budget.settle(reservation.id, TokenUsage(0, 0))
+                        elif observation is not None:
+                            usage = observation.finish()
+                            if usage is not None:
+                                spend.router.budget.settle(reservation.id, usage)
                     if recorded is not None:
                         response = recorded.decode("utf-8")
                         if type(json.loads(response)) is not dict:
@@ -580,10 +703,16 @@ class _ModelHandler(BaseHTTPRequestHandler):
             raise TimeoutError("model capability closed before the reply was complete")
         except (OSError, http.client.HTTPException, sqlite3.Error, ValueError) as exc:
             if not dispatch_started and isinstance(exc, TimeoutError):
-                # The reservation is released in finally. The journal can retain this known failure.
+                local_abort = self.server.revoked.is_set() or time.monotonic() >= self.server.deadline
+                if receipt is not None:
+                    if local_abort:
+                        raise EffectNotStarted("model capability closed before dispatch") from exc
+                    # The reservation is released in finally. Preserve admission failover and durable 502 semantics.
+                    return {"status": 502, "error": "configured model gateway unavailable before dispatch",
+                            "admission_rejected": True}
                 return fail(502, "configured model gateway unavailable before dispatch")
             if receipt is not None:
-                if not dispatch_started and reservation is None:
+                if not dispatch_started:
                     raise EffectNotStarted("configured model gateway unavailable before dispatch") from exc
                 raise IndeterminateEffect("model response delivery is unresolved") from exc
             if dispatch_started and isinstance(exc, TimeoutError):
@@ -644,6 +773,12 @@ def _model_capability(
                 stop.set()
                 server.revoke()
                 worker.join(timeout=0.2)
+                _LAST_CAPABILITY_DIAGNOSTICS.value = {
+                    "upstream_rate_limited": server.upstream_rate_limited,
+                    "dispatched_requests": server.dispatched_requests,
+                    "successful_responses": server.successful_responses,
+                    "unresolved": server.unresolved,
+                }
 
 
 def coder_session_root(state: Path, worktree: Path, protocol: _AgentName) -> Path:
@@ -832,6 +967,7 @@ class ToolRunner:
             except (ValueError, ModelUnavailable, BudgetLimit) as exc:
                 raise ToolBlockedError(str(exc)) from exc
         _check_wire_model(name, model)
+        _LAST_CAPABILITY_DIAGNOSTICS.value = None
         capability = (_model_capability(endpoint, model, self.agent_timeout, spend=spend) if spend is not None
                       else _model_capability(endpoint, model, self.agent_timeout))
         with capability as (socket_path, directory):
@@ -864,7 +1000,14 @@ class ToolRunner:
                                           agent=self.executables[name], agent_name=name, capability=socket_path, output_schema=schema,
                                           rules=rules, memory=memory_socket, memory_config=memory_config,
                                           prompt=prompt, timeout=self.agent_timeout)
+        diag = getattr(_LAST_CAPABILITY_DIAGNOSTICS, "value", None)
         if result.returncode:
+            if isinstance(diag, dict) and diag.get("successful_responses", 0) == 0 and (
+                diag.get("upstream_rate_limited") or (diag.get("dispatched_requests", 0) == 0 and not diag.get("unresolved"))
+            ):
+                raise ToolBlockedError(
+                    f"{name} exited with status {result.returncode} before completing an admitted model request"
+                )
             raise ToolExecutionError(f"{name} exited with status {result.returncode}; no successful turn was recorded")
         parse = {"codex": _codex_result, "claude": _claude_result, "agy": _agy_result}[name]
         return parse(result.output)

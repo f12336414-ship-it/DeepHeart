@@ -12,6 +12,8 @@ const challenge = 'input:is([type=password], [type=email], [autocomplete=one-tim
   + '[role=dialog][aria-modal=true]:visible, iframe[src*=captcha]:visible, iframe[src*="challenges.cloudflare.com"]:visible';
 const prompt = `请只回复：${config.marker}`;
 const actionTimeout = 2000;
+const navigationTimeout = 15000;
+const remainingBudget = (limit = navigationTimeout) => Math.max(500, Math.min(limit, config.expires_at * 1000 - Date.now()));
 
 const active = page => !page.isClosed() && Date.now() < config.expires_at * 1000 && !fs.existsSync(config.stop);
 
@@ -60,39 +62,45 @@ async function awaitComposer(page) {
     lastReason = reason;
   };
   while (active(page)) {
-    const chat = chatRoute(page);
-    if (!chat) {
-      if (lastReason) await report('chat_page_unavailable');
-    } else if (await page.locator(challenge).count()) {
-      await report('verification_visible');
-    } else {
-      const count = await composer.count();
-      if (count === 0) {
-        await report('composer_missing');
-      } else if (count > 1) {
-        await report('composer_ambiguous');
-      } else if (!await composer.isEditable({ timeout: actionTimeout }).catch(() => false)) {
-        await report('composer_not_editable');
-      } else if (chat.kind === 'new' && await hasVisibleMessages(page)) {
-        await report('existing_conversation');
+    try {
+      const chat = chatRoute(page);
+      if (!chat) {
+        if (lastReason) await report('chat_page_unavailable');
+      } else if (await page.locator(challenge).count()) {
+        await report('verification_visible');
       } else {
-        const field = await composer.elementHandle({ timeout: actionTimeout });
-        const empty = await field.evaluate(element => element.value === '');
-        if (empty && chat.kind === 'new') {
-          await report('composer_ready');
-          return field;
-        }
-        await field.dispose();
-        if (!empty) {
-          await report('composer_has_draft');
-        } else {
+        const count = await composer.count();
+        if (count === 0) {
+          await report('composer_missing');
+        } else if (count > 1) {
+          await report('composer_ambiguous');
+        } else if (!await composer.isEditable({ timeout: actionTimeout }).catch(() => false)) {
+          await report('composer_not_editable');
+        } else if (chat.kind === 'new' && await hasVisibleMessages(page)) {
           await report('existing_conversation');
-          if (!openedNew) {
-            openedNew = true;
-            await page.goto(new URL('/', signIn).href, { waitUntil: 'domcontentloaded', timeout: actionTimeout });
+        } else {
+          const field = await composer.elementHandle({ timeout: actionTimeout });
+          const empty = await field.evaluate(element => element.value === '');
+          if (empty && chat.kind === 'new') {
+            await report('composer_ready');
+            return field;
+          }
+          await field.dispose();
+          if (!empty) {
+            await report('composer_has_draft');
+          } else {
+            await report('existing_conversation');
+            if (!openedNew) {
+              openedNew = true;
+              await page.goto(new URL('/', signIn).href, {
+                waitUntil: 'domcontentloaded', timeout: remainingBudget(),
+              });
+            }
           }
         }
       }
+    } catch {
+      // Retry cleanly when a page navigation destroys the execution context.
     }
     await delay(300);
   }
@@ -110,26 +118,30 @@ async function awaitReply(page) {
   let thread = null;
   let matchedAt = null;
   while (active(page)) {
-    const current = chatRoute(page);
-    if (!current || (thread !== null && current.path !== thread)) return;
-    if (current.kind === 'thread' && !await page.locator(challenge).count() && await user.count() === 1) {
-      if (thread === null) {
-        thread = current.path;
-        await tellController('progress', { phase: 'chat_sent' });
-      }
-      if (await assistant.count() === 1) {
-        matchedAt ??= Date.now();
-        if (Date.now() - matchedAt >= 750 && chatRoute(page)?.path === thread) {
-          const reply = (await assistant.innerText({ timeout: actionTimeout })).trim();
-          if (reply === config.marker && active(page) && chatRoute(page)?.path === thread) {
-            await tellController('confirm-chat', { reply });
+    try {
+      const current = chatRoute(page);
+      if (!current || (thread !== null && current.path !== thread)) return;
+      if (current.kind === 'thread' && !await page.locator(challenge).count() && await user.count() === 1) {
+        if (thread === null) {
+          thread = current.path;
+          await tellController('progress', { phase: 'chat_sent' });
+        }
+        if (await assistant.count() === 1) {
+          matchedAt ??= Date.now();
+          if (Date.now() - matchedAt >= 750 && chatRoute(page)?.path === thread) {
+            const reply = (await assistant.innerText({ timeout: actionTimeout })).trim();
+            if (reply === config.marker && active(page) && chatRoute(page)?.path === thread) {
+              await tellController('confirm-chat', { reply });
+            }
+            return;
           }
-          return;
+        } else {
+          matchedAt = null;
         }
       } else {
         matchedAt = null;
       }
-    } else {
+    } catch {
       matchedAt = null;
     }
     await delay(300);
@@ -141,6 +153,12 @@ async function main() {
   const browser = await chromium.launchPersistentContext(config.profile, {
     executablePath: config.browser, headless: false, chromiumSandbox: true, timeout: 15000,
   });
+  const watchdog = setInterval(() => {
+    if (Date.now() >= config.expires_at * 1000 || fs.existsSync(config.stop)) {
+      browser.close().catch(() => {});
+    }
+  }, 200);
+  watchdog.unref();
   try {
     const page = browser.pages()[0] || await browser.newPage();
     await tellController('ready');
@@ -159,6 +177,7 @@ async function main() {
     await field.press('Enter', { timeout: actionTimeout });
     await awaitReply(page);
   } finally {
+    clearInterval(watchdog);
     await browser.close();
   }
 }

@@ -99,3 +99,27 @@ def test_unix_capability_carries_real_stdio_and_closes_at_end(tmp_path):
             read.close()
     assert not address.exists()
     assert not (private / "memory.grant").exists()
+
+
+def test_memory_tool_functions_enforce_call_and_save_caps(tmp_path):
+    from fastbot.memory_mcp import memory_tool_functions
+
+    store = MemoryStore(tmp_path / "memory.sqlite")
+    principal = MemoryPrincipal("task-cap", "coder", "repo-cap", True)
+    search_fn, get_rules_fn, save_fn, _recent_fn = memory_tool_functions(
+        store, lambda: principal, enforce_caps=True,
+    )
+
+    with pytest.raises(PermissionError, match="space or bot"):
+        save_fn("bad", "body", "ref:0", scope="global")
+
+    for i in range(16):
+        assert save_fn(f"k-{i}", f"text-{i}", f"ref:{i}")["status"] == "unverified"
+    with pytest.raises(PermissionError, match="save limit"):
+        save_fn("k-16", "text-16", "ref:16")
+
+    # 16 saves consumed 16 of 64 calls; exhaust remaining 48 read calls then assert limit.
+    for _ in range(48):
+        get_rules_fn()
+    with pytest.raises(PermissionError, match="call limit"):
+        search_fn("anything")

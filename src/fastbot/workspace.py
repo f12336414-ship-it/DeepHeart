@@ -67,7 +67,7 @@ def _git(
             env[f"GIT_CONFIG_VALUE_{i}"] = value
     try:
         if max_output_bytes is not None:
-            return _read_git_output(args, env, max_output_bytes)
+            return _read_git_output(args, env, max_output_bytes, config)
         result = subprocess.run(
             ["git", *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=timeout
         )
@@ -76,15 +76,30 @@ def _git(
     except OSError as exc:
         raise WorkspaceError(f"Cannot run Git: {exc}") from exc
     if result.returncode != 0:
-        message = result.stderr.decode("utf-8", errors="replace").strip()
-        for key, value in (config or {}).items():
-            if key.lower().endswith(".extraheader") and value:
-                message = message.replace(value, "[private header]")
+        message = _redact_git_message(result.stderr.decode("utf-8", errors="replace").strip(), config)
         raise WorkspaceError(message or "Git failed")
     return result.stdout
 
 
-def _read_git_output(args: tuple[str, ...], env: dict[str, str], limit: int) -> bytes:
+def _redact_git_message(message: str, config: Mapping[str, str] | None) -> str:
+    for key, value in (config or {}).items():
+        if key.lower().endswith(".extraheader") and value:
+            candidates = [value]
+            _, _, bare = value.partition(":")
+            bare = bare.strip()
+            if bare:
+                candidates.append(bare)
+                parts = bare.split(None, 1)
+                if len(parts) == 2 and parts[1].strip():
+                    candidates.append(parts[1].strip())
+            for candidate in candidates:
+                message = re.sub(re.escape(candidate), "[private header]", message, flags=re.IGNORECASE)
+    return message
+
+
+def _read_git_output(
+    args: tuple[str, ...], env: dict[str, str], limit: int, config: Mapping[str, str] | None = None,
+) -> bytes:
     with TemporaryFile() as errors, subprocess.Popen(
         ["git", *args], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors
     ) as process:
@@ -95,8 +110,8 @@ def _read_git_output(args: tuple[str, ...], env: dict[str, str], limit: int) -> 
             raise WorkspaceLimitError(f"Candidate patch exceeds {limit} bytes")
         if process.wait() != 0:
             errors.seek(0)
-            message = errors.read(8192).decode("utf-8", errors="replace")
-            raise WorkspaceError(message.strip() or "Git failed")
+            message = _redact_git_message(errors.read(8192).decode("utf-8", errors="replace").strip(), config)
+            raise WorkspaceError(message or "Git failed")
         return data
 
 
@@ -116,7 +131,7 @@ class Workspace:
     @classmethod
     def create(cls, workspaces: Path, source: Path, *, base: str | None = None) -> Workspace:
         repo_root = repository_root(source)
-        if workspaces.is_relative_to(repo_root):
+        if workspaces.resolve().is_relative_to(repo_root.resolve()):
             raise WorkspaceError("The FastBot state directory must be outside the source repository")
         base = base or repository_head(repo_root)
         if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", base):
@@ -154,7 +169,7 @@ class Workspace:
             with os.scandir(folder) as entries:
                 for entry in entries:
                     if entry.name.lower() == ".git":
-                        if folder == str(self.coder) and entry.is_file(follow_symlinks=False):
+                        if entry.name == ".git" and folder == str(self.coder) and entry.is_file(follow_symlinks=False):
                             continue
                         raise WorkspaceError("Nested Git metadata cannot be captured in a candidate")
                     count += 1

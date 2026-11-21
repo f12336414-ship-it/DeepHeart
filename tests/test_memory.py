@@ -67,3 +67,53 @@ def test_provenance_and_compare_and_swap_prevent_stale_harvest_writes(tmp_path):
     with pytest.raises(MemoryConflict):
         store.confirm_candidate(proposal, verifier="owner", evidence="web:1", supersedes=store.get_rules(principal)[0]["id"])
     assert store.get_rules(principal)[0]["text"] == "operator-authored"
+
+
+def test_redact_caps_reject_pagination_and_gc_candidates(tmp_path):
+    import json as json_mod
+
+    from fastbot.cli import main
+    from fastbot.memory_harvest import redact
+    from fastbot.runtime_gc import collect_runtime
+
+    sample = (
+        "AWS_SECRET_ACCESS_KEY=SuperSecret99 "
+        "AKIAIOSFODNN7EXAMPLE gho_1234567890abcd glpat-1234567890abcd hf_1234567890abcd "
+        "rediss://user:pass@redis.internal:6379/0 amqp://u:p@mq.internal/ "
+        "-----BEGIN RSA PRIVATE KEY-----\ntruncated"
+    )
+    redacted = redact(sample)
+    for secret in ("SuperSecret99", "AKIAIOSFODNN7EXAMPLE", "gho_1234567890abcd", "glpat-1234567890abcd",
+                   "hf_1234567890abcd", "redis.internal", "mq.internal", "BEGIN RSA PRIVATE KEY"):
+        assert secret not in redacted
+
+    state = tmp_path / "state"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    import subprocess
+    subprocess.run(["git", "-C", str(repo), "init", "--template="], check=True, capture_output=True)
+    store = MemoryStore(state / "memory.sqlite")
+    space = store.space_for_repo(repo.resolve())
+    writer = MemoryPrincipal("cap-task", "coder", space, True)
+    cid = store.save_candidate(writer, "k-secret", "token ghp_1234567890abcdef", source_ref="log:1")
+    assert "ghp_1234567890abcdef" not in store.pending_candidates(space_id=space)[0]["value"]
+
+    for i in range(31):
+        store.save_candidate(writer, f"k-{i}", f"value {i}", source_ref=f"ref:{i}")
+    with pytest.raises(ValueError, match="pending memory proposal limit"):
+        store.save_candidate(writer, "k-overflow", "too many", source_ref="ref:overflow")
+
+    assert len(store.pending_candidates(space_id=space, limit=5, offset=5)) == 5
+    rejected = store.reject_candidate(cid, reviewer="owner", reason="stale")
+    assert rejected["rejected_by"] == "owner" and rejected["reject_reason"] == "stale"
+    assert all(row["id"] != cid for row in store.pending_candidates(space_id=space, limit=50))
+
+    assert main(["--state-dir", str(state), "memory", "candidates", str(repo), "--limit", "2", "--offset", "2"]) == 0
+    cid2 = store.pending_candidates(space_id=space, limit=1)[0]["id"]
+    assert main(["--state-dir", str(state), "memory", "reject", cid2, "--by", "owner", "--reason", "noise"]) == 0
+
+    with store._db.write() as conn:
+        conn.execute("UPDATE memory_candidates SET created_at = 1.0 WHERE confirmed_id IS NULL")
+    gc = collect_runtime(state, retention_seconds=0.0, now=2.0)
+    assert gc.expired_memory_candidates >= 30
+    assert store.pending_candidates(space_id=space, limit=50) == []

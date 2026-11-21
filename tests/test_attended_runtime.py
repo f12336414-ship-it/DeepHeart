@@ -292,3 +292,18 @@ with attended._launch_browser(state, Path(sys.executable), 'synthetic', 10, lamb
     assert collect_runtime(state, now=9).attended_browser_dirs_removed == 0
     assert collect_runtime(state, now=11).attended_browser_dirs_removed == 1
     assert not root.exists() and not runtime.marker.exists()
+
+
+def test_supervise_writes_closed_lease_even_when_launch_wait_errors(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    from fastbot.attended_runtime import _supervise, attended_runtime
+
+    state = tmp_path / "state"
+    expires = time.time() + 60
+    with attended_runtime(state, expires) as runtime:
+        runtime.write_lease(expires, "launching")
+        monkeypatch.setattr("fastbot.attended_runtime._single_process_job", lambda: nullcontext(), raising=False)
+        with pytest.raises(OSError):
+            _supervise(runtime, [str(tmp_path / "missing-browser-exe")])
+        assert runtime.lease()["phase"] == "closed"

@@ -317,3 +317,59 @@ def test_structured_intake_replays_control_and_clarification(tmp_path, monkeypat
         assert db.execute("SELECT status, actual FROM model_billing").fetchall() == [
             ("reserved", None) if reply is None else ("settled", 13),
         ]
+
+
+def test_resolve_request_passes_live_visible_tasks_to_apply_control(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    from fastbot.channels import LocalChannels
+    from fastbot.planning import resolve_request
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "--template="], check=True, capture_output=True)
+    (repo / "a.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "--all"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.email=t@e.invalid", "-c", "user.name=T", "commit", "-m", "init"],
+        check=True, capture_output=True,
+    )
+    test_cmd = [sys.executable, "-c", "pass"]
+
+    state = tmp_path / "state"
+    channels = LocalChannels(state)
+    channels.submit_coding(repo, "First coding job", test_cmd, task_id="alpha")
+    channels.submit_coding(repo, "Second coding job", test_cmd, task_id="beta")
+
+    monkeypatch.setattr(
+        "fastbot.planning._intake",
+        lambda *_a, **_kw: {
+            "action": "cancel",
+            "task_id": "alpha",
+            "instruction": None,
+            "role": None,
+            "plan": None,
+            "candidate_ids": [],
+            "expected_version": 0,
+        },
+    )
+    decision = resolve_request(
+        channels,
+        "cancel please",
+        allowed_roles=frozenset({"coder", "analyst"}),
+        authority={
+            "repository": str(repo),
+            "test": [],
+            "inputs": [],
+            "batch": False,
+            "batch_id": None,
+            "task_id": None,
+            "priority": 1,
+            "max_hops": 6,
+        },
+        operation_id="control-visible-op",
+    )
+    assert decision["action"] == "ambiguous"
+    assert set(decision["candidate_ids"]) == {"alpha", "beta"}
+    assert {task.task_id: task.status for task in channels.queue.list_tasks()} == {"alpha": "queued", "beta": "queued"}

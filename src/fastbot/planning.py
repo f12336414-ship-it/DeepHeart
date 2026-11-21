@@ -337,7 +337,12 @@ def resolve_request(
     if authority.get("new_task_only"):
         raise RelayError("Model selections apply to new tasks")
     control = ControlDecision.model_validate(decision.model_dump(exclude={"role", "plan"}))
-    return _apply_control(channels, control, f"request:{identity}", reference=reference)
+    visible = [
+        task.task_id
+        for task in channels.queue.active_public_tasks(request, repository=authority["repository"])
+        if task.status in {"queued", "running", "paused"} and not task.cancel_requested
+    ]
+    return _apply_control(channels, control, f"request:{identity}", reference=reference, visible=visible)
 
 
 def enqueue_batch(
@@ -369,7 +374,7 @@ def enqueue_batch(
         **selection,
     })
     provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
-    if repo is not None and not provider.has_queue() and state_dir.is_relative_to(repository_root(repo)):
+    if repo is not None and not provider.has_queue() and state_dir.resolve().is_relative_to(repository_root(repo).resolve()):
         raise WorkspaceError("The FastBot state directory must be outside the source repository")
     with ExitStack() as locks:
         locks.enter_context(task_lock(state_dir, f"batch:{batch_id}"))
@@ -396,7 +401,7 @@ def enqueue_batch(
         base = None
         if repo is not None:
             repo = repository_root(repo)
-            if state_dir.is_relative_to(repo):
+            if state_dir.resolve().is_relative_to(repo.resolve()):
                 raise WorkspaceError("The FastBot state directory must be outside the source repository")
             if any(task.role == "coder" for task in plan.tasks):
                 base = repository_head(repo)

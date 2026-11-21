@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Literal, Mapping
 from urllib.parse import urlsplit
 
+from .publication import canonical_https_remote_key, validate_branch_name
 from .store import EffectNotStarted, _json
+from .workspace import WorkspaceError
 
 
 Decision = Literal["allow", "require_approval", "deny"]
@@ -22,12 +24,8 @@ class RiskDenied(EffectNotStarted):
 
 
 def _target_key(remote: str) -> tuple:
-    if remote.startswith("https://"):
-        parts = urlsplit(remote)
-        if (not parts.hostname or parts.username or parts.password or not parts.path.strip("/")
-                or parts.query or parts.fragment or any(char.isspace() for char in remote)):
-            raise ValueError("Policy destinations must be explicit HTTPS repositories without credentials or queries")
-        return ("https", parts.hostname, parts.port or 443, parts.path.rstrip("/"))
+    if remote[:8].lower() == "https://":
+        return canonical_https_remote_key(remote)
     path = Path(remote)
     if not path.is_absolute():
         raise ValueError("A local policy destination must be an absolute repository path")
@@ -68,13 +66,14 @@ class RiskPolicy:
             for rule in git["rules"]:
                 if (not isinstance(rule, dict) or set(rule) != {"remote", "branch", "decision"}
                         or not isinstance(rule["remote"], str) or not rule["remote"] or rule["decision"] not in _DECISIONS
-                        or (rule["branch"] is not None and (not isinstance(rule["branch"], str) or not rule["branch"].strip()))):
+                        or (rule["branch"] is not None and not isinstance(rule["branch"], str))):
                     raise ValueError("A Git publication rule needs an exact remote, branch or null, and decision")
-                key = (_target_key(rule["remote"]), rule["branch"])
+                branch = validate_branch_name(rule["branch"]) if rule["branch"] is not None else None
+                key = (_target_key(rule["remote"]), branch)
                 if key in rules:
                     raise ValueError("Duplicate Git publication policy scope")
                 rules[key] = rule["decision"]
-        except (OSError, ValueError, TypeError, RecursionError) as exc:
+        except (OSError, ValueError, TypeError, RecursionError, WorkspaceError) as exc:
             raise RiskDenied(f"Invalid controller risk policy: {exc}") from exc
         digest = hashlib.sha256(_json(document).encode("utf-8")).hexdigest()
         return cls(digest, git["default"], rules)

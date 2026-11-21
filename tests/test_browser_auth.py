@@ -147,3 +147,64 @@ def test_native_authentication_redirect_pauses_cli_and_queue_without_persisting_
     for db in state.rglob("*.sqlite*"):
         if db.is_file():
             assert _BODY.encode() not in db.read_bytes() and _TARGET.encode() not in db.read_bytes()
+
+
+def test_events_redact_all_on_auth_and_gc_and_cancel_cleanup_handoff(tmp_path):
+    from uuid import uuid4
+
+    from fastbot.browser import BrowserService, _json, collect_browser_runtime
+    from fastbot.channels import LocalChannels
+    from fastbot.engine import private_state_directory
+    from fastbot.sandbox import LinuxSandbox
+
+    state = tmp_path / "state"
+    private_state_directory(state)
+    service = BrowserService(state / "web", LinuxSandbox(), tmp_path, tmp_path / "chromium")
+    job_id = str(uuid4())
+    pin_id = "a" * 64
+    service.artifacts.put(job_id, "research.txt", "sensitive text", artifact_id=pin_id)
+    with service.db.write() as database:
+        database.execute(
+            "INSERT INTO browser_jobs VALUES (?, ?, 'awaiting_operator', 1, ?)",
+            (job_id, _json({"url": "https://example.invalid/"}), _json({"reason": "authentication or verification", "text_artifact": pin_id, "url": "https://secret.invalid/"})),
+        )
+        database.execute("INSERT INTO browser_artifact_pins VALUES (?, ?)", (job_id, pin_id))
+        database.execute(
+            "INSERT INTO browser_events (job_id, value) VALUES (?, ?)",
+            (job_id, _json({"status": "awaiting_operator", "version": 1, "timestamp": 1.0, "url": "https://early.invalid/", "text_artifact": pin_id})),
+        )
+    status = service.status(job_id)
+    assert status["operator_action"] == "authentication_required"
+    with service.db.connect() as database:
+        assert database.execute("SELECT COUNT(*) FROM browser_artifact_pins WHERE job_id=?", (job_id,)).fetchone()[0] == 0
+    events = service.events(job_id)
+    assert events and all("text_artifact" not in e and "url" not in e for e in events)
+
+    # Owned non-auth awaiting_operator job gets canceled on collect_expired when queue task is terminal.
+    owned_job = str(uuid4())
+    with service.db.write() as database:
+        database.execute("INSERT INTO browser_jobs VALUES (?, ?, 'awaiting_operator', 1, ?)", (owned_job, _json({"url": "https://example.invalid/"}), _json({"url": "https://example.invalid/", "text_artifact": "b" * 64})))
+        database.execute("INSERT INTO browser_job_owners VALUES (?, 'q-terminal')", (owned_job,))
+        database.execute("INSERT INTO browser_events (job_id, value) VALUES (?, ?)", (owned_job, _json({"status": "awaiting_operator", "version": 1, "timestamp": 1.0})))
+    collect_browser_runtime(state, older_than=2.0, queue_terminal=lambda tid: tid == "q-terminal")
+    assert service.status(owned_job)["status"] == "canceled"
+
+    # channels.cancel cancels a paused browser_handoff job too.
+    channels = LocalChannels(state)
+    handoff_job = str(uuid4())
+    task = channels.submit_browser("https://example.com/", "Inspect form", task_id="handoff-task")
+    with service.db.write() as database:
+        database.execute("INSERT INTO browser_jobs VALUES (?, ?, 'awaiting_operator', 2, ?)", (handoff_job, _json({"url": "https://example.com/"}), _json({"reason": "form"})))
+        database.execute("INSERT INTO browser_job_owners VALUES (?, ?)", (handoff_job, task.task_id))
+    with channels.queue._db.write() as conn:
+        conn.execute(
+            "UPDATE tasks SET status='paused', pause_detail=? WHERE task_id=?",
+            (_json({"kind": "browser_handoff", "browser": {"task_id": handoff_job, "version": 2}}), task.task_id),
+        )
+        conn.execute(
+            "UPDATE tasks SET payload=? WHERE task_id=?",
+            (_json({**task.payload, "browser_task_id": handoff_job}), task.task_id),
+        )
+    cancelled = channels.cancel(task.task_id)
+    assert cancelled.status == "cancelled"
+    assert service.status(handoff_job)["status"] == "canceled"

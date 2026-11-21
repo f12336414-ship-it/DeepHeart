@@ -580,3 +580,91 @@ def test_alternative_native_agents_use_only_their_scoped_model_gateway(tmp_path,
     assert "should-not-cross-projects" not in json.dumps(requests)
     assert any("rework-code-fixture" in json.dumps(body) and "initial-code-fixture" in json.dumps(body)
                for _, _, body in requests)
+
+
+def test_model_gateway_request_hardening_and_zero_success_cli_error(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from urllib.parse import urlsplit
+
+    from fastbot.runner import (
+        _LAST_CAPABILITY_DIAGNOSTICS,
+        _Endpoint,
+        _claude_request,
+        _gemini_request,
+        _model_request,
+        ToolBlockedError,
+        ToolRunner,
+    )
+
+    claude_ep = _Endpoint(urlsplit("https://api.example.invalid/v1"), "k", "claude")
+    assert "anthropic-beta" not in claude_ep.auth_headers({"anthropic-beta": "context-1m-2025-08-07"})
+
+    with pytest.raises(ValueError, match="inline text content"):
+        _model_request(json.dumps({
+            "model": "m",
+            "input": [{"type": "function_call_output", "call_id": "1",
+                       "output": [{"type": "input_text", "text": "x", "image_url": "https://x.invalid/a.png"}]}],
+        }).encode(), "m")
+
+    with pytest.raises(ValueError, match="tool choice"):
+        _model_request(json.dumps({
+            "model": "m", "input": "hi", "tool_choice": {"type": "web_search"},
+        }).encode(), "m")
+
+    with pytest.raises(ValueError, match="tool choice"):
+        _claude_request(json.dumps({
+            "model": "claude-sonnet",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": {"type": "tool"},
+        }).encode(), "claude-sonnet")
+
+    with pytest.raises(ValueError, match="inline messages"):
+        _gemini_request(json.dumps({
+            "contents": [{"role": "user", "parts": [{"fileData": {"fileUri": "gs://bucket/x"}}]}],
+        }).encode(), "gemini-pro")
+
+    with pytest.raises(ValueError, match="system instructions"):
+        _gemini_request(json.dumps({
+            "contents": [{"role": "user", "parts": [{"text": "ok"}]}],
+            "systemInstruction": {"role": "system", "parts": [{"file_uri": "https://x.invalid"}]},
+        }).encode(), "gemini-pro")
+
+    injected = json.loads(_gemini_request(json.dumps({
+        "contents": [{"role": "user", "parts": [{"text": "ok"}]}],
+    }).encode(), "gemini-pro"))
+    assert injected["generationConfig"]["maxOutputTokens"] == 16_384
+
+    clamped = json.loads(_gemini_request(json.dumps({
+        "contents": [{"role": "user", "parts": [{"text": "ok"}]}],
+        "generationConfig": {"maxOutputTokens": 999_999},
+    }).encode(), "gemini-pro"))
+    assert clamped["generationConfig"]["maxOutputTokens"] == 16_384
+
+    count_only = json.loads(_gemini_request(json.dumps({
+        "contents": [{"role": "user", "parts": [{"text": "ok"}]}],
+    }).encode(), "gemini-pro", require_generation_config=False))
+    assert "generationConfig" not in count_only
+
+    @contextmanager
+    def fake_capability(*_args, **_kwargs):
+        try:
+            yield tmp_path / "model.sock", tmp_path
+        finally:
+            _LAST_CAPABILITY_DIAGNOSTICS.value = {
+                "upstream_rate_limited": True,
+                "dispatched_requests": 1,
+                "successful_responses": 0,
+                "unresolved": False,
+            }
+
+    class FakeSandbox:
+        def run(self, *_args, **_kwargs):
+            return SimpleNamespace(returncode=1, output="")
+
+    monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", "https://api.example.invalid/v1")
+    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "secret-key")
+    monkeypatch.setattr("fastbot.runner._model_capability", fake_capability)
+    runner = ToolRunner(tmp_path / "state", FakeSandbox(), tmp_path / "codex", "m", "m")
+    with pytest.raises(ToolBlockedError, match="before completing an admitted model request"):
+        runner._invoke("hi", tmp_path, None, tmp_path / "home", "m")

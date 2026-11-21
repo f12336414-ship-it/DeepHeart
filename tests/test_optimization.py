@@ -404,3 +404,110 @@ def test_reflection_supports_injected_stores_with_legacy_public_methods(tmp_path
         ]
     else:
         assert OptimizationStore(tmp_path).trial("coder", "space")["phase"] == "draft"
+
+
+def test_canary_origin_null_sample_guard_reviewer_outcomes_replay_429_and_strict_isolation(tmp_path, monkeypatch):
+    import json
+
+    from fastbot.model_router import BudgetLimit, BudgetStore, ModelSpec, TokenUsage
+    from fastbot.performance import PerformanceStore, record_relay_result
+    from fastbot.store import EffectNotStarted, IndeterminateEffect
+
+    # 1. Canary-origin guard blocks staging when a.sample IS NULL for a canary-assigned task.
+    registry = BotRegistry(tmp_path / "relay.sqlite")
+    registry.register(BotCard("coder", "Coder", "Code", "baseline", tools=("code",), permissions={"edit"}))
+    perf = PerformanceStore(tmp_path / "reflection.sqlite")
+    cases = tuple(ReplayCase(f"c-{i}", f"q{i}", "ok") for i in range(3))
+    for case in cases:
+        perf.record(sample(case.task_id))
+    optimizer = OptimizationStore(tmp_path)
+    optimizer.stage(registry, "coder", "space")
+    trial = optimizer.evaluate(
+        registry, "coder", "space", cases, corpus_digest="dig",
+        ask=lambda s, q, o: "ok" if s != "baseline" else "wrong",
+    )
+    assert trial["phase"] == "canary"
+    with optimizer._db.write() as conn:
+        conn.execute(
+            "INSERT INTO optimization_assignments VALUES (?, 'null-canary-task', 1, 'canary', NULL)",
+            (trial["id"],),
+        )
+        conn.execute("UPDATE optimization_trials SET phase = 'rolled_back' WHERE id = ?", (trial["id"],))
+    failed_sample = sample("null-canary-task", 1, success=False, reworks=1)
+    assert optimizer.observe_and_stage(registry, failed_sample) is True
+    with optimizer._db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM optimization_trials WHERE phase = 'draft'").fetchone()[0] == 0
+
+    # 2. Reviewer valid outcomes (rejected/tests_failed) are not reviewer failures.
+    budget = BudgetStore(tmp_path / "models.sqlite")
+    spec = ModelSpec(
+        id="rev-m", name="RevM", provider="p-a", protocol="internal", tier="fast",
+        capabilities=frozenset({"tools"}), context_tokens=8192, max_output_tokens=512,
+        input_per_million="1", output_per_million="1", priority=1,
+    )
+    res = budget.reserve('["rev-op", 1]', spec, TokenUsage(10, 10))
+    budget.settle(res.id, TokenUsage(5, 5))
+    report = {
+        "task_id": "rev-task", "space_id": "space", "status": "succeeded", "last_test_returncode": 0,
+        "trace": [
+            {"role": "reviewer", "bot_version": 1, "number": 1, "outcome": "rejected"},
+            {"role": "reviewer", "bot_version": 1, "number": 2, "outcome": "tests_failed"},
+        ],
+    }
+    recorded = record_relay_result(tmp_path, report)
+    assert len(recorded) == 1 and recorded[0].failed_hops == 0 and recorded[0].reworks == 0
+
+    # 3. OptimizationStore.replay_with_budget maps BudgetLimit and 429 from model.invoke to EffectNotStarted.
+    replay_dir = tmp_path / "replay"
+    replay_dir.mkdir()
+    cfg = tmp_path / "router.json"
+    cfg.write_text(json.dumps({
+        "billing": {"currency": "USD"},
+        "models": [{
+            "id": "rep-m", "name": "rep-m", "provider": "p-a", "protocol": "internal", "tier": "fast",
+            "capabilities": ["tools"], "context_tokens": 8192, "max_output_tokens": 512,
+            "input_per_million": "1", "output_per_million": "1", "priority": 1,
+        }],
+    }), encoding="utf-8")
+    monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(cfg))
+    replay_reg = BotRegistry(replay_dir / "relay.sqlite")
+    replay_reg.register(BotCard("coder", "Coder", "Code", "baseline", tools=("code",), permissions={"edit"}))
+    replay_perf = PerformanceStore(replay_dir / "reflection.sqlite")
+    for case in cases:
+        replay_perf.record(sample(case.task_id))
+    replay_opt = OptimizationStore(replay_dir)
+    replay_opt.stage(replay_reg, "coder", "space")
+    for exc_obj in (BudgetLimit("cap"), type("Rate429", (RuntimeError,), {"status_code": 429})("429")):
+        class FailingModel:
+            def invoke(self, *_args, **_kwargs):
+                raise exc_obj
+
+        monkeypatch.setattr("fastbot.assistance.configured_model", lambda **_kw: FailingModel())
+        with pytest.raises(EffectNotStarted):
+            replay_opt.replay_with_budget(replay_reg, "coder", "space", cases, digest="dig")
+
+    # 4. observe_relay_result isolates IndeterminateEffect per role and finishes second role before re-raising.
+    seen_roles = []
+    perf_rows = {}
+    registry.register(BotCard("analyst", "Analyst", "Analyze", "seed"))
+    stores = SimpleNamespace(
+        registry=lambda: registry,
+        memory=lambda: SQLiteRuntimeStores(tmp_path).memory(),
+        performance=lambda: SimpleNamespace(record=lambda s: perf_rows.setdefault((s.role, s.version), s)),
+        optimization=lambda: SimpleNamespace(
+            observe=lambda s: seen_roles.append(("obs", s.role)),
+            trial=lambda r, sp: {"phase": "canary"},
+            stage=lambda *_a, **_kw: None,
+            evaluate_authorized=lambda _reg, r, _sp: (_ for _ in ()).throw(IndeterminateEffect("indet")) if r == "coder" else seen_roles.append(("eval", r)),
+        ),
+    )
+    multi = {
+        "task_id": "multi-role", "space_id": "space", "status": "succeeded", "last_test_returncode": 0,
+        "trace": [
+            {"role": "coder", "bot_version": 1, "number": 1, "outcome": "candidate"},
+            {"role": "analyst", "bot_version": 1, "number": 2, "outcome": "finish"},
+        ],
+    }
+    with pytest.raises(IndeterminateEffect, match="indet"):
+        observe_relay_result(tmp_path, multi, stores=stores, strict=True)
+    assert ("eval", "analyst") in seen_roles

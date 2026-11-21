@@ -12,6 +12,7 @@ import shutil
 import socket
 import socketserver
 import ssl
+import stat
 import subprocess
 import tempfile
 import threading
@@ -19,10 +20,11 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from http.server import BaseHTTPRequestHandler
 from importlib.resources import files
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from filelock import FileLock, Timeout
@@ -52,6 +54,8 @@ CREATE TABLE IF NOT EXISTS browser_artifact_pins (
 );
 """
 _MAX_BODY = 4 * 1024**2
+_MAX_WORKER_PAUSE_BODY = 256 * 1024
+_MAX_WORKER_TEXT_BYTES = 128 * 1024
 _RESPONSE_HEADERS = {"content-type", "content-encoding", "content-security-policy", "location", "set-cookie"}
 _TERMINAL_BROWSER_STATES = frozenset({"complete", "failed", "canceled", "expired"})
 DEEPSEEK_RESEARCH_URL = "https://chat.deepseek.com/"
@@ -204,10 +208,13 @@ class _UnixGateway(socketserver.TCPServer):
 
 
 class _OriginGateway(_UnixGateway):
-    def __init__(self, socket_path: Path, target: AuthorizedOrigin) -> None:
+    def __init__(
+        self, socket_path: Path, target: AuthorizedOrigin, egress_closed: threading.Event | None = None,
+    ) -> None:
         self.target = target
         self.remaining = 64
         self.remaining_bytes = 24 * 1024**2
+        self.egress_closed = egress_closed if egress_closed is not None else threading.Event()
         super().__init__(str(socket_path), _OriginHandler)
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -235,6 +242,9 @@ class _OriginHandler(BaseHTTPRequestHandler):
         self.do_GET()
 
     def do_GET(self) -> None:
+        if self.server.egress_closed.is_set():
+            self.send_error(403, "browser origin egress is closed while paused")
+            return
         if not self.path.startswith("/") or self.path.startswith("//") or len(self.path) > 5000:
             self.send_error(403, "browser path outside the task's authorized origin")
             return
@@ -299,12 +309,77 @@ class _LiveControl:
     publish: Callable[[dict], int]
     take: Callable[[int], dict | None]
     desktop: DesktopDisplay | None = None
+    egress_closed: threading.Event = field(default_factory=threading.Event)
 
 
 class _LiveGateway(_UnixGateway):
     def __init__(self, socket_path: Path, control: _LiveControl) -> None:
         self.control = control
         super().__init__(str(socket_path), _LiveHandler)
+
+
+def _validate_worker_payload(data: Any, *, allow_terminal: bool) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValueError("Browser payload must be a JSON object")
+    allowed_keys = {"status", "url", "title", "text", "reason", "form", "desktop", "operator_action", "error"}
+    if not set(data) <= allowed_keys:
+        raise ValueError("Browser payload contains unsupported fields")
+    status = data.get("status")
+    allowed_statuses = (
+        {"awaiting_operator", "complete", "canceled", "expired", "failed"}
+        if allow_terminal else {"awaiting_operator"}
+    )
+    if status not in allowed_statuses:
+        raise ValueError("Unsupported browser status")
+    cleaned: dict[str, Any] = {"status": status}
+    if "desktop" in data:
+        if type(data["desktop"]) is not bool:
+            raise ValueError("Invalid browser desktop flag")
+        cleaned["desktop"] = data["desktop"]
+    if "operator_action" in data:
+        if data["operator_action"] != AUTHENTICATION_REQUIRED or not allow_terminal:
+            raise ValueError("Unsupported browser operator action")
+        cleaned["operator_action"] = AUTHENTICATION_REQUIRED
+        return cleaned
+    if status == "failed":
+        error = data.get("error")
+        if not isinstance(error, str) or not error or len(error) > 2000:
+            raise ValueError("Browser failure requires a bounded error message")
+        cleaned["error"] = error
+        if "url" in data:
+            if not isinstance(data["url"], str) or len(data["url"]) > 4096:
+                raise ValueError("Invalid browser URL")
+            cleaned["url"] = data["url"]
+        return cleaned
+    for key, limit in (("url", 4096), ("title", 1024)):
+        if key not in data or not isinstance(data[key], str) or len(data[key]) > limit:
+            raise ValueError(f"Invalid browser {key}")
+        cleaned[key] = data[key]
+    text = data.get("text")
+    if not isinstance(text, str) or len(text.encode("utf-8")) > _MAX_WORKER_TEXT_BYTES:
+        raise ValueError("Browser extracted text must be a bounded string")
+    cleaned["text"] = text
+    if "reason" in data:
+        reason = data["reason"]
+        if reason is not None and (not isinstance(reason, str) or len(reason) > 1024):
+            raise ValueError("Invalid browser pause reason")
+        cleaned["reason"] = reason
+    if "form" in data:
+        form = data["form"]
+        if form is not None:
+            if (
+                not isinstance(form, dict)
+                or set(form) != {"action", "fields"}
+                or not isinstance(form["action"], str)
+                or len(form["action"]) > 4096
+                or not isinstance(form["fields"], list)
+                or len(form["fields"]) > 32
+                or any(not isinstance(f, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,48}", f) for f in form["fields"])
+            ):
+                raise ValueError("Invalid browser form descriptor")
+            form = {"action": form["action"], "fields": list(form["fields"])}
+        cleaned["form"] = form
+    return cleaned
 
 
 class _LiveHandler(BaseHTTPRequestHandler):
@@ -317,14 +392,13 @@ class _LiveHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if self.path != "/pause" or not 1 <= length <= 64 * 1024:
+            if self.path != "/pause" or not 1 <= length <= _MAX_WORKER_PAUSE_BODY:
                 raise ValueError
-            body = json.loads(self.rfile.read(length))
-            if not isinstance(body, dict) or body.get("status") != "awaiting_operator":
-                raise ValueError
+            body = _validate_worker_payload(json.loads(self.rfile.read(length)), allow_terminal=False)
         except (ValueError, TypeError, RecursionError):
             self.send_error(400, "invalid browser session event")
             return
+        self.server.control.egress_closed.set()
         self._respond({"version": self.server.control.publish(body)})
 
     def do_GET(self) -> None:
@@ -492,12 +566,10 @@ class BrowserService:
             if self._owner(database, task_id) != queue_owner:
                 raise ValueError("Use the matching queued task to cancel this browser")
             row = self._row(database, task_id)
-            if row["version"] != version or row["state"] not in {"awaiting_operator", "canceled"}:
+            if row["version"] != version or row["state"] not in {"awaiting_operator", "interrupted", "canceled"}:
                 raise ValueError("the browser handoff version is no longer available")
             row = self._cancel_row(database, row)
-            profile = self.state_dir / "profiles" / task_id
-            if profile.is_dir() and not profile.is_symlink() and profile.resolve() == profile:
-                (profile / ".storage-next.json").unlink(missing_ok=True)
+            self._remove_profile(self.state_dir / "profiles" / task_id)
         outcome = {"task_id": task_id, "status": row["state"], "version": version, **json.loads(row["result"])}
         return authentication_snapshot(outcome) if authentication_needed(outcome) else outcome
 
@@ -572,13 +644,14 @@ class BrowserService:
         return authentication_snapshot(outcome) if authentication_needed(outcome) else outcome
 
     def events(self, task_id: str, *, after: int = 0) -> list[dict]:
-        self.status(task_id)
+        current = self.status(task_id)
+        redact_all = authentication_needed(current)
         with self.db.connect() as database:
             events = [{"seq": row["seq"], **json.loads(row["value"])} for row in database.execute(
                 "SELECT seq, value FROM browser_events WHERE job_id=? AND seq>? ORDER BY seq LIMIT 100", (task_id, after),
             )]
         return [
-            {"seq": event["seq"], **authentication_snapshot(event)} if authentication_needed(event) else event
+            {"seq": event["seq"], **authentication_snapshot(event)} if redact_all or authentication_needed(event) else event
             for event in events
         ]
 
@@ -607,10 +680,7 @@ class BrowserService:
                 """SELECT j.id, o.task_id FROM browser_jobs AS j
                    LEFT JOIN browser_job_owners AS o ON o.job_id = j.id
                    WHERE j.state IN ('complete','failed','canceled','expired')
-                      OR (o.task_id IS NOT NULL AND j.state IN ('awaiting_operator','interrupted')
-                          AND (json_extract(j.result, '$.operator_action') = ?
-                               OR json_extract(j.result, '$.reason') = ?))""",
-                (AUTHENTICATION_REQUIRED, _LEGACY_AUTHENTICATION),
+                      OR (o.task_id IS NOT NULL AND j.state IN ('awaiting_operator','interrupted'))""",
             ).fetchall()
         profiles = self.state_dir / "profiles"
         removed = []
@@ -626,8 +696,7 @@ class BrowserService:
                         continue
                     with self.db.write() as database:
                         current = self._row(database, job_id)
-                        if (owner is not None and current["state"] in {"awaiting_operator", "interrupted"}
-                                and authentication_needed(json.loads(current["result"]))):
+                        if owner is not None and current["state"] in {"awaiting_operator", "interrupted"}:
                             current = self._cancel_row(database, current)
                         if current["state"] not in _TERMINAL_BROWSER_STATES:
                             continue
@@ -672,6 +741,7 @@ class BrowserService:
             self._remove_profile(self.state_dir / "profiles" / task_id)
             outcome = authentication_snapshot({})
             database.execute("DELETE FROM browser_live_commands WHERE job_id=?", (task_id,))
+            database.execute("DELETE FROM browser_artifact_pins WHERE job_id=?", (task_id,))
             database.execute("UPDATE browser_jobs SET state='awaiting_operator', version=?, result=? WHERE id=?",
                              (version, _json(outcome), task_id))
             self._event(database, task_id, "awaiting_operator", version, outcome)
@@ -705,16 +775,73 @@ class BrowserService:
         payload = {"status": state, "version": version, "timestamp": time.time(), **result}
         database.execute("INSERT INTO browser_events (job_id, value) VALUES (?, ?)", (task_id, _json(payload)))
 
+    @staticmethod
+    def _read_profile_png(profile: Path, limit: int) -> bytes | None:
+        supports_no_follow = hasattr(os, "O_NOFOLLOW") and os.supports_dir_fd
+        if supports_no_follow:
+            try:
+                dir_fd = os.open(profile, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW)
+            except OSError:
+                return None
+            try:
+                try:
+                    fd = os.open("view.png", os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd)
+                except OSError:
+                    return None
+                try:
+                    meta = os.fstat(fd)
+                    if not stat.S_ISREG(meta.st_mode) or meta.st_size > limit:
+                        return None
+                    chunks: list[bytes] = []
+                    total = 0
+                    while total <= limit:
+                        chunk = os.read(fd, min(65536, limit + 1 - total))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                    return b"".join(chunks) if total <= limit else None
+                finally:
+                    os.close(fd)
+            finally:
+                try:
+                    os.unlink("view.png", dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+                finally:
+                    os.close(dir_fd)
+        screenshot = profile / "view.png"
+        try:
+            parent_meta = os.lstat(profile)
+            meta = os.lstat(screenshot)
+        except OSError:
+            return None
+        if (
+            stat.S_ISLNK(parent_meta.st_mode)
+            or profile.is_junction()
+            or not stat.S_ISDIR(parent_meta.st_mode)
+            or stat.S_ISLNK(meta.st_mode)
+            or screenshot.is_junction()
+            or not stat.S_ISREG(meta.st_mode)
+            or meta.st_size > limit
+        ):
+            screenshot.unlink(missing_ok=True)
+            return None
+        try:
+            with screenshot.open("rb") as handle:
+                data = handle.read(limit + 1)
+            return data if len(data) <= limit else None
+        finally:
+            screenshot.unlink(missing_ok=True)
+
     def _save_artifacts(self, task_id: str, profile: Path, snapshot: dict) -> tuple[str, dict]:
         outcome = snapshot.copy()
         state = outcome.pop("status")
         summary = outcome.pop("text")
         outcome["text_artifact"] = self.artifacts.put(task_id, "research.txt", summary)
-        screenshot = profile / "view.png"
-        if (not outcome.get("desktop") and screenshot.is_file()
-                and not screenshot.is_symlink() and screenshot.stat().st_size <= _MAX_BODY):
-            contents = screenshot.read_bytes()
-            if contents.startswith(b"\x89PNG\r\n\x1a\n"):
+        if not outcome.get("desktop"):
+            contents = self._read_profile_png(profile, _MAX_BODY)
+            if contents is not None and contents.startswith(b"\x89PNG\r\n\x1a\n"):
                 outcome["screenshot_artifact"] = self.artifacts.put(task_id, "view.png", contents)
         return state, outcome
 
@@ -738,11 +865,14 @@ class BrowserService:
             state = "interrupted" if action.get("fields") else "failed"
             outcome = {"url": action.get("paused_url", target.url), "error": str(exc)}
         authentication = outcome.get("operator_action") == AUTHENTICATION_REQUIRED
-        if authentication or (live and live.desktop and state == "failed"):
-            self._remove_profile(profile)
         with self.db.write() as database:
+            owned = self._owner(database, task_id) is not None
+            if authentication or state in {"failed", "canceled", "expired"} or (state == "complete" and not owned):
+                self._remove_profile(profile)
             version = self._row(database, task_id)["version"] + int(authentication)
             database.execute("DELETE FROM browser_live_commands WHERE job_id=?", (task_id,))
+            if authentication:
+                database.execute("DELETE FROM browser_artifact_pins WHERE job_id=?", (task_id,))
             database.execute("UPDATE browser_jobs SET state=?, version=?, result=? WHERE id=?",
                              (state, version, _json(outcome), task_id))
             self._event(database, task_id, state, version, outcome)
@@ -754,7 +884,9 @@ class BrowserService:
             scratch = display.root if display is not None else "/tmp"
             path = capabilities.enter_context(tempfile.TemporaryDirectory(prefix="fastbot-playwright-", dir=scratch))
             gateway = capabilities.enter_context(_socket_gateway(
-                "fastbot-web-", lambda socket: _OriginGateway(socket, target), scratch=scratch,
+                "fastbot-web-",
+                lambda socket: _OriginGateway(socket, target, live.egress_closed if live else None),
+                scratch=scratch,
             ))
             workspace = Path(path)
             shutil.copyfile(Path(__file__).with_name("browser_worker.cjs"), workspace / "worker.cjs")
@@ -790,7 +922,7 @@ class BrowserService:
             except json.JSONDecodeError:
                 continue
             if isinstance(value, dict) and "status" in value:
-                return value
+                return _validate_worker_payload(value, allow_terminal=True)
         raise ToolExecutionError("Playwright returned no browser result")
 
 

@@ -293,7 +293,12 @@ class OptimizationStore:
                 )
             except (BudgetLimit, ModelUnavailable, ToolBlockedError) as exc:
                 raise EffectNotStarted(str(exc)) from exc
-            answer = model.invoke([{"role": "system", "content": system}, {"role": "user", "content": redact(prompt)}])
+            try:
+                answer = model.invoke([{"role": "system", "content": system}, {"role": "user", "content": redact(prompt)}])
+            except Exception as exc:
+                if isinstance(exc, BudgetLimit) or getattr(exc, "status_code", None) == 429:
+                    raise EffectNotStarted(str(exc)) from exc
+                raise
             return answer.text
 
         return self.evaluate(registry, role, space, cases, corpus_digest=digest, ask=ask)
@@ -363,7 +368,7 @@ class OptimizationStore:
             if conn.execute("""
                 SELECT 1 FROM optimization_assignments a JOIN optimization_trials t ON t.id = a.trial_id
                 WHERE a.task_id = ? AND a.version = ? AND t.role = ? AND t.space_id = ?
-                    AND a.phase = 'canary' AND a.sample IS NOT NULL LIMIT 1
+                    AND a.phase = 'canary' LIMIT 1
                 """, (sample.task_id, sample.version, sample.role, sample.space_id)).fetchone():
                 return
             if not tracked and conn.execute(
