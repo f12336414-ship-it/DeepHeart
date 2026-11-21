@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -46,7 +47,7 @@ class TaskChannel(Protocol):
         self, url: str, request: str, *, task_id: str | None = None,
         allow_loopback: bool = False, max_hops: int = 6, priority: int = 1,
         model_overrides: Mapping[str, str] | None = None,
-        attended: bool = False, login_only: bool = False,
+        attended: bool = False, login_only: bool = False, chat_check: bool = False,
     ) -> Task: ...
 
     def status(self, task_id: str) -> Task: ...
@@ -163,12 +164,14 @@ class LocalChannels:
         self, url: str, request: str, *, task_id: str | None = None,
         allow_loopback: bool = False, max_hops: int = 6, priority: int = 1,
         model_overrides: Mapping[str, str] | None = None,
-        attended: bool = False, login_only: bool = False,
+        attended: bool = False, login_only: bool = False, chat_check: bool = False,
     ) -> Task:
         if not request.strip() or max_hops < 1:
             raise RelayError("Browser research needs a request and positive hop limit")
         if login_only and not attended:
             raise RelayError("A login-only task requires attended DeepSeek")
+        if chat_check and (not attended or login_only):
+            raise RelayError("A chat check requires attended DeepSeek and cannot be combined with login-only")
         if attended and (url != DEEPSEEK_RESEARCH_URL or allow_loopback):
             raise RelayError("Attended research starts at the official DeepSeek address")
         task_id = task_id if task_id is not None else uuid4().hex
@@ -176,6 +179,8 @@ class LocalChannels:
         mode = {"attended": True} if attended else {}
         if login_only:
             mode["login_only"] = True
+        if chat_check:
+            mode["chat_check"] = True
         digest = submission_digest({
             "kind": "browser", "url": url, "request": request, "allow_loopback": allow_loopback,
             "max_hops": max_hops, "priority": priority,
@@ -201,6 +206,8 @@ class LocalChannels:
                     "browser_task_id": str(uuid5(NAMESPACE_URL, f"fastbot-queued-browser/{task_id}")),
                     **mode, **selection,
                 }
+                if chat_check:
+                    payload["chat_marker"] = "FASTBOT-" + secrets.token_hex(8)
                 return self.queue.submit(payload, task_id=task_id, pool="browser", priority=priority)
             raise RelayError(f"Task {task_id!r} already exists as a direct relay")
 

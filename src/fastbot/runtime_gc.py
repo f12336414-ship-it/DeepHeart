@@ -247,10 +247,12 @@ def collect_runtime(
                         except KeyError:
                             pass
                         else:
-                            # Attended research stages its selection after the queue row exists.
+                            # Attended handoff stages its receipt after the queue row exists.
                             committed = (
                                 not task.payload.get("attended") or "browser_capture" in task.payload
-                                or (isinstance(task.approval, dict) and task.approval.get("kind") == "browser_attended_selection")
+                                or (isinstance(task.approval, dict) and task.approval.get("kind") in {
+                                    "browser_attended_selection", "browser_attended_chat_reply",
+                                })
                             )
                     collected += artifacts.resolve_intake(thread, lock_id, keep=committed, older_than=cutoff)
             except Timeout:

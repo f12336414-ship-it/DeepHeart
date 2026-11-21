@@ -25,7 +25,7 @@ from .risk_policy import ApprovalNeeded, PublicationApproval, RiskDenied, public
 from .runner import ToolBlockedError, ToolExecutionError, ToolRunner
 from .runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
 from .scheduler import DeliveryCancelled, LeaseLost, Task, TaskConflict, TaskControl, TaskLease, TaskQueue, TaskSteered
-from .store import EffectConflict, EffectNotStarted, IndeterminateEffect, _json, submission_digest
+from .store import ArtifactLimit, EffectConflict, EffectNotStarted, IndeterminateEffect, _json, submission_digest
 from .workspace import WorkspaceError, repository_head, repository_root
 
 _LEASE_SECONDS = 30
@@ -351,11 +351,12 @@ class CodingWorker:
         payload = task.payload
         if payload.get("attended"):
             if not task.approval:
-                instruct = (
-                    "Use fastbot web handoff to open DeepSeek. Use fastbot web confirm-login to record your sign-in statement."
-                    if payload.get("login_only") else
-                    "Use fastbot web handoff with this task's pause version to share selected text."
-                )
+                if payload.get("chat_check"):
+                    instruct = "Use fastbot web handoff --open with this pause version and sign in to DeepSeek. FastBot will run the chat check."
+                elif payload.get("login_only"):
+                    instruct = "Use fastbot web handoff to open DeepSeek. Use fastbot web confirm-login to record your sign-in statement."
+                else:
+                    instruct = "Use fastbot web handoff with this task's pause version to share selected text."
                 return self.queue.pause(lease, {
                     "kind": "browser_attended", "url": payload["url"],
                     "summary": instruct,
@@ -371,6 +372,8 @@ class CodingWorker:
                     return self.queue.fail(lease, "The attended login navigation or operator confirmation is missing")
                 return self.queue.finish(lease, {**confirmation.body, "confirmation_cursor": confirmation.cursor,
                                                  "opened_cursor": opened.cursor})
+            if payload.get("chat_check"):
+                return self._complete_chat_check(lease)
             artifact = task.approval["text_artifact"]
             return self._transfer_browser_input(lease, artifact, {
                 "task_id": task.task_id, "version": task.pause_version, "url": payload["url"],
@@ -450,6 +453,24 @@ class CodingWorker:
             if key in snapshot
         }
         return self._transfer_browser_input(lease, artifact, capture)
+
+    def _complete_chat_check(self, lease: TaskLease) -> Task:
+        task = lease.task
+        receipt = self.queue.attended_chat_reply(task.task_id, pause_version=task.pause_version)
+        if (
+            receipt is None or task.approval != {"kind": "browser_attended_chat_reply", "reply_cursor": receipt.cursor}
+            or receipt.body["reply"] != task.payload["chat_marker"]
+        ):
+            return self.queue.fail(lease, "The attended DeepSeek chat reply is missing or does not match")
+        expected = receipt.body["reply"].encode("ascii")
+        try:
+            artifact = self._stores.artifacts().read(relay_thread(task.task_id), receipt.body["reply_artifact"],
+                                                     max_bytes=len(expected))
+        except (ArtifactLimit, KeyError):
+            return self.queue.fail(lease, "The attended DeepSeek chat reply artifact is missing or exceeds its bound")
+        if artifact.content != expected:
+            return self.queue.fail(lease, "The attended DeepSeek chat reply artifact does not match")
+        return self.queue.finish(lease, {**receipt.body, "reply_cursor": receipt.cursor, "url": task.payload["url"]})
 
     def _transfer_browser_input(self, lease: TaskLease, artifact: str, capture: dict) -> Task:
         return self.queue.transfer(lease, "light", checkpoint={

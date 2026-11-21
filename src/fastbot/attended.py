@@ -1,4 +1,4 @@
-"""One-time local receipt of text the operator selects in their DeepSeek tab."""
+"""One-time local handoff with an attended DeepSeek browser tab."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from .attended_runtime import BROWSER_STOP_GRACE, attended_runtime, browser_supe
 from .browser import DEEPSEEK_RESEARCH_URL
 from .engine import task_lock
 from .runtime_stores import RuntimeStoreProvider
-from .scheduler import Task, TaskConflict, TaskQueue
+from .scheduler import TaskConflict, TaskQueue, attended_pending
 from .worker import queue_for, relay_thread
 
 MAX_SELECTION_BYTES = 32 * 1024
@@ -56,7 +56,7 @@ def browser_path(executable: Path | None) -> Path:
 
 @contextmanager
 def _launch_browser(state_dir: Path, executable: Path, pairing_code: str, expires_at: float,
-                    on_cleanup_pending: Callable[[Path], None]):
+                    on_cleanup_pending: Callable[[Path], None], *, chat_check: bool = False):
     with attended_runtime(state_dir, expires_at) as runtime:
         root = runtime.directory
         try:
@@ -64,6 +64,9 @@ def _launch_browser(state_dir: Path, executable: Path, pairing_code: str, expire
             manifest_path = extension / "manifest.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["permissions"].append("webNavigation")
+            if chat_check:
+                manifest["permissions"].append("alarms")
+                manifest["host_permissions"].append(DEEPSEEK_RESEARCH_URL + "*")
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
             config = extension / "launch.json"
             config.write_text(json.dumps({"pairing_code": pairing_code, "expires_at": expires_at}), encoding="utf-8")
@@ -102,17 +105,10 @@ def _launch_browser(state_dir: Path, executable: Path, pairing_code: str, expire
                 on_cleanup_pending(root)
 
 
-def _pending(task: Task, version: int) -> bool:
-    return (
-        task.status == "paused" and task.pool == "browser" and task.pause_version == version
-        and task.payload.get("attended") is True and task.payload.get("url") == DEEPSEEK_RESEARCH_URL
-        and isinstance(task.pause_detail, dict) and task.pause_detail.get("kind") == "browser_attended"
-    )
-
-
 class _Handoff:
     def __init__(self, state_dir: Path, stores: RuntimeStoreProvider, queue: TaskQueue,
-                 task_id: str, version: int, timeout: int, *, automatic: bool = False, login_only: bool = False) -> None:
+                 task_id: str, version: int, timeout: int, *, automatic: bool = False, login_only: bool = False,
+                 chat_marker: str | None = None) -> None:
         self.state_dir, self.stores, self.queue = state_dir, stores, queue
         self.task_id, self.version = task_id, version
         self.expires_at = time.time() + timeout
@@ -122,26 +118,43 @@ class _Handoff:
         self.binding: tuple[str, int] | None = None
         self.automatic = automatic
         self.login_only = login_only
+        self.chat_marker = chat_marker
+        self.chat_claim_cursor: int | None = None
         self.opened = False
         self.received = False
 
     def active(self) -> bool:
-        return time.monotonic() < self.deadline and _pending(self.queue.get(self.task_id), self.version)
+        return time.monotonic() < self.deadline and attended_pending(self.queue.get(self.task_id), self.version)
 
-    def accept(self, text: bytes) -> None:
+    def claim_chat(self) -> None:
+        if not self.opened or not self.active():
+            raise TaskConflict("This chat check requires navigation in the paired browser")
+        claim = self.queue.claim_attended_chat(self.task_id, pause_version=self.version)
+        self.chat_claim_cursor = claim.cursor
+
+    def accept(self, text: str) -> None:
         with task_lock(self.state_dir, self.task_id):
             if not self.active():
-                raise TaskConflict("This handoff is no longer waiting for a selection")
+                raise TaskConflict("This handoff is no longer waiting for a receipt")
+            chat_check = self.chat_marker is not None
+            if chat_check and (self.chat_claim_cursor is None or text != self.chat_marker):
+                raise TaskConflict("The reply does not match an attempt claimed in this handoff")
             store = self.stores.artifacts()
             thread = relay_thread(self.task_id)
             with store.stage_intake({thread: self.task_id}) as writer:
-                artifact = writer.put(thread, "browser-research.txt", text)
+                artifact = writer.put(thread, "deepseek-chat-reply.txt" if chat_check else "browser-research.txt", text)
             try:
                 if time.monotonic() >= self.deadline:
                     raise TaskConflict("This handoff expired")
-                self.queue.resume(self.task_id, {
-                    "kind": "browser_attended_selection", "pause_version": self.version, "text_artifact": artifact,
-                }, pause_version=self.version)
+                if chat_check:
+                    self.queue.confirm_attended_chat(
+                        self.task_id, pause_version=self.version, claim_cursor=self.chat_claim_cursor,
+                        reply=text, reply_artifact=artifact,
+                    )
+                else:
+                    self.queue.resume(self.task_id, {
+                        "kind": "browser_attended_selection", "pause_version": self.version, "text_artifact": artifact,
+                    }, pause_version=self.version)
             except TaskConflict:
                 store.resolve_intake(thread, self.task_id, keep=False)
                 raise
@@ -180,12 +193,13 @@ class _HandoffHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         handoff = self.server.handoff
         origin = self.headers.get("Origin", "")
-        pairing = self.path == _PREFIX + "pair"
-        navigation_receipt = self.path == _PREFIX + "opened"
+        operation = self.path.removeprefix(_PREFIX)
+        pairing = operation == "pair"
         authorization = self.headers.get("Authorization", "")
         token = handoff.pairing_token if pairing else handoff.selection_token
         if (
-            self.path not in {_PREFIX + "pair", _PREFIX + "opened", _PREFIX + "confirm", _PREFIX + "confirm-login"}
+            not self.path.startswith(_PREFIX)
+            or operation not in {"pair", "opened", "confirm", "confirm-login", "claim-chat", "confirm-chat"}
             or self.headers.get_all("Host") != [f"127.0.0.1:{self.server.server_port}"]
             or not _EXTENSION_ORIGIN.fullmatch(origin)
             or not authorization.isascii() or not secrets.compare_digest(authorization, f"Bearer {token}")
@@ -194,7 +208,7 @@ class _HandoffHandler(BaseHTTPRequestHandler):
             return
         try:
             if handoff.received or not handoff.active():
-                raise TaskConflict("This handoff is no longer waiting for a selection")
+                raise TaskConflict("This handoff is no longer waiting for a receipt")
             payload = self._read_payload()
             tab_id = payload.get("tab_id")
             if type(tab_id) is not int or not 0 <= tab_id <= 2**31 - 1:
@@ -205,25 +219,28 @@ class _HandoffHandler(BaseHTTPRequestHandler):
                 if handoff.automatic:
                     handoff.queue.record_attended_navigation(handoff.task_id, pause_version=handoff.version, status="paired")
                 handoff.binding = (origin, tab_id)
-                self._reply(200, {
+                receipt = {
                     "task_id": handoff.task_id, "pause_version": handoff.version,
                     "expires_at": handoff.expires_at, "selection_token": handoff.selection_token,
                     "login_only": handoff.login_only,
-                })
+                }
+                if handoff.chat_marker is not None:
+                    receipt.update(chat_check=True, chat_marker=handoff.chat_marker)
+                self._reply(200, receipt)
                 return
             if (
                 handoff.binding != (origin, tab_id) or type(payload.get("pause_version")) is not int
                 or payload["pause_version"] != handoff.version
             ):
                 raise TaskConflict("The browser tab or pause version does not match")
-            if navigation_receipt:
+            if operation == "opened":
                 if not handoff.automatic or set(payload) != {"tab_id", "pause_version"}:
                     raise ValueError("Unexpected navigation receipt")
                 handoff.queue.record_attended_navigation(handoff.task_id, pause_version=handoff.version, status="opened")
                 handoff.opened = True
                 self._reply(200, {"status": "opened"})
                 return
-            if self.path == _PREFIX + "confirm-login":
+            if operation == "confirm-login":
                 if not handoff.login_only or set(payload) != {"tab_id", "pause_version"}:
                     raise ValueError("Unexpected login confirmation")
                 if not handoff.opened or not handoff.active():
@@ -232,6 +249,24 @@ class _HandoffHandler(BaseHTTPRequestHandler):
                 handoff.received = True
                 self._reply(200, {"status": "login_confirmed"})
                 return
+            if operation == "claim-chat":
+                if handoff.chat_marker is None or set(payload) != {"tab_id", "pause_version"}:
+                    raise ValueError("Unexpected chat claim")
+                handoff.claim_chat()
+                self._reply(200, {"status": "claimed"})
+                return
+            if operation == "confirm-chat":
+                reply = payload.get("reply")
+                if (
+                    handoff.chat_marker is None or set(payload) != {"tab_id", "pause_version", "reply"}
+                    or reply != handoff.chat_marker
+                ):
+                    raise ValueError("Unexpected chat reply")
+                handoff.accept(reply)
+                self._reply(200, {"status": "confirmed"})
+                return
+            if handoff.chat_marker is not None:
+                raise ValueError("This handoff receives only the expected DeepSeek chat reply")
             if handoff.login_only:
                 raise ValueError("This handoff receives only an operator sign-in statement")
             text = payload.get("text")
@@ -240,13 +275,13 @@ class _HandoffHandler(BaseHTTPRequestHandler):
             selected = text.encode("utf-8")
             if len(selected) > MAX_SELECTION_BYTES:
                 raise ValueError("The selection exceeds 32 KiB")
-            handoff.accept(selected)
+            handoff.accept(text)
         except (Timeout, TaskConflict):
             self._reply(409, {"error": "This handoff is busy, stale, or bound to a different tab"})
         except (ValueError, RecursionError):
             self._reply(400, {"error": "Invalid or oversized handoff data"})
         except (OSError, sqlite3.Error):
-            self._reply(503, {"error": "FastBot could not record the selection"})
+            self._reply(503, {"error": "FastBot could not record the handoff"})
         else:
             self._reply(200, {"status": "handed_back"})
 
@@ -273,9 +308,9 @@ def _serve_open_browser(server: _HandoffServer, executable: Path, receipt: dict,
         on_event({**detail, "status": "cleanup_pending", "directory": str(directory)})
 
     with _launch_browser(handoff.state_dir, executable, receipt["pairing_code"], handoff.expires_at,
-                         cleanup_pending) as (process, config):
+                         cleanup_pending, chat_check=handoff.chat_marker is not None) as (process, config):
         on_event({**detail, "status": "starting"})
-        reported_pair = reported_open = False
+        reported_pair = reported_open = reported_claim = False
         while not handoff.received and handoff.active():
             server.handle_request()
             if handoff.binding is not None and not reported_pair:
@@ -286,11 +321,14 @@ def _serve_open_browser(server: _HandoffServer, executable: Path, receipt: dict,
             if handoff.opened and not reported_open:
                 reported_open = True
                 on_event({**detail, "status": "opened", "url": _LOGIN_URL})
+            if handoff.chat_claim_cursor is not None and not reported_claim:
+                reported_claim = True
+                on_event({**detail, "status": "chat_claimed"})
             if handoff.received or not handoff.active():
                 break
             exit_code = process.poll()
             if exit_code is not None:
-                raise ValueError(f"The temporary browser closed (exit {exit_code}) before FastBot received a selection")
+                raise ValueError(f"The temporary browser closed (exit {exit_code}) before FastBot received the handoff")
             if not handoff.opened and time.monotonic() >= startup_deadline:
                 if reported_pair:
                     raise ValueError("The browser paired but did not report a completed DeepSeek sign-in navigation")
@@ -304,12 +342,22 @@ def serve_handoff(state_dir: Path, stores: RuntimeStoreProvider, task_id: str, v
     queue = queue_for(state_dir, stores=stores)
     with task_lock(state_dir, f"browser-attended:{task_id}"):
         task = queue.get(task_id)
-        if not _pending(task, version):
+        if not attended_pending(task, version):
             raise TaskConflict("This task has no attended browser pause at the supplied version")
-        if task.payload.get("login_only") and browser_executable is None:
+        login_only = bool(task.payload.get("login_only"))
+        chat_marker = None
+        if task.payload.get("chat_check"):
+            chat_marker = task.payload.get("chat_marker")
+            if not isinstance(chat_marker, str) or not re.fullmatch(r"FASTBOT-[0-9a-f]{16}", chat_marker):
+                raise TaskConflict("This DeepSeek chat check has no valid marker")
+            if browser_executable is None:
+                raise TaskConflict("Use --open for a DeepSeek chat check")
+            if queue.attended_chat_claim(task_id, pause_version=version) is not None:
+                raise TaskConflict("The send attempt was already claimed and its outcome is unknown. Cancel this task before starting another check.")
+        if login_only and browser_executable is None:
             raise TaskConflict("Use --open for a login-only handoff so FastBot can record the sign-in navigation")
         handoff = _Handoff(state_dir, stores, queue, task_id, version, timeout, automatic=browser_executable is not None,
-                           login_only=bool(task.payload.get("login_only")))
+                           login_only=login_only, chat_marker=chat_marker)
         with _HandoffServer(handoff) as server:
             receipt = {
                 "task_id": task_id, "pause_version": version, "expires_at": handoff.expires_at,
@@ -325,5 +373,5 @@ def serve_handoff(state_dir: Path, stores: RuntimeStoreProvider, task_id: str, v
             and queue.attended_opened(task_id, pause_version=version) is not None):
         return "login_confirmed"
     if handoff.received:
-        return "handed_back"
+        return "chat_confirmed" if handoff.chat_marker is not None else "handed_back"
     return "expired" if time.monotonic() >= handoff.deadline else "ended"

@@ -221,6 +221,18 @@ fastbot web handoff research --pause-version 1 --open --browser-executable 'C:\p
 
 如果只验收登录，在 `fastbot request --attended-deepseek` 上加 `--login-only`。运行带 `--open` 的交回命令，看到 `opened` 后在官方页完成登录，再点工具栏扩展并选择「本人已登录」。也可在终端用 `fastbot web confirm-login <任务ID> --pause-version <版本>` 提交同一声明。登录专测要求同一版本先有项目打开登录页的回执，再有本人声明，之后由 browser worker 完成。普通研究任务上执行 `confirm-login` 只记录本人声明，原任务继续等待真实选区。同一场次可直接使用该命令，`fastbot status` 和 `fastbot events` 都可查看回执。
 
+要验收官方聊天收发，可以使用 `--chat-check`。在窗口中完成 DeepSeek 登录后，FastBot 会自动发送一条固定的测试消息，并等待正文与该任务的随机标记完全匹配的回复。`--request` 用于任务说明。browser worker 会在任务结果中记录 `attended_chat_reply`、回复全文和 `deepseek-chat-reply.txt` 工件的 ID。
+
+```powershell
+fastbot request --attended-deepseek --chat-check --task-id chat-check --request '验证 DeepSeek 聊天收发'
+fastbot worker --pool browser --once
+fastbot web handoff chat-check --pause-version 1 --open --browser-executable 'C:\path\to\chrome.exe'
+fastbot worker --pool browser --once
+fastbot status chat-check
+```
+
+`chat_claimed` 表示这次发送机会已被领取，`chat_confirmed` 表示已捕获匹配的回复。如果领取后交回超时或浏览器退出，发送结果可能未知。同一任务只领取一次发送机会。
+
 ## 运行时存储
 
 `RelayEngine`、`CodingWorker` 和本地任务入口接收 `RuntimeStoreProvider`，用于注册表、工件、幂等账本、记忆和队列。`CheckpointProvider` 提供 LangGraph 原生 `BaseCheckpointSaver` 和顶层任务 ID 的分页枚举。注入方可提供 `model_router`、`model_accounting`、`performance`、`skills`、`optimization` 和 `has_optimization`，让提交、执行、复盘与版本选择使用同一份持久化状态。仅提供 `model_charges` 的注入方继续提供费用及未结算数量。只实现原接口的注入方通过控制目录中的 SQLite 使用这些功能。

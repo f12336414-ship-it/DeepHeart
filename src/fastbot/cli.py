@@ -72,8 +72,10 @@ def _parser() -> argparse.ArgumentParser:
     request.add_argument("--operation-id", help="stable replay key for a natural-language control request")
     source = request.add_mutually_exclusive_group()
     source.add_argument("--url", help="authorize research of this one source before analysis")
-    source.add_argument("--attended-deepseek", action="store_true", help="authorize selected text from your DeepSeek tab")
-    request.add_argument("--login-only", action="store_true", help="only collect your sign-in statement with --attended-deepseek")
+    source.add_argument("--attended-deepseek", action="store_true", help="authorize an attended DeepSeek browser handoff")
+    attended_mode = request.add_mutually_exclusive_group()
+    attended_mode.add_argument("--login-only", action="store_true", help="only collect your sign-in statement with --attended-deepseek")
+    attended_mode.add_argument("--chat-check", action="store_true", help="send one fixed DeepSeek test prompt and capture its reply after sign-in")
     request.add_argument("--allow-loopback", action="store_true", help="permit an explicit local HTTP fixture")
     _model_argument(request)
     request.add_argument("--test", nargs=argparse.REMAINDER, help="coding task test executable and argv (put last)")
@@ -255,12 +257,15 @@ def main(
             return 0
         if args.command == "request" and args.login_only and not args.attended_deepseek:
             raise RelayError("--login-only requires --attended-deepseek")
+        if args.command == "request" and args.chat_check and not args.attended_deepseek:
+            raise RelayError("--chat-check requires --attended-deepseek")
         if args.command == "request" and (args.url is not None or args.attended_deepseek):
             if args.enqueue or args.repo is not None or args.test or args.input or args.batch_id or args.control_task or args.operation_id:
                 raise RelayError("Browser research can only use the one explicitly authorized URL")
             submitted = channels.submit_browser(
                 browser.DEEPSEEK_RESEARCH_URL if args.attended_deepseek else args.url,
                 args.request, task_id=args.task_id, attended=args.attended_deepseek, login_only=args.login_only,
+                chat_check=args.chat_check,
                 allow_loopback=args.allow_loopback, max_hops=args.max_hops, priority=args.priority,
                 **models,
             )
@@ -361,7 +366,7 @@ def main(
                     browser_executable=attended.browser_path(args.browser_executable) if args.open else None,
                 )
                 _print({"task_id": args.task_id, "status": status})
-                return int(status not in {"handed_back", "login_confirmed"})
+                return int(status not in {"handed_back", "login_confirmed", "chat_confirmed"})
             return browser.run(args, state_dir)
         if args.command == "document":
             return document_view.run(args, state_dir, stores=provider)

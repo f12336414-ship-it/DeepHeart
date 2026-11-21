@@ -143,11 +143,13 @@ async function offlineReceipt(route, payload, authorization) {
   return respond(200, {status: "opened"});
 }
 
-vm.runInNewContext(fs.readFileSync(path.join(directory, "worker.js"), "utf8"), {
+const extensionContext = vm.createContext({
   chrome, URL, TextEncoder, AbortSignal, fetch: localFetch,
   Date: openedCase ? {now: () => fakeNow} : Date,
   setTimeout: openedCase ? setImmediate : setTimeout,
 });
+extensionContext.importScripts = name => vm.runInContext(fs.readFileSync(path.join(directory, name), "utf8"), extensionContext);
+extensionContext.importScripts("worker.js");
 
 function message(page, tabId, body, {frameId = 0, asynchronous = true} = {}) {
   return new Promise(resolve => {

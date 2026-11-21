@@ -234,6 +234,15 @@ def _authentication_pause(detail: Any) -> dict | None:
     return {"kind": "browser_authentication", "browser": safe, "summary": safe["summary"]}
 
 
+def attended_pending(task: Task, pause_version: int) -> bool:
+    return (
+        task.status == "paused" and task.pool == "browser" and task.pause_version == pause_version
+        and isinstance(task.payload, dict) and task.payload.get("attended") is True
+        and task.payload.get("url") == DEEPSEEK_RESEARCH_URL
+        and isinstance(task.pause_detail, dict) and task.pause_detail.get("kind") == "browser_attended"
+    )
+
+
 def _task(row: sqlite3.Row) -> Task:
     pause = _read_json(row["pause_detail"])
     authentication = _authentication_pause(pause)
@@ -589,8 +598,11 @@ class TaskQueue:
                 ):
                     raise TaskConflict("This pause requires an explicit browser continuation for both displayed versions")
             elif isinstance(paused, dict) and paused.get("kind") == "browser_attended":
-                if json.loads(row["payload"]).get("login_only"):
+                mode = json.loads(row["payload"])
+                if mode.get("login_only"):
                     raise TaskConflict("This login-only pause requires the operator's own sign-in confirmation")
+                if mode.get("chat_check"):
+                    raise TaskConflict("This chat check requires a reply from the paired browser tab")
                 if (
                     not isinstance(approval, dict)
                     or set(approval) != {"kind", "pause_version", "text_artifact"}
@@ -601,7 +613,7 @@ class TaskQueue:
                 ):
                     raise TaskConflict("This pause requires a confirmed selection from the paired browser tab")
             elif isinstance(approval, dict) and approval.get("kind") in {
-                "action_approval", "browser_continuation", "browser_attended_selection",
+                "action_approval", "browser_continuation", "browser_attended_selection", "browser_attended_chat_reply",
             }:
                 raise TaskConflict("This pause is not waiting for an action approval")
             row = conn.execute(
@@ -628,6 +640,24 @@ class TaskQueue:
             row = self._attended_event(conn, task_id, pause_version, "browser_opened")
             return _event(row) if row is not None else None
 
+    def attended_chat_claim(self, task_id: str, *, pause_version: int) -> TaskEvent | None:
+        with self._db.connect() as conn:
+            row = self._attended_event(conn, task_id, pause_version, "browser_chat_claimed")
+            return _event(row) if row is not None else None
+
+    def attended_chat_reply(self, task_id: str, *, pause_version: int) -> TaskEvent | None:
+        with self._db.connect() as conn:
+            row = self._attended_event(conn, task_id, pause_version, "browser_chat_reply")
+            return _event(row) if row is not None else None
+
+    @staticmethod
+    def _insert_attended_event(conn: sqlite3.Connection, task_id: str, pause_version: int,
+                               kind: str, body: dict) -> sqlite3.Row:
+        return conn.execute(
+            "INSERT INTO task_events(task_id, kind, body) VALUES (?, ?, ?) RETURNING *",
+            (task_id, kind, _json({**body, "pause_version": pause_version})),
+        ).fetchone()
+
     def _record_attended(self, task_id: str, pause_version: int, kind: str, body: dict) -> TaskEvent:
         with self._db.write() as conn:
             task = _task(self._get(conn, task_id))
@@ -636,13 +666,10 @@ class TaskQueue:
             receipt = self._attended_event(conn, task_id, pause_version, kind)
             if receipt is not None:
                 return _event(receipt)
-            if (
-                task.status != "paused" or task.pool != "browser" or not isinstance(task.payload, dict)
-                or not task.payload.get("attended")
-                or task.payload.get("url") != DEEPSEEK_RESEARCH_URL or not isinstance(task.pause_detail, dict)
-                or task.pause_detail.get("kind") != "browser_attended"
-            ):
+            if not attended_pending(task, pause_version):
                 raise TaskConflict("The task is not waiting for an attended DeepSeek handoff")
+            if task.payload.get("chat_check") and kind == "browser_operator_confirmation":
+                raise TaskConflict("This chat check requires an observed reply from DeepSeek")
             if kind == "browser_opened" and self._attended_event(conn, task_id, pause_version, "browser_paired") is None:
                 raise TaskConflict("Opening requires a browser pairing at the same pause version")
             opened = None
@@ -650,10 +677,7 @@ class TaskQueue:
                 opened = self._attended_event(conn, task_id, pause_version, "browser_opened")
                 if opened is None:
                     raise TaskConflict("Wait for FastBot to report opened at this pause version before confirming your sign-in")
-            receipt = conn.execute(
-                "INSERT INTO task_events(task_id, kind, body) VALUES (?, ?, ?) RETURNING *",
-                (task_id, kind, _json({**body, "pause_version": pause_version})),
-            ).fetchone()
+            receipt = self._insert_attended_event(conn, task_id, pause_version, kind, body)
             if opened is not None:
                 approval = {"kind": "browser_login_confirmation", "opened_cursor": opened["cursor"],
                             "confirmation_cursor": receipt["cursor"]}
@@ -674,6 +698,42 @@ class TaskQueue:
         return self._record_attended(task_id, pause_version, f"browser_{status}", {
             "source": "browser_extension", "status": status,
         })
+
+    def claim_attended_chat(self, task_id: str, *, pause_version: int) -> TaskEvent:
+        """Allow one attempt to send. A claim conveys no evidence of delivery."""
+        with self._db.write() as conn:
+            task = _task(self._get(conn, task_id))
+            if (
+                not attended_pending(task, pause_version) or task.payload.get("chat_check") is not True
+                or self._attended_event(conn, task_id, pause_version, "browser_opened") is None
+                or self._attended_event(conn, task_id, pause_version, "browser_chat_claimed") is not None
+            ):
+                raise TaskConflict("This DeepSeek chat check has no new send attempt available")
+            receipt = self._insert_attended_event(conn, task_id, pause_version, "browser_chat_claimed", {
+                "source": "browser_extension", "status": "claimed",
+            })
+            return _event(receipt)
+
+    def confirm_attended_chat(self, task_id: str, *, pause_version: int, claim_cursor: int,
+                              reply: str, reply_artifact: str) -> TaskEvent:
+        with self._db.write() as conn:
+            task = _task(self._get(conn, task_id))
+            claim = self._attended_event(conn, task_id, pause_version, "browser_chat_claimed")
+            if (
+                not attended_pending(task, pause_version) or task.payload.get("chat_check") is not True
+                or claim is None or claim["cursor"] != claim_cursor
+                or not re.fullmatch(r"FASTBOT-[0-9a-f]{16}", reply) or task.payload.get("chat_marker") != reply
+                or not re.fullmatch(r"[0-9a-f]{64}", reply_artifact)
+            ):
+                raise TaskConflict("This DeepSeek chat reply does not match the claimed attempt")
+            receipt = self._insert_attended_event(conn, task_id, pause_version, "browser_chat_reply", {
+                "source": "attended_chat_reply", "reply": reply, "reply_artifact": reply_artifact,
+                "claim_cursor": claim_cursor,
+            })
+            approval = {"kind": "browser_attended_chat_reply", "reply_cursor": receipt["cursor"]}
+            conn.execute("UPDATE tasks SET status = 'queued', approval = ? WHERE task_id = ?",
+                         (_json(approval), task_id))
+            return _event(receipt)
 
     def steer(
         self, task_id: str, payload: Any, *, operation_id: str | None = None, expected_version: int | None = None,
