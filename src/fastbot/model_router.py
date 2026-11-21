@@ -8,7 +8,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import closing
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
@@ -480,6 +480,14 @@ class ModelRouter:
         )
 
     def note_rate_limit(self, model_id: str, *, seconds: float = 60) -> None:
+        self._cool_down(model_id, seconds)
+
+    def note_timeout(self, model_id: str) -> None:
+        # A failed health write must not replace an unresolved invocation's error.
+        with suppress(OSError, sqlite3.Error):
+            self._cool_down(model_id, 60)
+
+    def _cool_down(self, model_id: str, seconds: float) -> None:
         if not math.isfinite(seconds) or seconds <= 0 or not any(model.id == model_id for model in self.models):
             raise ValueError("Invalid model cooldown")
         with self.budget._db.write() as conn:

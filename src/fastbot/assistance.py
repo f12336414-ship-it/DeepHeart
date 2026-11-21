@@ -22,7 +22,7 @@ from .documents import DocumentError, DocumentSearch
 from .model_router import BudgetLimit, ModelRequest, ModelRouter, ModelSpend, TokenUsage
 from .registry import BotCard, BotRegistry, RegistryConflict
 from .memory import MemoryPrincipal, MemoryStore
-from .runner import _Endpoint, ToolBlockedError
+from .runner import _Endpoint, ToolBlockedError, _gateway_timeout
 from .store import ArtifactLimit, ArtifactStore
 from .skill_catalog import READ_ONLY_FILESYSTEM, SKILL_ROOT, ReadOnlySkill, SkillCatalog, approved_skill_for
 
@@ -50,6 +50,23 @@ class AgentDecision(BaseModel):
     recipient: str | None = None
     goal: str | None = Field(default=None, max_length=4000)
     lanes: list[AgentLane] = Field(default_factory=list, max_length=4)
+
+
+def _sdk_transport_timeout(error: BaseException) -> bool:
+    from httpx import ConnectTimeout, ReadTimeout
+    from openai import APITimeoutError
+
+    # LangChain and OpenAI may each wrap the underlying connect/read error.
+    cause: BaseException | None = error
+    while isinstance(cause, APITimeoutError):
+        cause = cause.__cause__
+    if isinstance(cause, (ConnectTimeout, ReadTimeout)):
+        return True
+    try:
+        from httpx2 import ConnectTimeout as ConnectTimeoutV2, ReadTimeout as ReadTimeoutV2
+    except ImportError:
+        return False
+    return isinstance(cause, (ConnectTimeoutV2, ReadTimeoutV2))
 
 
 class _ModelBudgetCallback(BaseCallbackHandler):
@@ -88,7 +105,7 @@ class _ModelBudgetCallback(BaseCallbackHandler):
                     return
 
     def on_llm_error(self, error: BaseException, *, run_id: UUID, **kwargs) -> None:
-        from openai import RateLimitError
+        from openai import APIStatusError, RateLimitError
 
         with self._gate:
             request_id = self._reservations.pop(run_id, None)
@@ -96,6 +113,10 @@ class _ModelBudgetCallback(BaseCallbackHandler):
             if request_id is not None:
                 self._spend.router.budget.release(request_id)
             self._spend.router.note_rate_limit(self._spend.spec.id)
+        elif request_id is not None and (
+            _sdk_transport_timeout(error) or (isinstance(error, APIStatusError) and error.status_code == 504)
+        ):
+            self._spend.router.note_timeout(self._spend.spec.id)
 
 
 def configured_model(
@@ -130,6 +151,7 @@ def register_readonly_harness(model_name: str) -> None:
 
 
 def _init_model(model_name: str, spend: ModelSpend | None, *, queue_intake: bool = False) -> BaseChatModel:
+    from httpx import Timeout
     from langchain.chat_models import init_chat_model
     from openai import DefaultAsyncHttpxClient, DefaultHttpxClient
 
@@ -137,9 +159,11 @@ def _init_model(model_name: str, spend: ModelSpend | None, *, queue_intake: bool
     chat_intake = (
         queue_intake and spend is not None and {"structured", "intake_chat_completions"} <= spend.spec.capabilities
     )
+    timeout = Timeout(60, connect=_gateway_timeout("FASTBOT_MODEL_CONNECT_TIMEOUT", 60),
+                      read=_gateway_timeout("FASTBOT_MODEL_FIRST_BYTE_TIMEOUT", 60))
     register_readonly_harness(model_name)
     return init_chat_model(
-        model_name, api_key=endpoint.api_key, base_url=endpoint.url.geturl(), timeout=60,
+        model_name, api_key=endpoint.api_key, base_url=endpoint.url.geturl(), timeout=timeout,
         model_provider="openai", use_responses_api=not chat_intake, max_retries=0, store=False,
         http_client=DefaultHttpxClient(trust_env=False), http_async_client=DefaultAsyncHttpxClient(trust_env=False),
         **({"callbacks": [_ModelBudgetCallback(spend)], "max_tokens": spend.spec.max_output_tokens} if spend else {}),

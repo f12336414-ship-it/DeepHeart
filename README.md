@@ -86,6 +86,10 @@ uv run fastbot submit-assist --request '总结项目笔记' --input ./notes.md -
 
 省略选择时，内置编码、审核和分析角色分别偏好 `workhorse`、`reasoning` 和 `fast` 档。可通过 `bot propose --model-tier` 为新版本指定偏好，按现有流程评估并晋升。返工、跨供应商审核及后台任务接近预算时继续遵循路由策略。
 
+原生模型网关用 `FASTBOT_MODEL_CONNECT_TIMEOUT`、`FASTBOT_MODEL_FIRST_BYTE_TIMEOUT` 和 `FASTBOT_MODEL_STREAM_IDLE_TIMEOUT` 分别配置连接、等待响应头和读取空闲上限，默认是 10、45 和 30 秒，并受任务总时限约束。控制面 HTTP SDK 的连接、读取、写入和连接池等待默认各 60 秒。前两个环境变量分别覆盖 SDK 的连接和读取上限，读取上限适用于等待响应头和每次读取响应正文。慢速本地模型可设置 `FASTBOT_MODEL_FIRST_BYTE_TIMEOUT=180` 延长读取等待。
+
+可归因于上游的连接、读取超时或 504 会让模型冷却 60 秒，供后续路由使用。已派发且结果未明的调用保留原预留并阻止重发。原生网关若确认超时发生在派发前，会释放预留并记下该次失败。
+
 ## 定时任务和本地提醒
 
 外部调度器使用 `trigger --every <秒数>` 或稳定的 `--dedup-key` 触发任务。轮询确认没有新工作时，使用同一来源和时段调用 `trigger --idle`。FastBot 根据已审补丁是否为空判断定时编码任务是否产出，也监测定时 GC 的实际清理结果。补投、合并和重叠跳过不增加空跑次数。

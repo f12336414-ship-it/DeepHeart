@@ -21,6 +21,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from select import select
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import SplitResult, urlsplit
 
@@ -304,6 +305,7 @@ class _ModelServer(socketserver.TCPServer):
         self.first_byte_timeout = first_byte_timeout
         self.idle_timeout = idle_timeout
         self.revoked = threading.Event()
+        self.unresolved = False
         self.upstream: socket.socket | None = None
         super().__init__(str(address), _ModelHandler)
 
@@ -350,6 +352,9 @@ class _ModelHandler(BaseHTTPRequestHandler):
             body = validate(raw, self.server.model)
         except (ValueError, TypeError, RecursionError, TimeoutError):
             self.send_error(400, "model request outside capability")
+            return
+        if self.server.unresolved:
+            self.send_error(409, "model request has an unresolved outcome and cannot be sent again")
             return
         remaining = self.server.deadline - time.monotonic()
         if self.server.revoked.is_set() or self.server.remaining_requests <= 0 or remaining <= 0:
@@ -423,6 +428,31 @@ class _ModelHandler(BaseHTTPRequestHandler):
                 return result
         return result
 
+    @contextmanager
+    def _upstream_wait(self, spend: ModelSpend | None, limit: float) -> Iterator[float]:
+        remaining = self.server.deadline - time.monotonic()
+        if remaining <= 0 or self.server.revoked.is_set():
+            raise TimeoutError("model capability closed before upstream I/O")
+        try:
+            yield min(limit, remaining)
+        except TimeoutError:
+            if limit < remaining:
+                self._note_upstream_timeout(spend)
+            raise
+
+    def _note_upstream_timeout(self, spend: ModelSpend | None) -> None:
+        if spend is None:
+            return
+        # A downstream EOF can arrive while we are still blocked in an upstream read.
+        try:
+            ready, _, _ = select([self.connection], [], [], 0)
+            if ready and not self.connection.recv(1, socket.MSG_PEEK):
+                return
+        except (OSError, ValueError):
+            return
+        if not self.server.revoked.is_set() and time.monotonic() < self.server.deadline:
+            spend.router.note_timeout(spend.spec.id)
+
     def _exchange(self, endpoint: _Endpoint, upstream_path: str, body: bytes, *,
                   spend: ModelSpend | None, receipt: str | None = None):
         remaining = self.server.deadline - time.monotonic()
@@ -449,11 +479,13 @@ class _ModelHandler(BaseHTTPRequestHandler):
                     raise IndeterminateEffect("model request already has a billing reservation")
                 return fail(409, "model request was already reserved")
         connection_class = http.client.HTTPSConnection if endpoint.url.scheme == "https" else http.client.HTTPConnection
-        connection = connection_class(endpoint.url.hostname, endpoint.url.port, timeout=min(self.server.connect_timeout, remaining))
+        connection = None
         sent_headers = False
         dispatch_started = False
         try:
-            connection.connect()
+            with self._upstream_wait(spend, self.server.connect_timeout) as timeout:
+                connection = connection_class(endpoint.url.hostname, endpoint.url.port, timeout=timeout)
+                connection.connect()
             sock = connection.sock
             self.server.upstream = sock
             if self.server.revoked.is_set():
@@ -468,13 +500,15 @@ class _ModelHandler(BaseHTTPRequestHandler):
             sock.settimeout(min(self.server.first_byte_timeout, remaining))
             dispatch_started = True
             connection.request("POST", upstream_path, body=body, headers=headers)
-            remaining = self.server.deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("model operation deadline elapsed awaiting response")
-            sock.settimeout(min(self.server.first_byte_timeout, remaining))
-            upstream = connection.getresponse()
+            with self._upstream_wait(spend, self.server.first_byte_timeout) as timeout:
+                sock.settimeout(timeout)
+                upstream = connection.getresponse()
             if upstream.status != 200:
                 status = upstream.status if 400 <= upstream.status < 600 else 502
+                if status == 504:
+                    self._note_upstream_timeout(spend)
+                    if receipt is None:
+                        self.server.unresolved = True
                 if receipt is not None and (status >= 500 or status in {408, 409}):
                     raise IndeterminateEffect("model gateway reported an unresolved request")
                 if status == 429 and spend is not None:
@@ -507,8 +541,9 @@ class _ModelHandler(BaseHTTPRequestHandler):
                 if upstream.isclosed():
                     chunk = b""
                 else:
-                    sock.settimeout(min(self.server.idle_timeout, remaining))
-                    chunk = upstream.read1(64 * 1024)
+                    with self._upstream_wait(spend, self.server.idle_timeout) as timeout:
+                        sock.settimeout(timeout)
+                        chunk = upstream.read1(64 * 1024)
                 if not chunk:
                     if upstream.length is not None and upstream.length > 0:
                         raise http.client.IncompleteRead(b"")
@@ -534,14 +569,20 @@ class _ModelHandler(BaseHTTPRequestHandler):
                     recorded.extend(chunk)
             raise TimeoutError("model capability closed before the reply was complete")
         except (OSError, http.client.HTTPException, sqlite3.Error, ValueError) as exc:
+            if not dispatch_started and isinstance(exc, TimeoutError):
+                # The reservation is released in finally. The journal can retain this known failure.
+                return fail(502, "configured model gateway unavailable before dispatch")
             if receipt is not None:
                 if not dispatch_started and reservation is None:
                     raise EffectNotStarted("configured model gateway unavailable before dispatch") from exc
                 raise IndeterminateEffect("model response delivery is unresolved") from exc
+            if dispatch_started and isinstance(exc, TimeoutError):
+                self.server.unresolved = True
             if not sent_headers:
                 self.send_error(502, "configured model gateway unavailable")
         finally:
-            connection.close()
+            if connection is not None:
+                connection.close()
             self.server.upstream = None
             if reservation is not None and not dispatch_started:
                 spend.router.budget.release(reservation.id)
