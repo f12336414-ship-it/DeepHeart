@@ -82,6 +82,8 @@ uv run fastbot submit-assist --request '总结项目笔记' --input ./notes.md -
 
 目录配置为 JSON，顶层包含 `billing` 和 `models`。每个模型填写 `id`、上游 `name`、`provider`、`protocol`、`tier`、`capabilities`、`context_tokens`、`max_output_tokens`、`input_per_million` 和 `output_per_million`。编码与审核必须匹配各自已配置的 Codex、Claude 或 AGY 协议，审核另外需要 `structured`。分析使用 `internal` 协议。三个角色均要求 `tools`。已接收的显式选择若在执行时因停用、冷却或预算而不可用，任务会保留原选择并暂停。同一个任务或批次 ID 重新提交时，变更选择会发生冲突。
 
+自然语言接单和控制默认使用 Responses API。兼容服务若通过 Chat Completions 提供 JSON Schema 结构化输出，可在 `internal` 模型的 `capabilities` 中同时声明 `structured` 和 `intake_chat_completions`。该标记仅用于 `fastbot request` 的意图判定。
+
 省略选择时，内置编码、审核和分析角色分别偏好 `workhorse`、`reasoning` 和 `fast` 档。可通过 `bot propose --model-tier` 为新版本指定偏好，按现有流程评估并晋升。返工、跨供应商审核及后台任务接近预算时继续遵循路由策略。
 
 ## 定时任务和本地提醒
@@ -171,6 +173,8 @@ fastbot document view handbook <pdf-artifact-id> --first-page 1 --last-page 8 --
 ```
 
 每次可查看最多 24 个连续页。Poppler 在无显示、无网络的沙箱中把获准 PDF 渲染成受限 PNG。原生窗口只拿到这些图像和任务的私有 Xephyr 显示。操作者可翻页、缩放、关闭窗口或选择 **Return to FastBot**，也可用 `Ctrl+C` 取消。超时和退出会关闭显示并清理临时渲染页，原 PDF 快照仍可用于任务。控制进程意外退出后，`fastbot bot gc` 会清除过期暂存并保留正在查看的会话。
+
+Linux 将新查看会话的锁绑定到临时目录，关闭后无需保留单独的锁文件。旧版查看会话仍按原来的锁与到期规则回收。
 
 ## 网页资料与人工续查
 

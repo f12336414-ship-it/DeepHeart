@@ -129,15 +129,18 @@ def register_readonly_harness(model_name: str) -> None:
     )
 
 
-def _init_model(model_name: str, spend: ModelSpend | None) -> BaseChatModel:
+def _init_model(model_name: str, spend: ModelSpend | None, *, queue_intake: bool = False) -> BaseChatModel:
     from langchain.chat_models import init_chat_model
     from openai import DefaultAsyncHttpxClient, DefaultHttpxClient
 
     endpoint = _Endpoint.from_environment()
+    chat_intake = (
+        queue_intake and spend is not None and {"structured", "intake_chat_completions"} <= spend.spec.capabilities
+    )
     register_readonly_harness(model_name)
     return init_chat_model(
         model_name, api_key=endpoint.api_key, base_url=endpoint.url.geturl(), timeout=60,
-        model_provider="openai", use_responses_api=True, max_retries=0, store=False,
+        model_provider="openai", use_responses_api=not chat_intake, max_retries=0, store=False,
         http_client=DefaultHttpxClient(trust_env=False), http_async_client=DefaultAsyncHttpxClient(trust_env=False),
         **({"callbacks": [_ModelBudgetCallback(spend)], "max_tokens": spend.spec.max_output_tokens} if spend else {}),
     )
@@ -145,20 +148,43 @@ def _init_model(model_name: str, spend: ModelSpend | None) -> BaseChatModel:
 
 def invoke_structured(
     model: BaseChatModel, schema: type[BaseModel], messages: list[dict[str, str]], *,
-    routing: ModelRequest | None = None, router: ModelRouter | None = None,
+    routing: ModelRequest | None = None, router: ModelRouter | None = None, queue_actions: set[str] | None = None,
 ):
-    chain = model.with_structured_output(schema)
+    """Invoke a schema-bound model, returning no queue decision for an invalid reply."""
+    def bind(candidate):
+        if queue_actions is not None:
+            from langchain_openai import ChatOpenAI
+
+            if isinstance(candidate, ChatOpenAI):
+                # A schema mapping lets the model callback settle usage before validating the response.
+                output_schema = schema.model_json_schema()
+                action = output_schema["properties"]["action"]
+                action["enum"] = [option for option in action["enum"] if option in queue_actions]
+                return candidate.with_structured_output(output_schema, strict=True, include_raw=True) | validate
+        return candidate.with_structured_output(schema)
+
+    def validate(result):
+        parsed, raw = result["parsed"], result["raw"]
+        if result["parsing_error"] is not None or parsed is None:
+            return None
+        try:
+            # Validate full text to prevent a parser's partial JSON recovery from authorizing a control.
+            return schema.model_validate(parsed) if raw.tool_calls else schema.model_validate_json(raw.text)
+        except ValidationError:
+            return None
+
     if router is not None and routing is not None:
         from openai import RateLimitError
 
         matching = router.candidates(routing, protocol="internal")
-        chain = _init_model(matching[0].name, ModelSpend(router, matching[0], routing.operation_id)).with_structured_output(schema)
-        fallbacks = [
-            _init_model(spec.name, ModelSpend(router, spec, routing.operation_id)).with_structured_output(schema)
-            for spec in matching[1:3]
+        chain, *fallbacks = [
+            bind(_init_model(spec.name, ModelSpend(router, spec, routing.operation_id), queue_intake=queue_actions is not None))
+            for spec in matching[:3]
         ]
         if fallbacks:
             chain = chain.with_fallbacks(fallbacks, exceptions_to_handle=(RateLimitError,))
+    else:
+        chain = bind(model)
     return chain.invoke(messages)
 
 

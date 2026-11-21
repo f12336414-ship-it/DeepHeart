@@ -14,7 +14,7 @@ import stat
 import struct
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread, current_thread, main_thread
@@ -37,8 +37,10 @@ _MAX_PAGE_BYTES = 8 * 1024**2
 _RASTER = re.compile(r"page-([0-9]{1,6})\.png")
 _PNG_HEADER = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"
 _CLOSE_RECEIPT = re.compile(r"(?m)^fastbot-document-view:(returned|closed|timed_out)$")
-_SESSION_NAME = re.compile(r"[0-9a-f]{32}")
-_LEASE_TYPE = "fastbot-local-pdf-view/v1"
+_LEGACY_SESSION_NAME = re.compile(r"[0-9a-f]{32}")
+_DIRECTORY_SESSION_NAME = re.compile(r"view-[0-9a-f]{32}")
+_LEGACY_LEASE = "fastbot-local-pdf-view/v1"
+_DIRECTORY_LEASE = "fastbot-local-pdf-view/v2"
 
 
 def _owned_directory(parent: Path, path: Path) -> bool:
@@ -54,25 +56,72 @@ def _owned_directory(parent: Path, path: Path) -> bool:
 
 
 @contextmanager
+def _view_directory_lock(base: Path, directory: Path):
+    import fcntl
+
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # An opener racing directory removal must not operate on a stale or replaced path.
+        if (not _owned_directory(base, directory)
+                or not os.path.samestat(os.fstat(descriptor), directory.stat(follow_symlinks=False))):
+            raise ValueError("Document view directory changed while acquiring its lock")
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _remove_view_storage(directory: Path, kind: str) -> None:
+    if kind == _LEGACY_LEASE:
+        shutil.rmtree(directory)
+        return
+    marker = directory / "lease.json"
+    # Keep the lease until the last view file is gone so GC can retry a partial removal.
+    for path in directory.iterdir():
+        if path == marker:
+            continue
+        if not path.is_symlink() and not path.is_junction() and path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    marker.unlink(missing_ok=True)
+    directory.rmdir()
+
+
+@contextmanager
 def _view_storage(state_dir: Path, task_id: str, expires_at: float):
+    private_state_directory(state_dir)
     base = state_dir / "document-views"
     base.mkdir(mode=0o700, exist_ok=True)
     if not _owned_directory(state_dir, base):
         raise PermissionError("Document view storage must be a private directory inside FastBot state")
     identifier = uuid4().hex
-    directory = base / identifier
-    with task_lock(state_dir, f"document-view:{identifier}"):
+    directory_locks = os.name == "posix"
+    directory = base / (f"view-{identifier}" if directory_locks else identifier)
+    kind = _DIRECTORY_LEASE if directory_locks else _LEGACY_LEASE
+    with ExitStack() as locks:
+        if not directory_locks:
+            locks.enter_context(task_lock(state_dir, f"document-view:{identifier}"))
         directory.mkdir(mode=0o700)
+        if directory_locks:
+            created = directory.stat(follow_symlinks=False)
+            try:
+                locks.enter_context(_view_directory_lock(base, directory))
+            except BaseException:
+                with suppress(OSError):
+                    if os.path.samestat(created, directory.stat(follow_symlinks=False)):
+                        directory.rmdir()
+                raise
         try:
             with (directory / "lease.json").open("x", encoding="ascii") as marker:
-                json.dump({"kind": _LEASE_TYPE, "task": hashlib.sha256(task_id.encode()).hexdigest(),
+                json.dump({"kind": kind, "task": hashlib.sha256(task_id.encode()).hexdigest(),
                            "expires_at": expires_at}, marker)
                 marker.flush()
                 os.fsync(marker.fileno())
             yield directory
         finally:
             if _owned_directory(base, directory):
-                shutil.rmtree(directory)
+                _remove_view_storage(directory, kind)
 
 
 def collect_document_views(state_dir: Path, *, now: float) -> int:
@@ -84,24 +133,33 @@ def collect_document_views(state_dir: Path, *, now: float) -> int:
         return 0
     removed = 0
     for directory in base.iterdir():
-        if not _SESSION_NAME.fullmatch(directory.name) or not _owned_directory(base, directory):
+        if _LEGACY_SESSION_NAME.fullmatch(directory.name):
+            kind = _LEGACY_LEASE
+        elif os.name == "posix" and _DIRECTORY_SESSION_NAME.fullmatch(directory.name):
+            kind = _DIRECTORY_LEASE
+        else:
             continue
+        marker = directory / "lease.json"
         try:
-            with task_lock(state_dir, f"document-view:{directory.name}"):
+            # A v2 directory is visible before creation locks it, but the lease is published only after the lock.
+            if not _owned_directory(base, directory) or marker.is_symlink() or not marker.is_file():
+                continue
+            lock = (task_lock(state_dir, f"document-view:{directory.name}") if kind == _LEGACY_LEASE
+                    else _view_directory_lock(base, directory))
+            with lock:
                 if not _owned_directory(base, directory):
                     continue
-                marker = directory / "lease.json"
                 if marker.is_symlink() or not marker.is_file():
                     continue
                 with marker.open("rb") as file:
                     lease = json.loads(file.read(512))
-                if (not isinstance(lease, dict) or lease.get("kind") != _LEASE_TYPE
+                if (not isinstance(lease, dict) or lease.get("kind") != kind
                         or not re.fullmatch(r"[0-9a-f]{64}", str(lease.get("task")))):
                     continue
                 expires = lease.get("expires_at")
                 if type(expires) not in {int, float} or not math.isfinite(expires) or expires > now:
                     continue
-                shutil.rmtree(directory)
+                _remove_view_storage(directory, kind)
                 removed += 1
         except (OSError, Timeout, ValueError):
             continue

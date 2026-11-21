@@ -1,3 +1,5 @@
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -12,6 +14,7 @@ import pytest
 from fastbot import document_view, document_viewer
 from fastbot.channels import LocalChannels
 from fastbot.desktop_view import DesktopDisplay
+from fastbot.engine import task_lock
 from fastbot.runtime_stores import SQLiteRuntimeStores
 from fastbot.runtime_gc import collect_runtime
 from fastbot.sandbox import LinuxSandbox
@@ -70,6 +73,118 @@ with _view_storage(Path(sys.argv[1]), 'ordinary-pdf', float(sys.argv[3])) as vie
         assert collect_runtime(state, now=expires_at + 1).document_views_removed == 1
         assert not abandoned.exists() and (live / "source.pdf").is_file()
     assert not live.exists() and (unrelated / "notes.txt").is_file()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="directory flock is POSIX-specific")
+def test_repeated_pdf_views_leave_no_per_view_locks(tmp_path):
+    state, _, _ = _queued_pdf(tmp_path)
+    with task_lock(state, "existing-task-lock"):
+        pass
+    before = set((state / "locks").iterdir())
+    for _ in range(32):
+        with document_view._view_storage(state, "ordinary-pdf", 5) as directory:
+            assert directory.name.startswith("view-")
+            (directory / "page-1.png").touch()
+    assert document_view.collect_document_views(state, now=10) == 0
+    assert not list((state / "document-views").iterdir())
+    assert set((state / "locks").iterdir()) == before
+
+
+def test_pdf_gc_keeps_two_active_views_and_can_recover_a_legacy_view(tmp_path):
+    state, _, _ = _queued_pdf(tmp_path)
+    base = state / "document-views"
+    base.mkdir(mode=0o700)
+    legacy = base / ("c" * 32)
+    with task_lock(state, f"document-view:{legacy.name}"):
+        legacy.mkdir(mode=0o700)
+        (legacy / "lease.json").write_text(json.dumps({
+            "kind": "fastbot-local-pdf-view/v1", "task": hashlib.sha256(b"ordinary-pdf").hexdigest(), "expires_at": 5,
+        }), encoding="ascii")
+        (legacy / "page-1.png").touch()
+        with document_view._view_storage(state, "ordinary-pdf", 5) as first:
+            with document_view._view_storage(state, "ordinary-pdf", 5) as second:
+                assert first != second
+                assert document_view.collect_document_views(state, now=10) == 0
+                assert {first, second, legacy} <= set(base.iterdir())
+            assert not second.exists() and first.exists() and legacy.exists()
+        assert not first.exists()
+    assert document_view.collect_document_views(state, now=10) == 1
+    assert not legacy.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="directory flock is POSIX-specific")
+def test_pdf_directory_lock_rejects_a_replaced_path(tmp_path, monkeypatch):
+    import fcntl
+
+    base = tmp_path.resolve()
+    directory = base / "view"
+    directory.mkdir(mode=0o700)
+    flock = fcntl.flock
+
+    def replace_before_lock(descriptor, flags):
+        directory.rename(base / "original")
+        directory.mkdir(mode=0o700)
+        flock(descriptor, flags)
+
+    monkeypatch.setattr(fcntl, "flock", replace_before_lock)
+    with pytest.raises(ValueError, match="changed while acquiring"):
+        with document_view._view_directory_lock(base, directory):
+            pytest.fail("the lock belongs to the original inode")
+    assert directory.is_dir()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="directory flock is POSIX-specific")
+@pytest.mark.parametrize("change", ["none", "nonempty", "replaced"])
+def test_pdf_open_lock_failure_only_removes_the_new_empty_directory(tmp_path, monkeypatch, change):
+    state = (tmp_path / "state").resolve()
+    error = OSError("synthetic flock failure")
+
+    def fail(base, directory):
+        if change == "nonempty":
+            (directory / "fixture.pdf").touch()
+        elif change == "replaced":
+            directory.rename(base / "original")
+            directory.mkdir(mode=0o700)
+        raise error
+
+    monkeypatch.setattr(document_view, "_view_directory_lock", fail)
+    with pytest.raises(OSError) as raised:
+        with document_view._view_storage(state, "ordinary-pdf", 5):
+            pytest.fail("the view should not start when its lock fails")
+    assert raised.value is error
+    base = state / "document-views"
+    candidates = list(base.glob("view-*"))
+    assert len(candidates) == (0 if change == "none" else 1)
+    if change == "nonempty":
+        assert (candidates[0] / "fixture.pdf").exists()
+    elif change == "replaced":
+        assert (base / "original").is_dir()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="directory lease is POSIX-specific")
+def test_pdf_partial_cleanup_keeps_the_lease_for_gc_retry(tmp_path, monkeypatch):
+    state, _, _ = _queued_pdf(tmp_path)
+    rmtree = document_view.shutil.rmtree
+
+    def blocked(path, *args, **kwargs):
+        if path == pages:
+            (pages / "partial.png").unlink(missing_ok=True)
+            raise PermissionError("synthetic removal failure")
+        return rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(document_view.shutil, "rmtree", blocked)
+        with pytest.raises(PermissionError, match="synthetic removal failure"):
+            with document_view._view_storage(state, "ordinary-pdf", 5) as directory:
+                pages = directory / "pages"
+                pages.mkdir()
+                (pages / "partial.png").touch()
+                (pages / "remaining.png").touch()
+        assert document_view.collect_document_views(state, now=10) == 0
+        assert (directory / "lease.json").exists()
+        assert not (pages / "partial.png").exists() and (pages / "remaining.png").exists()
+    assert document_view.collect_document_views(state, now=10) == 1
+    assert not directory.exists()
 
 
 def _native_pdf(monkeypatch):

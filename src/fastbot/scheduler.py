@@ -703,6 +703,12 @@ class TaskQueue:
             self._remember_control(conn, operation_id, operation, result)
             return result
 
+    def cancellation_receipt(self, task_id: str, *, operation_id: str, expected_version: int | None) -> Task | None:
+        """Read the exact completed cancellation without dispatching a new control."""
+        with self._db.connect() as conn:
+            replay = self._stored_control(conn, operation_id, _json(["cancel", task_id, expected_version]))
+        return Task(**replay) if replay is not None else None
+
     def cancel(
         self, task_id: str, *, operation_id: str | None = None, expected_version: int | None = None,
     ) -> Task:
