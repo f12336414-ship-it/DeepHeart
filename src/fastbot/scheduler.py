@@ -846,6 +846,19 @@ class TaskQueue:
             rows = conn.execute("SELECT * FROM tasks WHERE (? IS NULL OR status = ?) ORDER BY rowid", (status, status))
             return [_task(row) for row in rows]
 
+    def task_status(self, task_id: str) -> TaskStatus:
+        with self._db.connect() as conn:
+            row = conn.execute("SELECT status FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown task: {task_id!r}")
+        return row["status"]
+
+    def has_active_tasks(self) -> bool:
+        with self._db.connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM tasks WHERE status IN ('queued', 'running', 'paused') LIMIT 1",
+            ).fetchone() is not None
+
     def has_pending_publication(self, source_thread: str) -> bool:
         with self._db.connect() as conn:
             return conn.execute(

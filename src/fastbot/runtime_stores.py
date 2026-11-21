@@ -95,17 +95,27 @@ class SQLiteCheckpointProvider:
         return self._agents.is_file()
 
     def task_threads(self, *, after: str = "", limit: int | None = None) -> tuple[str, ...]:
+        return self._read_task_threads(
+            "SELECT DISTINCT thread_id FROM checkpoints WHERE checkpoint_ns = '' AND thread_id > ? ORDER BY thread_id LIMIT ?",
+            (after, -1 if limit is None else limit),
+        )
+
+    def last_task_thread(self) -> str | None:
+        """Bound a sweep to the greatest existing top-level thread ID."""
+        threads = self._read_task_threads(
+            "SELECT thread_id FROM checkpoints WHERE checkpoint_ns = '' AND thread_id > '' ORDER BY thread_id DESC LIMIT 1",
+            (),
+        )
+        return threads[0] if threads else None
+
+    def _read_task_threads(self, query: str, values: tuple[str | int, ...]) -> tuple[str, ...]:
         if not self.has_relay():
             return ()
         with closing(sqlite3.connect(self._relay.as_uri() + "?mode=ro", uri=True)) as database:
             table = database.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'checkpoints'").fetchone()
             if table is None:
                 return ()
-            rows = database.execute(
-                "SELECT DISTINCT thread_id FROM checkpoints WHERE checkpoint_ns = '' AND thread_id > ? ORDER BY thread_id LIMIT ?",
-                (after, -1 if limit is None else limit),
-            )
-            return tuple(row[0] for row in rows)
+            return tuple(row[0] for row in database.execute(query, values))
 
     def retain_terminal_relay_checkpoint(self, thread_id: str, checkpoint_id: str) -> bool:
         """Keep an unchanged, task-locked relay head when SqliteSaver cannot prune natively."""

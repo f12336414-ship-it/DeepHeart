@@ -5,6 +5,7 @@ import math
 import re
 import shutil
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,14 +18,15 @@ from .desktop_view import collect_desktop_runtime
 from .document_view import collect_document_views
 from .engine import RelayEngine, RuntimeTaskReferences, assistant_graph_thread, fork_graph_thread, private_state_directory, task_lock
 from .registry import BotUsage
-from .runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
+from .runtime_stores import CheckpointProvider, RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
 from .runner import coder_session_root, review_session_root
-from .scheduler import TaskQueue
+from .scheduler import TaskQueue, TaskStatus
 from .store import EffectStore
 from .worker import relay_thread
 
 
 _FINAL = {"completed", "failed", "cancelled"}
+_CHECKPOINT_PAGE_SIZE = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +159,49 @@ def _has_pending_publication(queue: TaskQueue | None, thread: str) -> bool:
                for task in queue.list_tasks())
 
 
+def _queue_status(queue: TaskQueue | None, task_id: str) -> TaskStatus | None:
+    if queue is None:
+        return None
+    lookup = getattr(queue, "task_status", None)
+    try:
+        if callable(lookup):
+            return lookup(task_id)
+        task = queue.get(task_id)
+        return task.status if task.task_id == task_id else None
+    except KeyError:
+        return None
+
+
+def _has_active_tasks(queue: TaskQueue | None) -> bool:
+    if queue is None:
+        return False
+    lookup = getattr(queue, "has_active_tasks", None)
+    if callable(lookup):
+        return lookup()
+    return any(task.status not in _FINAL for task in queue.list_tasks())
+
+
+def _checkpoint_threads(engine: RelayEngine, checkpoints: CheckpointProvider) -> Iterator[str]:
+    last_thread = getattr(checkpoints, "last_task_thread", None)
+    if not callable(last_thread):
+        yield from engine.runtime_checkpoint_threads()
+        return
+    horizon = last_thread()
+    if horizon is None:
+        return
+    after = ""
+    while page := engine.runtime_checkpoint_threads(after=after, limit=_CHECKPOINT_PAGE_SIZE):
+        for thread in page:
+            if thread > horizon:
+                return
+            yield thread
+            if thread == horizon:
+                return
+        if len(page) < _CHECKPOINT_PAGE_SIZE:
+            return
+        after = page[-1]
+
+
 def collect_runtime(
     state_dir: Path, *, retention_seconds: float = 30 * 86400, now: float | None = None,
     stores: RuntimeStoreProvider | None = None,
@@ -173,7 +218,13 @@ def collect_runtime(
     artifacts = provider.artifacts() if provider.has_artifacts() else None
     expired = provider.memory().collect_expired_grants(now=now) if provider.has_memory() else 0
     queue = provider.queue() if provider.has_queue() else None
-    tasks = {relay_thread(task.task_id): task for task in queue.list_tasks()} if queue else {}
+
+    def current_queue() -> TaskQueue | None:
+        nonlocal queue
+        if queue is None and provider.has_queue():
+            queue = provider.queue()
+        return queue
+
     removed = []
     checkouts = []
     withdrawn = 0
@@ -204,29 +255,30 @@ def collect_runtime(
                     collected += artifacts.resolve_intake(thread, lock_id, keep=committed, older_than=cutoff)
             except Timeout:
                 continue
-    threads = engine.runtime_checkpoint_threads()
     reserved = set()
     extensions = RuntimeStoreExtensions(state_dir, provider)
     if extensions.has_optimization():
         reserved.update(extensions.optimization().protected_roles())
-    if any(task.status not in _FINAL for task in tasks.values()):
+    if registry is not None and _has_active_tasks(current_queue()):
         reserved.update(("coder", "reviewer"))
-    for thread in threads:
-        task = tasks.get(thread)
+    for thread in _checkpoint_threads(engine, provider.checkpoints):
+        task_id = thread.removeprefix("queue:") if thread.startswith("queue:") else None
+        status = _queue_status(current_queue(), task_id) if task_id is not None else None
         refs = engine.runtime_task(thread)
         if refs is None:
             continue
-        if refs.resumable or (task is not None and task.status not in _FINAL):
+        if refs.resumable or (status is not None and status not in _FINAL):
             reserved.update(refs.roles)
             continue
-        if thread.startswith("queue:") and task is None:
+        if task_id is not None and status is None:
             continue
         try:
             with task_lock(state_dir, thread):
-                if task is not None and queue.get(task.task_id).status not in _FINAL:
+                live_queue = current_queue()
+                if task_id is not None and _queue_status(live_queue, task_id) not in _FINAL:
                     reserved.update(refs.roles)
                     continue
-                if _has_pending_publication(queue, thread):
+                if _has_pending_publication(live_queue, thread):
                     reserved.update(refs.roles)
                     continue
                 latest = engine.runtime_task(thread)
@@ -236,7 +288,7 @@ def collect_runtime(
                 target = latest.workspace
                 if target is not None and (not target.name.startswith("relay-") or not _owned_dir(state_dir / "workspaces", target)):
                     continue
-                report_id = task.task_id if task is not None else thread
+                report_id = task_id if task_id is not None else thread
                 terminal_expired = latest.checkpoint_at is not None and latest.checkpoint_at <= cutoff
                 if terminal_expired and target is not None:
                     coding_sessions += _collect_coding_sessions(state_dir, thread, target)
@@ -269,15 +321,14 @@ def collect_runtime(
                     relay_histories += engine.prune_terminal_history(latest)
         except Timeout:
             reserved.update(refs.roles)
-    cooled = registry.cool_unreserved(now=now, reserved_bot_ids=reserved) if registry is not None else []
+    cooled = []
+    if registry is not None:
+        if not {"coder", "reviewer"} <= reserved and _has_active_tasks(current_queue()):
+            reserved.update(("coder", "reviewer"))
+        cooled = registry.cool_unreserved(now=now, reserved_bot_ids=reserved)
 
     def browser_owner_terminal(task_id: str) -> bool:
-        if queue is None:
-            return False
-        try:
-            return queue.get(task_id).status in _FINAL
-        except KeyError:
-            return False
+        return _queue_status(current_queue(), task_id) in _FINAL
 
     browser_profiles, browser_artifacts = collect_browser_runtime(
         state_dir, older_than=cutoff, queue_terminal=browser_owner_terminal,

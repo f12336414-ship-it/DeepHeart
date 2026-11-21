@@ -3,6 +3,8 @@ import sqlite3
 import subprocess
 import sys
 import time
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,7 +14,10 @@ from fastbot.engine import RelayEngine, RelayError, assistant_graph_thread, task
 from fastbot.registry import BotCard, BotRegistry
 from fastbot.risk_policy import publication_approval
 from fastbot.runner import coder_session_root, review_session_root
+from fastbot import runtime_gc
 from fastbot.runtime_gc import collect_runtime
+from fastbot.runtime_stores import SQLiteCheckpointProvider, SQLiteRuntimeStores
+from fastbot.scheduler import TaskQueue
 from fastbot.store import ArtifactStore, EffectStore, IndeterminateEffect
 from fastbot.worker import CodingWorker, queue_for, relay_thread, submit_publication_approval
 from test_assistance import _Scripted, call
@@ -161,6 +166,123 @@ def test_cooling_uses_direct_and_queued_role_references_without_freezing_others(
     assert [(bot.bot_id, bot.cooling) for bot in collected.bot_states_changed] == [("unrelated", "archived")]
     assert registry.get("direct-role").status == "active"
     assert registry.get("queued-role").status == "active"
+
+
+def test_gc_without_relay_checkpoints_does_not_decode_historical_queue_rows(tmp_path, monkeypatch):
+    state = tmp_path / "runtime"
+    queue = queue_for(state)
+    for index in range(24):
+        prior = queue.submit({"request": "A historical fixture"}, task_id=f"finished-{index}")
+        lease = queue.claim("fixture")
+        assert lease.task.task_id == prior.task_id
+        queue.finish(lease, {"report": "ordinary fixture " * 128})
+    queue.submit({"kind": "reflection"}, task_id="maintenance")
+    registry = BotRegistry(state / "relay.sqlite")
+    for role in ("coder", "reviewer", "unrelated"):
+        registry.register(BotCard(role, role, "fixture", "prompt"))
+    before = (queue.events(), queue.get("finished-23"))
+    assert not (state / "checkpoints.sqlite").exists()
+
+    def reject_decode(*_args, **_kwargs):
+        pytest.fail("GC attempted to decode queue payloads without a relay checkpoint")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TaskQueue, "list_tasks", reject_decode)
+        patch.setattr(TaskQueue, "get", reject_decode)
+        collected = collect_runtime(state, now=registry.usage("unrelated").last_used + 31 * 86400)
+    assert [(bot.bot_id, bot.cooling) for bot in collected.bot_states_changed] == [("unrelated", "archived")]
+    assert all(registry.get(role).status == "active" for role in ("coder", "reviewer"))
+    assert (queue.events(), queue.get("finished-23")) == before
+
+
+@pytest.mark.parametrize("insert_late", [False, True])
+def test_gc_processes_bounded_checkpoint_pages_and_keeps_orphan_threads(tmp_path, monkeypatch, insert_late):
+    state = tmp_path / "runtime"
+    pages = []
+
+    class PagingCheckpoints(SQLiteCheckpointProvider):
+        def task_threads(self, *, after="", limit=None):
+            assert limit == 2
+            if after == "bravo":
+                with self.relay() as saver:
+                    assert saver.get_tuple({"configurable": {"thread_id": "alpha"}}).parent_config is None
+                if insert_late:
+                    with engine._graph() as graph:
+                        config = {"configurable": {"thread_id": "zz-late"}}
+                        for _ in range(2):
+                            graph.update_state(config, {"outcome": "failed"}, as_node="run_bot")
+            result = super().task_threads(after=after, limit=limit)
+            pages.append((after, result))
+            return result
+
+    monkeypatch.setattr(runtime_gc, "_CHECKPOINT_PAGE_SIZE", 2, raising=False)
+    stores = SQLiteRuntimeStores(state, checkpoints=PagingCheckpoints(state))
+    queue = stores.queue()
+    completed = queue.submit({"request": "Preserve the queue receipt"}, task_id="finished")
+    queue.finish(queue.claim("fixture"), {"result": "ordinary fixture"})
+    before = (queue.events(), queue.get(completed.task_id))
+    engine = RelayEngine(state, stores=stores)
+    threads = ("alpha", "bravo", relay_thread(completed.task_id), "queue:orphan", "zulu")
+    with engine._graph() as graph:
+        for thread in threads:
+            config = {"configurable": {"thread_id": thread}}
+            graph.update_state(config, {"outcome": "failed"}, as_node="run_bot")
+            graph.update_state(config, {"outcome": "failed"}, as_node="run_bot")
+    cutoff = max(engine.runtime_task(thread).checkpoint_at for thread in threads) + 3600
+    receipt = collect_runtime(state, retention_seconds=0, now=cutoff, stores=stores)
+    tail = ("zulu", "zz-late") if insert_late else ("zulu",)
+    assert pages == [("", threads[:2]), ("bravo", threads[2:4]), ("queue:orphan", tail)]
+    assert receipt.relay_histories_pruned == 4
+    with stores.checkpoints.relay() as saver:
+        assert saver.get_tuple({"configurable": {"thread_id": "queue:orphan"}}).parent_config is not None
+        if insert_late:
+            assert saver.get_tuple({"configurable": {"thread_id": "zz-late"}}).parent_config is not None
+    assert (queue.events(), queue.get(completed.task_id)) == before
+
+
+def test_gc_rechecks_legacy_queue_owner_before_pruning(tmp_path):
+    state = tmp_path / "runtime"
+    queue = queue_for(state)
+    task = queue.submit({}, task_id="changed")
+    queue.finish(queue.claim("fixture"), {"result": "ordinary fixture"})
+    registry = BotRegistry(state / "relay.sqlite")
+    registry.register(BotCard("changed-role", "Fixture role", "fixture", "prompt"))
+    lookups = []
+
+    class LegacyQueue:
+        def list_tasks(self):
+            return queue.list_tasks()
+
+        def get(self, task_id):
+            lookups.append(task_id)
+            task = queue.get(task_id)
+            return task if len(lookups) == 1 else replace(task, status="paused")
+
+    class ExternalStores(SQLiteRuntimeStores):
+        def queue(self):
+            return LegacyQueue()
+
+    checkpoint_store = SQLiteCheckpointProvider(state)
+
+    def legacy_threads(*, after="", limit=None):
+        assert after == "" and limit is None
+        return checkpoint_store.task_threads()
+
+    checkpoints = SimpleNamespace(
+        relay=checkpoint_store.relay, agents=checkpoint_store.agents,
+        has_relay=checkpoint_store.has_relay, task_threads=legacy_threads,
+    )
+    stores = ExternalStores(state, checkpoints=checkpoints)
+    engine = RelayEngine(state, stores=stores)
+    config = {"configurable": {"thread_id": relay_thread(task.task_id)}}
+    with engine._graph() as graph:
+        for _ in range(2):
+            graph.update_state(config, {"outcome": "failed", "current_role": "changed-role"}, as_node="run_bot")
+    receipt = collect_runtime(state, retention_seconds=0, now=registry.usage("changed-role").last_used + 31 * 86400,
+                              stores=stores)
+    assert lookups == [task.task_id, task.task_id]
+    assert receipt.relay_histories_pruned == 0
+    assert registry.get("changed-role").status == "active"
 
 
 def test_invalid_attachment_does_not_leave_a_partial_intake(tmp_path):
