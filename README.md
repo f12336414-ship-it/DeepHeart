@@ -25,6 +25,8 @@ export FASTBOT_MODEL_API_KEY
 
 可用 `FASTBOT_CODER_MODEL` 和 `FASTBOT_REVIEWER_MODEL` 分别选择模型。兼容服务须支持 Responses API。适配器在宿主控制进程持有 API 密钥，并在隔离环境内只开放经过限制的模型接口。
 
+要让 Claude Code 同时负责编码与审核，可在 worker 环境设置 `FASTBOT_CODER_TOOL=claude` 和 `FASTBOT_REVIEWER_TOOL=claude`。另设 `FASTBOT_CLAUDE_RESTRICTED=1` 即可使用原生文件工具模式（实测版本 2.1.318）。编码角色可编辑 `/workspace`，审核角色只读，两个角色都可读取 `/inputs`。此模式停用 Claude 的 Shell 和记忆 MCP 工具，由 FastBot 独立执行任务的测试命令。省略开关或设为 `0` 使用默认模式。[Claude Code CLI 参考](https://code.claude.com/docs/en/cli-reference)
+
 提交时锁定仓库的已提交 HEAD。将测试命令及其参数放在最后，命令在候选目录中执行。
 使用同一任务或批次 ID 复投相同显式输入时，继续使用首次提交的 Git 基线和文件快照。改变请求、文件路径、测试命令或授权目标时使用新 ID。
 

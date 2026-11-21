@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -18,12 +19,14 @@ from fastbot.runner import (
     ToolExecutionError,
     ToolRunner,
     _codex_result,
+    _claude_command,
     _claude_request,
     _Endpoint,
     _gemini_request,
     _model_capability,
+    coder_session_root,
 )
-from fastbot.sandbox import LinuxSandbox, SandboxLimits
+from fastbot.sandbox import LinuxSandbox, ProcessResult, SandboxLimits
 
 
 def test_codex_events_require_an_explicit_successful_turn():
@@ -39,6 +42,84 @@ def test_codex_events_require_an_explicit_successful_turn():
     with pytest.raises(ToolExecutionError, match="failed turn"):
         _codex_result(lines + '\n{"type":"turn.failed"}')
     assert _codex_result(lines + '\n{"type":"turn.completed"}') == ("implemented", thread)
+
+
+def test_restricted_claude_file_tools_and_session_binding(tmp_path, monkeypatch):
+    monkeypatch.setenv("FASTBOT_CLAUDE_RESTRICTED", "1")
+    sandbox = LinuxSandbox()
+    state = tmp_path / "state"
+    state.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    rules = tmp_path / "rules.md"
+    rules.write_text("Check the candidate against its inputs.", encoding="utf-8")
+    runner = ToolRunner(state, sandbox, Path("unused"), "fixture", "fixture",
+                        coder_tool="claude", reviewer_tool="claude")
+    monkeypatch.setattr(runner, "preflight", lambda: None)
+    monkeypatch.setattr(runner, "_prepare_state", lambda: state)
+    monkeypatch.setattr(_Endpoint, "from_environment", lambda _: None)
+    monkeypatch.setattr("fastbot.runner._model_capability",
+                        lambda *_: nullcontext((tmp_path / "model.sock", tmp_path)))
+    session_id = "019dd34a-7d50-7a71-ac49-2de2871a88a1"
+    calls = []
+
+    def sandbox_run(command, worktree, **mounts):
+        assert worktree == workspace
+        calls.append((command[command.index("/opt/fastbot/claude"):], mounts))
+        summary = "Fixed." if mounts["writable"] else '{"decision":"approve","summary":"Reviewed."}'
+        return ProcessResult(0, json.dumps({
+            "type": "result", "subtype": "success", "is_error": False, "result": summary, "session_id": session_id,
+        }))
+
+    monkeypatch.setattr(sandbox, "run", sandbox_run)
+    initial = runner.code("first", workspace, inputs)
+    resumed = runner.code("second", workspace, inputs, session_id=initial.session_id)
+    memory = (MemoryStore(tmp_path / "memory.sqlite"), MemoryPrincipal("fixture-task", "reviewer", "fixture-space"))
+    reviewed = runner.review("review", workspace, inputs, rules=rules, memory=memory)
+
+    assert resumed.session_id == initial.session_id == session_id
+    assert reviewed.decision == "approve"
+    assert "--resume" not in calls[0][0]
+    resume, resume_mounts = calls[1]
+    assert resume[resume.index("--resume") + 1] == session_id
+    assert resume_mounts["session"] == coder_session_root(state, workspace, "claude") / session_id
+    assert "--no-session-persistence" not in resume
+    review, review_mounts = calls[2]
+    assert "--resume" not in review
+    assert "--no-session-persistence" in review
+    assert review[review.index("--append-system-prompt-file") + 1] == "/run/fastbot-rules.md"
+    assert review_mounts["rules"] == rules
+    for (command, mounts), writable in zip(calls, (True, True, False), strict=True):
+        assert "--restricted" in command
+        assert command[command.index("--tools") + 1] == ("Read,Edit,Write,Glob,Grep" if writable else "Read,Glob,Grep")
+        assert command[command.index("--permission-mode") + 1] == ("acceptEdits" if writable else "dontAsk")
+        assert command[command.index("--add-dir") + 1] == "/inputs"
+        assert command[command.index("--disallowedTools") + 1] == "mcp__*"
+        assert "--mcp-config" not in command
+        assert mounts["inputs"] == inputs
+        assert mounts["writable"] is writable
+        assert mounts["memory"] is None
+
+
+@pytest.mark.parametrize("flag", [None, "0", "", "true"])
+def test_claude_restricted_setting_defaults_and_rejects_invalid_values(tmp_path, monkeypatch, flag):
+    monkeypatch.setenv("FASTBOT_REVIEWER_TOOL", "claude")
+    if flag is None:
+        monkeypatch.delenv("FASTBOT_CLAUDE_RESTRICTED", raising=False)
+    else:
+        monkeypatch.setenv("FASTBOT_CLAUDE_RESTRICTED", flag)
+    if flag not in {None, "0"}:
+        with pytest.raises(ToolBlockedError, match="FASTBOT_CLAUDE_RESTRICTED must be 0 or 1"):
+            ToolRunner.from_environment(tmp_path)
+        return
+    runner = ToolRunner.from_environment(tmp_path)
+    command = _claude_command("fixture", None, False, rules=False, memory=True, restricted=runner._claude_restricted)
+    assert "--restricted" not in command
+    assert command[command.index("--tools") + 1] == "Bash,Edit,Write,Read,Glob,Grep"
+    assert command[command.index("--permission-mode") + 1] == "bypassPermissions"
+    assert "fastbot_memory" in command[command.index("--mcp-config") + 1]
 
 
 def test_additional_model_protocols_deny_hosted_tool_and_file_capabilities():

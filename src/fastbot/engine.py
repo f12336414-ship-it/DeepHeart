@@ -772,10 +772,10 @@ class RelayEngine:
                 except ToolBlockedError as exc:
                     raise EffectNotStarted(str(exc)) from exc
                 workspace = Workspace(work_root, state["base_commit"])
-                prompt = card.system_prompt + "\n\n" + prompt
                 if role == "coder":
-                    return self._code(state, workspace, inputs, prompt, runner, rules, memory, card)
-                return self._review(state, workspace, inputs, prompt, runner, rules, memory, card)
+                    return self._code(state, workspace, inputs, card.system_prompt + "\n\n" + prompt,
+                                      runner, rules, memory, card)
+                return self._review(state, workspace, inputs, brief, runner, rules, memory, card)
         except ArtifactLimit as exc:
             return self._route(state, None, "resource_limit", str(exc), [], final_status="failed")
         except DocumentError as exc:
@@ -1136,7 +1136,7 @@ class RelayEngine:
         )
 
     def _review(
-        self, state: RelayState, workspace: Workspace, inputs: Path, prompt: str, runner: ToolRunner,
+        self, state: RelayState, workspace: Workspace, inputs: Path, brief: dict[str, str | RelayBaton], runner: ToolRunner,
         rules: Path | None, memory: tuple[MemoryStore, MemoryPrincipal] | None, card: BotCard,
     ) -> _Route:
         candidate = state["candidate"]
@@ -1148,10 +1148,26 @@ class RelayEngine:
                 state["baton"]["artifact_ids"],
             )
         task_id = state["task_id"]
+        prefix = card.system_prompt + "\n\n"
+        prompt = prefix + json.dumps(brief, ensure_ascii=False)
 
         def review_code(_operation_id):
+            handed_off = set(state["baton"]["artifact_ids"])
+            evidence_paths: dict[str, str | int] = {}
+            for key, artifact_id, filename in (
+                ("candidate_patch", candidate.get("patch_id"), "candidate.patch"),
+                ("test_result", candidate.get("test_report_id"), "test-result.json"),
+            ):
+                if artifact_id and artifact_id in handed_off and (inputs / artifact_id / filename).is_file():
+                    evidence_paths[key] = f"/inputs/{artifact_id}/{filename}"
+            if "test_result" in evidence_paths:
+                evidence_paths["test_returncode"] = candidate["test_returncode"]
+            # The receipt already binds the handed-off IDs. Add mount paths only when dispatching
+            # so tasks with receipts written before the brief change can still reconcile.
+            review_prompt = (prefix + json.dumps({**brief, "review_evidence": evidence_paths}, ensure_ascii=False)
+                             if evidence_paths else prompt)
             with workspace.checkout(candidate["tree"]) as checkout:
-                review = self._call(runner.review, prompt, checkout, inputs=inputs, rules=rules, memory=memory,
+                review = self._call(runner.review, review_prompt, checkout, inputs=inputs, rules=rules, memory=memory,
                                     **self._routing(state, "review", card))
             if review.decision not in {"approve", "reject"}:
                 raise RelayError("The reviewer returned an invalid decision")

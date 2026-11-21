@@ -3,6 +3,7 @@ import signal
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import PurePosixPath
 from threading import Event
 
 import pytest
@@ -62,8 +63,14 @@ class FixtureRunner:
         self.reviews.append(value)
         assert not (worktree / ".git").exists()
         assert "coder-session" not in prompt
-        assert f"+{value}" in next(inputs.rglob("candidate.patch")).read_text(encoding="utf-8")
-        assert json.loads(next(inputs.rglob("test-result.json")).read_text())["exit_code"] == int(value != "2")
+        brief = json.loads(prompt.rsplit("\n\n", 1)[1])
+        evidence = brief["review_evidence"]
+        patch, test_report = (PurePosixPath(evidence[key]).relative_to("/inputs")
+                              for key in ("candidate_patch", "test_result"))
+        assert patch == PurePosixPath(brief["handoff"]["artifact_ids"][0], "candidate.patch")
+        assert test_report == PurePosixPath(brief["handoff"]["artifact_ids"][1], "test-result.json")
+        assert f"+{value}" in (inputs / patch).read_text(encoding="utf-8")
+        assert json.loads((inputs / test_report).read_text())["exit_code"] == evidence["test_returncode"] == int(value != "2")
         if self.approve_bad_candidate or value == "2":
             return ReviewResult(decision="approve", summary="Looks correct", session_id=None)
         return ReviewResult(decision="reject", summary="Please repair the wrong value", session_id=None)
@@ -114,6 +121,29 @@ def test_review_approval_cannot_override_failing_tests(tmp_path, repo):
     assert report["status"] == "failed"
     assert report["trace"][-1]["outcome"] == "tests_failed"
     assert report["approved_patch_id"] is None
+
+
+def test_resume_reuses_review_receipt_without_evidence_paths(tmp_path, repo):
+    task_id = "legacy-review"
+    runner = FixtureRunner()
+    engine = RelayEngine(tmp_path / "state", lambda: runner)
+    first = engine.start(repo, "Check the answer", [sys.executable, "-c", "pass"], task_id=task_id, hops=1)
+    assert first["next_role"] == "reviewer"
+    with engine._graph() as graph:
+        state = graph.get_state({"configurable": {"thread_id": task_id}}).values
+    brief = {"user_request": state["user_request"], "handoff": state["baton"]}
+    card = engine._registry.get("reviewer", task_id=task_id)
+    legacy_prompt = card.system_prompt + "\n\n" + json.dumps(brief, ensure_ascii=False)
+    tree = state["candidate"]["tree"]
+    report = {"tree": tree, "decision": "approve", "summary": "Recorded by the previous worker"}
+    artifact_id = engine._artifacts.put(task_id, "review-result.json", json.dumps(report))
+    engine._effects.execute(engine._operation_id(state, "review"), {"tree": tree, "prompt": legacy_prompt},
+                            lambda _: {**report, "artifact_id": artifact_id})
+
+    completed = engine.resume(task_id)
+    assert completed["status"] == "succeeded"
+    assert not runner.reviews
+    assert completed["trace"][-1]["summary"] == report["summary"]
 
 
 def test_unknown_external_result_never_replays_coder(tmp_path, repo):

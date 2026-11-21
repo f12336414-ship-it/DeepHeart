@@ -301,6 +301,7 @@ class _ModelServer(socketserver.TCPServer):
         self.alternatives = alternatives
         self.deadline = time.monotonic() + timeout
         self.remaining_requests = _MAX_MODEL_CALLS
+        self.upstream_rate_limited = False
         self.connect_timeout = connect_timeout
         self.first_byte_timeout = first_byte_timeout
         self.idle_timeout = idle_timeout
@@ -357,8 +358,14 @@ class _ModelHandler(BaseHTTPRequestHandler):
             self.send_error(409, "model request has an unresolved outcome and cannot be sent again")
             return
         remaining = self.server.deadline - time.monotonic()
-        if self.server.revoked.is_set() or self.server.remaining_requests <= 0 or remaining <= 0:
+        if self.server.revoked.is_set() or self.server.upstream_rate_limited or remaining <= 0:
             self.send_error(429, "model capability exhausted")
+            return
+        if self.server.remaining_requests <= 0:
+            if endpoint.protocol == "claude" and self.server.receipts is None:
+                self.send_error(403, "model capability request limit exhausted")
+            else:
+                self.send_error(429, "model capability exhausted")
             return
         self.server.remaining_requests -= 1
         if self.server.receipts is None:
@@ -513,7 +520,10 @@ class _ModelHandler(BaseHTTPRequestHandler):
                     raise IndeterminateEffect("model gateway reported an unresolved request")
                 if status == 429 and spend is not None:
                     if receipt is None:
-                        self.server.remaining_requests = 0
+                        if endpoint.protocol == "claude":
+                            self.server.upstream_rate_limited = True
+                        else:
+                            self.server.remaining_requests = 0
                     spend.router.budget.release(reservation.id)
                     spend.router.note_rate_limit(spend.spec.id)
                 if status == 429 and receipt is not None:
@@ -666,6 +676,12 @@ class ToolRunner:
         self.executables = {"codex": codex, "claude": claude, "agy": agy}
         self.coder_tool = coder_tool
         self.reviewer_tool = reviewer_tool
+        self._claude_restricted = False
+        if "claude" in (coder_tool, reviewer_tool):
+            restricted = os.getenv("FASTBOT_CLAUDE_RESTRICTED", "0")
+            if restricted not in {"0", "1"}:
+                raise ToolBlockedError("FASTBOT_CLAUDE_RESTRICTED must be 0 or 1")
+            self._claude_restricted = restricted == "1"
         self.coder_model = coder_model
         self.reviewer_model = reviewer_model
         self.agent_timeout = agent_timeout
@@ -801,6 +817,7 @@ class ToolRunner:
         memory: tuple[MemoryStore, MemoryPrincipal] | None = None, routing: ModelRequest | None = None,
     ) -> tuple[str, str]:
         name = self.reviewer_tool if review else self.coder_tool
+        claude_restricted = name == "claude" and self._claude_restricted
         endpoint = _Endpoint.from_environment(name)
         spend = None
         if routing is not None:
@@ -822,7 +839,7 @@ class ToolRunner:
             if review and name in {"codex", "agy"}:
                 schema = directory / "review.json"
                 schema.write_text(json.dumps(_REVIEW_SCHEMA), encoding="utf-8")
-            if memory:
+            if memory and not claude_restricted:
                 from .memory_mcp import memory_stdio_socket
 
                 transport = memory_stdio_socket(*memory, directory, timeout=self.agent_timeout)
@@ -834,7 +851,8 @@ class ToolRunner:
                 if name == "codex":
                     agent_command = self._codex_command(model, session_id, review, memory=memory_enabled)
                 elif name == "claude":
-                    agent_command = _claude_command(model, session_id, review, rules=rules is not None, memory=memory_enabled)
+                    agent_command = _claude_command(model, session_id, review, rules=rules is not None,
+                                                    memory=memory_enabled, restricted=claude_restricted)
                 else:
                     agent_command, prompt = _agy_command(model, session_id, review, prompt, rules=rules)
                     if memory_enabled:
@@ -906,17 +924,25 @@ def _agent_name(value: str) -> _AgentName:
             raise ToolBlockedError("external tool must be codex, claude or agy")
 
 
-def _claude_command(model: str, session_id: str | None, review: bool, *, rules: bool, memory: bool) -> list[str]:
-    tools = "Read,Glob,Grep" if review else "Bash,Edit,Write,Read,Glob,Grep"
-    command = ["/opt/fastbot/claude", "--print", "--bare", "--output-format", "json", "--model", model,
-               "--tools", tools, "--permission-mode", "bypassPermissions", "--strict-mcp-config", "--no-chrome"]
+def _claude_command(
+    model: str, session_id: str | None, review: bool, *, rules: bool, memory: bool, restricted: bool = False,
+) -> list[str]:
+    command = ["/opt/fastbot/claude", "--print", "--bare", "--output-format", "json", "--model", model]
+    if restricted:
+        tools = "Read,Glob,Grep" if review else "Read,Edit,Write,Glob,Grep"
+        command.extend(("--restricted", "--tools", tools, "--permission-mode", "dontAsk" if review else "acceptEdits",
+                        "--add-dir", "/inputs", "--disallowedTools", "mcp__*", "--disable-slash-commands"))
+    else:
+        tools = "Read,Glob,Grep" if review else "Bash,Edit,Write,Read,Glob,Grep"
+        command.extend(("--tools", tools, "--permission-mode", "bypassPermissions"))
+    command.extend(("--strict-mcp-config", "--no-chrome"))
     if session_id:
         command.extend(("--resume", session_id))
     if review:
         command.append("--no-session-persistence")
     if rules:
         command.extend(("--append-system-prompt-file", "/run/fastbot-rules.md", "--system-prompt-snapshot", "off"))
-    if memory:
+    if memory and not restricted:
         command.extend(("--mcp-config", json.dumps({"mcpServers": {"fastbot_memory": _MCP_COMMAND}})))
     return command
 

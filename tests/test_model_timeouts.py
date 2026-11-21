@@ -253,6 +253,33 @@ unix_gateway = pytest.mark.skipif(os.name != "posix", reason="Runner model capab
 
 
 @unix_gateway
+@pytest.mark.parametrize(("upstream_status", "next_status"), [(200, 403), (429, 429)])
+def test_claude_gateway_stops_forwarding_after_call_limit_or_upstream_rate_limit(
+    tmp_path, monkeypatch, provider, upstream_status, next_status,
+):
+    provider.mode = upstream_status if upstream_status != 200 else "ok"
+    # Keep quota available after an upstream 429 so the blocked retry tests the
+    # rate-limit path separately from exhausting the per-turn call count.
+    monkeypatch.setattr("fastbot.runner._MAX_MODEL_CALLS", 2 if upstream_status == 429 else 1)
+    router, _ = _routing(tmp_path, "claude")
+    spend = router.prepare(ModelRequest("quota-check", "reviewer"), protocol="claude")
+    endpoint = _Endpoint(urlsplit(provider.url.removesuffix("/v1")), "local-only", "claude")
+    body = json.dumps({"model": spend.spec.name, "messages": [{"role": "user", "content": "local fixture"}],
+                       "max_tokens": 20})
+    with _model_capability(endpoint, spend.spec.name, 5, spend=spend) as (address, _):
+        for expected in (upstream_status, next_status):
+            client = _UnixClient(address)
+            try:
+                client.request("POST", "/v1/messages", body)
+                response = client.getresponse()
+                assert response.status == expected
+                response.read()
+            finally:
+                client.close()
+        assert provider.calls == ["primary"]
+
+
+@unix_gateway
 @pytest.mark.parametrize("mode", ["first-byte", "idle", 504])
 def test_recorded_gateway_keeps_timeout_receipt_and_never_sends_to_fallback(tmp_path, monkeypatch, provider, mode):
     provider.mode = mode
