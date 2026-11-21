@@ -363,7 +363,7 @@ def main(
                 status = attended.serve_handoff(
                     state_dir, provider, args.task_id, args.pause_version, args.timeout,
                     lambda value: print(json.dumps(value), flush=True),
-                    browser_executable=attended.browser_path(args.browser_executable) if args.open else None,
+                    browser_executable=browser.browser_path(args.browser_executable) if args.open else None,
                 )
                 _print({"task_id": args.task_id, "status": status})
                 return int(status not in {"handed_back", "login_confirmed", "chat_confirmed"})

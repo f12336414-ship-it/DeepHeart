@@ -12,6 +12,7 @@ import shutil
 import socket
 import socketserver
 import ssl
+import subprocess
 import tempfile
 import threading
 import time
@@ -20,6 +21,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler
+from importlib.resources import as_file, files
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -68,6 +70,42 @@ def playwright_package(directory: Path) -> Path:
     if json.loads(metadata.read_text(encoding="utf-8")).get("name") != "playwright-core":
         raise ToolBlockedError("FASTBOT_PLAYWRIGHT_DIR must identify the official playwright-core package")
     return directory
+
+
+def browser_path(executable: Path | None) -> Path:
+    if executable is None:
+        configured = os.getenv("FASTBOT_ATTENDED_BROWSER") or shutil.which("chromium")
+        if not configured:
+            raise ValueError("Pass the Chrome for Testing or Chromium executable using --browser-executable")
+        executable = Path(configured)
+    executable = executable.resolve(strict=True)
+    if not executable.is_file():
+        raise ValueError("--browser-executable must identify a Chrome for Testing or Chromium executable")
+    return executable
+
+
+def search_csdn(query: str, executable: Path | None) -> dict:
+    query = query.strip()
+    if not 1 <= len(query) <= 256 or any(ord(character) < 32 for character in query):
+        raise ValueError("Use a single CSDN search query of 1–256 characters")
+    node = shutil.which("node")
+    if node is None:
+        raise ValueError("CSDN search requires Node.js on PATH")
+    package = playwright_package(Path(os.getenv("FASTBOT_PLAYWRIGHT_DIR", "/opt/fastbot/playwright-core")))
+    config = _json({"query": query, "browser": str(browser_path(executable)), "driver": str(package)})
+    try:
+        with as_file(files("fastbot").joinpath("csdn_search.cjs")) as script:
+            completed = subprocess.run([node, str(script)], input=config, capture_output=True, encoding="utf-8",
+                                       timeout=40, check=False)
+    except subprocess.TimeoutExpired:
+        return {"status": "expired", "query": query, "error": "CSDN search timed out"}
+    try:
+        result = json.loads(completed.stdout)
+    except ValueError:
+        raise ToolExecutionError("Playwright did not return a CSDN search result") from None
+    if completed.returncode != 0 or not isinstance(result, dict) or result.get("query") != query:
+        raise ToolExecutionError("Playwright did not return a CSDN search result")
+    return result
 
 
 def authentication_needed(snapshot: dict) -> bool:
@@ -731,6 +769,9 @@ class BrowserService:
 
 def configure(parser: argparse.ArgumentParser) -> None:
     commands = parser.add_subparsers(dest="web_command", required=True)
+    csdn = commands.add_parser("search-csdn", help="search public CSDN articles and read back a result title")
+    csdn.add_argument("query")
+    csdn.add_argument("--browser-executable", type=Path, help="Chrome for Testing or Chromium executable")
     start = commands.add_parser("start", help="research one authorized origin")
     start.add_argument("url")
     start.add_argument("--allow-loopback", action="store_true", help="allow this exact HTTP loopback origin for a local fixture")
@@ -788,6 +829,10 @@ def _fields(values: list[str]) -> dict[str, str]:
 
 
 def run(args: argparse.Namespace, state_dir: Path) -> int:
+    if args.web_command == "search-csdn":
+        result = search_csdn(args.query, args.browser_executable)
+        print(json.dumps(result), flush=True)
+        return int(result["status"] != "completed")
     service = BrowserService.from_environment(state_dir)
     if args.web_command == "view":
         from .live_view import BrowserLiveView, serve_local_view

@@ -1,6 +1,20 @@
 # FastBot 实施验收记录
 
-## DeepSeek 自动收发与临时技能恢复
+## CSDN 文章搜索
+
+2026-11-21，在 Windows 通过 `fastbot web search-csdn "Playwright 自动化测试"` 启动无头 Chrome。FastBot 在 CSDN 官方搜索框中输入关键词并提交，从返回的结果页读到[Playwright自动化测试：对话框处理与元素定位实战](https://blog.csdn.net/qq_61701511/article/details/163730915)。详情页访问受限，CLI 将标题来源标记为 `search_result`，将详情页状态标记为 `blocked`。此次搜索无需登录。
+
+## DeepSeek 聊天改用 Playwright
+
+Windows 真人测试中，第一版 Playwright 驱动进入聊天页后一直等待，任务没有取得发送许可。对照 DeepSeek 公开前端组件后确认，`name="user query"` 用于编辑历史消息。主输入框使用 `name="search"`，中文占位文字末尾还有空格。该次任务随后取消，队列未记录发送尝试。
+
+修订版通过 Playwright 的文本框角色和官方中英文占位文字定位主输入框，等待时输出具体原因。在 Windows 的独立无头 Chrome 156 中，以相同的中文占位文字和 `name="search"` 建立本地测试页，页面收到一次表单提交，浏览器读到合成助手的对应回复，worker 完成任务。一次已打包版本的实测从本地聊天页加载到提交用时 0.23 秒。
+
+同一 wheel 的 SHA-256 为 `50a3e89340121cc121b84f6a9833bab77b7e6ae0fe7cf5102df1f2831ae5b6f2`。Windows 通过 252 项、跳过 49 项，WSL 通过 300 项、跳过 1 项，指定 Debian 容器通过 238 项、跳过 63 项。修订版随后在 Windows 打开了 DeepSeek 官方登录页。操作者改选 CSDN 后取消该任务，发送请求和聊天回复事件均为零。
+
+另在隔离的本地页面比较了微软 Playwright MCP 0.0.86 的操作接口。页面同时呈现历史编辑框和主聊天框，测试程序从无障碍快照中的名称取得主输入框引用，提交一次合成消息并在下一份快照读到回执，截图调用为零。这次验证覆盖 MCP 工具接口，控件由测试程序选择。
+
+## 较早版本的扩展收发与临时技能恢复
 
 Windows、WSL 和指定 Debian 容器安装了同一份 wheel，SHA-256 为 `b24691a1e8d09f5114c01241dd34a9fd1196fe0e494d328c4e3460c9a30f74d1`，对应源码快照 `36f14b57d9ee71753074f188f7263215019d5e7530e745c6abfd9f32023b2f85`。Windows 通过 252 项、跳过 49 项，WSL 通过 300 项、跳过 1 项，容器通过 240 项、跳过 61 项。WSL 跳过的隔离降级用例在指定容器单独通过，三套环境合计覆盖全部 301 项。三份报告均有一项 Trustcall 弃用提醒。
 

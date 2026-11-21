@@ -180,6 +180,8 @@ Linux 将新查看会话的锁绑定到临时目录，关闭后无需保留单�
 
 网页任务复用 Playwright 和原生 Linux Chromium，在独立的浏览器配置目录运行。配置 `FASTBOT_PLAYWRIGHT_DIR` 指向官方 `playwright-core` 包目录，配置 `FASTBOT_CHROMIUM_BIN` 指向可执行文件。宿主需要 Node.js、Chromium 运行库和前述 Linux 隔离能力。
 
+在 Windows 或 Linux 上，`fastbot web search-csdn "Playwright 自动化测试" --browser-executable <Chromium可执行文件>` 会在 CSDN 的公开搜索框中提交关键词，返回一篇文章的标题、链接及标题来源。此命令使用 Node.js 和 `FASTBOT_PLAYWRIGHT_DIR`，也可通过 `FASTBOT_ATTENDED_BROWSER` 指定浏览器。
+
 统一队列用 `fastbot request --task-id research --url https://example.com/ --request '整理这一个来源的主要观点'` 提交。浏览器 worker 用 `fastbot worker --pool browser` 领取。网页文本保存成任务快照后转交 `fastbot worker --pool light` 分析。在 `status research` 中查看等待交回的队列版本和浏览器版本，然后用 `fastbot browser-continue research --pause-version <version> --browser-version <version> --skip-interaction` 续查。
 
 运行时回收会按保留期清理已结束浏览器的配置和过期中间快照。交付证据、已导出的证据和等待续查或接棒的会话继续保留。

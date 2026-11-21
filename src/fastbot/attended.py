@@ -46,18 +46,6 @@ def export_extension(output: Path) -> Path:
     return output.resolve()
 
 
-def browser_path(executable: Path | None) -> Path:
-    if executable is None:
-        configured = os.getenv("FASTBOT_ATTENDED_BROWSER") or shutil.which("chromium")
-        if not configured:
-            raise ValueError("Pass the Chrome for Testing or Chromium executable using --browser-executable")
-        executable = Path(configured)
-    executable = executable.resolve(strict=True)
-    if not executable.is_file():
-        raise ValueError("--browser-executable must identify a Chrome for Testing or Chromium executable")
-    return executable
-
-
 def _launch_browser(state_dir: Path, executable: Path, pairing_code: str, expires_at: float,
                     on_cleanup_pending: Callable[[Path], None]):
     def prepare(runtime: AttendedRuntime) -> tuple[list[str], Path]:

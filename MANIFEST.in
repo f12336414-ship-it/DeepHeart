@@ -1,5 +1,6 @@
 include src/fastbot/browser_worker.cjs
 include src/fastbot/attended_chat.cjs
+include src/fastbot/csdn_search.cjs
 recursive-include src/fastbot/attended_extension *.json *.js *.html *.css
 include tests/attended_extension_fixture.cjs
 include tests/attended_playwright_fixture.cjs
