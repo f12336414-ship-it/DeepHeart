@@ -17,7 +17,7 @@ from pathlib import Path
 from threading import Event, Thread
 
 from .assistance import AgentDecision, _FORMAT_TOOLS, assistant_model_selection
-from .model_router import ModelRequest, ModelRouter, ModelSpend, ModelUnavailable
+from .model_router import MAX_ASSISTANT_MODEL_CANDIDATES, ModelRequest, ModelRouter, ModelSpend, ModelUnavailable
 from .runner import _Endpoint, _gateway_timeout, _model_capability
 from .sandbox import AssistantMounts, LinuxSandbox, ToolBlockedError, ToolExecutionError
 from .store import ArtifactStore, EffectConflict, EffectStore, IndeterminateEffect, submission_digest
@@ -167,7 +167,8 @@ def run_assistant(
         if router is None:
             model, _ = assistant_model_selection()
             return {"model": model, "endpoint": endpoint.url.geturl(), "model_id": None, "max_tokens": None}
-        models = router.candidates(routing, protocol="internal")
+        # The candidate limit is applied when recording a new route; saved routes retain their receipt keys.
+        models = router.candidates(routing, protocol="internal")[:MAX_ASSISTANT_MODEL_CANDIDATES]
         primary = models[0]
         return {"model": primary.name, "endpoint": endpoint.url.geturl(), "model_id": primary.id,
                 "max_tokens": primary.max_output_tokens, "candidates": [_model_identity(spec) for spec in models]}

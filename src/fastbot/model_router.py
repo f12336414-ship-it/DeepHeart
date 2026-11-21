@@ -20,6 +20,7 @@ from .store import _json, _SQLite
 
 
 MODEL_TIERS = ("fast", "workhorse", "reasoning", "vision", "long_context")
+MAX_ASSISTANT_MODEL_CANDIDATES = 3
 CODING_MODEL_ROLES = frozenset({"coder", "reviewer"})
 ASSISTANCE_MODEL_ROLES = frozenset({"analyst"})
 _ROLE_MODELS = {"coder": frozenset({"tools"}), "reviewer": frozenset({"tools", "structured"}),

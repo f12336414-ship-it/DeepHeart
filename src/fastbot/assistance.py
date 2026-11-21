@@ -19,7 +19,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from pydantic import BaseModel, Field, ValidationError
 
 from .documents import DocumentError, DocumentSearch
-from .model_router import BudgetLimit, ModelRequest, ModelRouter, ModelSpend, TokenUsage
+from .model_router import MAX_ASSISTANT_MODEL_CANDIDATES, BudgetLimit, ModelRequest, ModelRouter, ModelSpend, TokenUsage
 from .registry import BotCard, BotRegistry, RegistryConflict
 from .memory import MemoryPrincipal, MemoryStore
 from .runner import _Endpoint, ToolBlockedError, _gateway_timeout
@@ -203,7 +203,7 @@ def invoke_structured(
         matching = router.candidates(routing, protocol="internal")
         chain, *fallbacks = [
             bind(_init_model(spec.name, ModelSpend(router, spec, routing.operation_id), queue_intake=queue_actions is not None))
-            for spec in matching[:3]
+            for spec in matching[:MAX_ASSISTANT_MODEL_CANDIDATES]
         ]
         if fallbacks:
             chain = chain.with_fallbacks(fallbacks, exceptions_to_handle=(RateLimitError,))
