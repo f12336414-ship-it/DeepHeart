@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+import json
+import math
+import re
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from filelock import Timeout
+
+from .assistant_runtime import assistant_checkpoint_root, assistant_operation_key, assistant_task_prefix
+from .browser import collect_browser_runtime
+from .desktop_view import collect_desktop_runtime
+from .document_view import collect_document_views
+from .engine import RelayEngine, RuntimeTaskReferences, assistant_graph_thread, fork_graph_thread, private_state_directory, task_lock
+from .registry import BotUsage
+from .runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
+from .runner import coder_session_root, review_session_root
+from .scheduler import TaskQueue
+from .store import EffectStore
+from .worker import relay_thread
+
+
+_FINAL = {"completed", "failed", "cancelled"}
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionResult:
+    workspaces_removed: tuple[str, ...]
+    checkouts_removed: tuple[str, ...]
+    bot_states_changed: tuple[BotUsage, ...]
+    ephemeral_bots_withdrawn: int
+    expired_memory_grants: int
+    artifacts_removed: int
+    browser_profiles_removed: tuple[str, ...] = ()
+    browser_artifacts_removed: int = 0
+    assistant_checkpoints_removed: int = 0
+    assistant_model_bodies_compacted: int = 0
+    relay_histories_pruned: int = 0
+    agent_checkpoint_threads_removed: int = 0
+    coding_session_roots_removed: int = 0
+    document_views_removed: int = 0
+    desktop_runtime_dirs_removed: int = 0
+
+
+def _owned_dir(parent: Path, target: Path) -> bool:
+    return (
+        not parent.is_symlink() and not parent.is_junction() and parent.resolve() == parent
+        and not target.is_symlink() and not target.is_junction() and target.resolve() == target and target.parent == parent
+    )
+
+
+def _assistant_operations(effects: EffectStore, thread: str) -> list[tuple[str, int, int]]:
+    prefix = json.dumps([thread], ensure_ascii=False)[:-1] + ", "
+    result = []
+    for operation_id in effects.operation_ids(prefix):
+        try:
+            operation = json.loads(operation_id)
+        except ValueError:
+            continue
+        if (isinstance(operation, list) and len(operation) in {3, 4} and operation[0] == thread
+                and type(operation[1]) is int and operation[1] > 0 and operation[2] == "assistance"):
+            lane = operation[3] if len(operation) == 4 else 0
+            if type(lane) is int and 0 <= lane <= 4:
+                result.append((operation_id, operation[1], lane))
+    return result
+
+
+def _collect_assistant_checkpoints(
+    state_dir: Path, thread: str, effects: EffectStore, operations: list[tuple[str, int, int]],
+) -> tuple[int, int]:
+    checkpoints = assistant_checkpoint_root(state_dir, thread)
+    base = checkpoints.parent
+    if not base.is_dir() or not _owned_dir(state_dir, base):
+        return 0, 0
+    candidates: dict[str, list[tuple[Path, str]]] = {}
+    if checkpoints.is_dir() and _owned_dir(base, checkpoints):
+        for checkpoint in checkpoints.iterdir():
+            prefix = f"{assistant_task_prefix(thread)}{checkpoint.name}/model/"
+            candidates.setdefault(checkpoint.name, []).append((checkpoint, prefix))
+    # Older snapshots used one flat directory per operation. Its key remains
+    # recoverable from the task's trusted outer effect IDs.
+    for operation_id, _, _ in operations:
+        key = assistant_operation_key(operation_id)
+        checkpoint = base / key
+        if checkpoint.exists() or checkpoint.is_symlink():
+            candidates.setdefault(key, []).append((checkpoint, f"fastbot-assistant/{key}/model/"))
+    removed = 0
+    compacted = 0
+    for key, entries in candidates.items():
+        if len(entries) != 1 or len(key) != 64 or any(char not in "0123456789abcdef" for char in key):
+            continue
+        checkpoint, prefix = entries[0]
+        if checkpoint.is_dir() and _owned_dir(checkpoint.parent, checkpoint):
+            compacted += effects.compact_http_responses(prefix)
+            shutil.rmtree(checkpoint)
+            removed += 1
+    if checkpoints.is_dir() and _owned_dir(base, checkpoints) and not any(checkpoints.iterdir()):
+        checkpoints.rmdir()
+    return removed, compacted
+
+
+def _collect_inner_agent_threads(
+    provider: RuntimeStoreProvider, task: RuntimeTaskReferences, operations: list[tuple[str, int, int]],
+) -> int:
+    threads = {assistant_graph_thread(task.thread_id, hop, lane) for _, hop, lane in operations}
+    threads.update(fork_graph_thread(task.thread_id, hop) for hop in task.fork_hops)
+    # These legacy IDs were delimiter-based. Never delete an ID that could
+    # name another task's fork or an assistant lane of a task named "fork:…".
+    threads = {thread for thread in threads if not re.fullmatch(r"fork:(?:.*:)?[1-9][0-9]*:[1-4]", thread)}
+    checkpoints = provider.checkpoints
+    has_agents = getattr(checkpoints, "has_agents", None)
+    if not threads or (has_agents is not None and not has_agents()):
+        return 0
+    removed = 0
+    with checkpoints.agents() as saver:
+        for thread in sorted(threads):
+            if saver.get_tuple({"configurable": {"thread_id": thread}}) is None:
+                continue
+            try:
+                saver.delete_thread(thread)
+            except NotImplementedError:
+                break
+            removed += 1
+    return removed
+
+
+def _collect_coding_sessions(state_dir: Path, thread: str, workspace: Path) -> int:
+    runner = state_dir / "runner"
+    if not runner.is_dir() or not _owned_dir(state_dir, runner):
+        return 0
+    coder = workspace / "coder"
+    scopes = [review_session_root(runner, thread)]
+    if _owned_dir(workspace, coder):
+        scopes.extend(coder_session_root(runner, coder, protocol) for protocol in ("codex", "claude", "agy"))
+    removed = 0
+    for scope in scopes:
+        if scope.is_dir() and _owned_dir(runner, scope):
+            shutil.rmtree(scope)
+            removed += 1
+    return removed
+
+
+def _has_pending_publication(queue: TaskQueue | None, thread: str) -> bool:
+    if queue is None:
+        return False
+    lookup = getattr(queue, "has_pending_publication", None)
+    if lookup is not None:
+        return lookup(thread)
+    return any(task.status not in _FINAL and isinstance(task.payload, dict)
+               and task.payload.get("kind") == "git_publication" and task.payload.get("source_thread") == thread
+               for task in queue.list_tasks())
+
+
+def collect_runtime(
+    state_dir: Path, *, retention_seconds: float = 30 * 86400, now: float | None = None,
+    stores: RuntimeStoreProvider | None = None,
+) -> CollectionResult:
+    """Clean expired task-owned runtime state under each confirmed terminal task's lock."""
+    if not math.isfinite(retention_seconds) or retention_seconds < 0:
+        raise ValueError("Retention must be a finite nonnegative duration")
+    now = time.time() if now is None else now
+    cutoff = now - retention_seconds
+    state_dir = state_dir.resolve()
+    private_state_directory(state_dir)
+    provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
+    registry = provider.registry() if provider.has_registry() else None
+    artifacts = provider.artifacts() if provider.has_artifacts() else None
+    expired = provider.memory().collect_expired_grants(now=now) if provider.has_memory() else 0
+    queue = provider.queue() if provider.has_queue() else None
+    tasks = {relay_thread(task.task_id): task for task in queue.list_tasks()} if queue else {}
+    removed = []
+    checkouts = []
+    withdrawn = 0
+    collected = 0
+    assistant_checkpoints = 0
+    assistant_model_bodies = 0
+    effects = None
+    relay_histories = 0
+    inner_agent_threads = 0
+    coding_sessions = 0
+    engine = RelayEngine(state_dir, stores=provider)
+    if artifacts is not None:
+        for thread, lock_id in artifacts.staged_intakes(older_than=cutoff):
+            try:
+                with task_lock(state_dir, lock_id):
+                    committed = engine.runtime_task(thread) is not None
+                    if not committed and thread == relay_thread(lock_id) and provider.has_queue():
+                        try:
+                            provider.queue().get(lock_id)
+                        except KeyError:
+                            pass
+                        else:
+                            committed = True
+                    collected += artifacts.resolve_intake(thread, lock_id, keep=committed, older_than=cutoff)
+            except Timeout:
+                continue
+    threads = engine.runtime_checkpoint_threads()
+    reserved = set()
+    extensions = RuntimeStoreExtensions(state_dir, provider)
+    if extensions.has_optimization():
+        reserved.update(extensions.optimization().protected_roles())
+    if any(task.status not in _FINAL for task in tasks.values()):
+        reserved.update(("coder", "reviewer"))
+    for thread in threads:
+        task = tasks.get(thread)
+        refs = engine.runtime_task(thread)
+        if refs is None:
+            continue
+        if refs.resumable or (task is not None and task.status not in _FINAL):
+            reserved.update(refs.roles)
+            continue
+        if thread.startswith("queue:") and task is None:
+            continue
+        try:
+            with task_lock(state_dir, thread):
+                if task is not None and queue.get(task.task_id).status not in _FINAL:
+                    reserved.update(refs.roles)
+                    continue
+                if _has_pending_publication(queue, thread):
+                    reserved.update(refs.roles)
+                    continue
+                latest = engine.runtime_task(thread)
+                if latest is None or latest.resumable:
+                    reserved.update(latest.roles if latest else refs.roles)
+                    continue
+                target = latest.workspace
+                if target is not None and (not target.name.startswith("relay-") or not _owned_dir(state_dir / "workspaces", target)):
+                    continue
+                report_id = task.task_id if task is not None else thread
+                terminal_expired = latest.checkpoint_at is not None and latest.checkpoint_at <= cutoff
+                if terminal_expired and target is not None:
+                    coding_sessions += _collect_coding_sessions(state_dir, thread, target)
+                if terminal_expired and target is not None and target.is_dir() and target.stat().st_mtime <= cutoff:
+                    if latest.outcome == "succeeded":
+                        # The candidate objects are still needed for a future explicit publication.
+                        coder = target / "coder"
+                        if coder.is_dir() and _owned_dir(target, coder):
+                            shutil.rmtree(coder)
+                            checkouts.append(report_id)
+                        for scratch in target.iterdir():
+                            if (scratch.name.startswith(("candidate-", "handoff-")) and scratch.is_dir()
+                                    and _owned_dir(target, scratch)):
+                                shutil.rmtree(scratch)
+                    else:
+                        shutil.rmtree(target)
+                        removed.append(report_id)
+                if registry is not None:
+                    withdrawn += registry.purge_scoped_bots(thread)
+                if artifacts is not None:
+                    collected += len(artifacts.collect_unreferenced(thread, latest.artifact_ids, older_than=cutoff))
+                if terminal_expired:
+                    if effects is None:
+                        effects = provider.effects()
+                    operations = _assistant_operations(effects, thread)
+                    checkpoint_count, body_count = _collect_assistant_checkpoints(state_dir, thread, effects, operations)
+                    assistant_checkpoints += checkpoint_count
+                    assistant_model_bodies += body_count
+                    inner_agent_threads += _collect_inner_agent_threads(provider, latest, operations)
+                    relay_histories += engine.prune_terminal_history(latest)
+        except Timeout:
+            reserved.update(refs.roles)
+    cooled = registry.cool_unreserved(now=now, reserved_bot_ids=reserved) if registry is not None else []
+
+    def browser_owner_terminal(task_id: str) -> bool:
+        if queue is None:
+            return False
+        try:
+            return queue.get(task_id).status in _FINAL
+        except KeyError:
+            return False
+
+    browser_profiles, browser_artifacts = collect_browser_runtime(
+        state_dir, older_than=cutoff, queue_terminal=browser_owner_terminal,
+    )
+    return CollectionResult(
+        tuple(removed), tuple(checkouts), tuple(cooled), withdrawn, expired, collected,
+        browser_profiles, browser_artifacts, assistant_checkpoints, assistant_model_bodies,
+        relay_histories, inner_agent_threads, coding_sessions, collect_document_views(state_dir, now=now),
+        collect_desktop_runtime(now=now),
+    )

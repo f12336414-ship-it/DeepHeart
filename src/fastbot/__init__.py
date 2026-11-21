@@ -1,0 +1,1 @@
+"""FastBot coding task relay."""

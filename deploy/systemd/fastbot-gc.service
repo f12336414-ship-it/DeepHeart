@@ -1,0 +1,11 @@
+[Unit]
+Description=Collect expired FastBot controller state
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/fastbot
+EnvironmentFile=%E/fastbot/controller.env
+StateDirectory=fastbot
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=%h/fastbot/.venv/bin/fastbot --state-dir ${STATE_DIRECTORY} bot gc --every 86400 --scheduled-once

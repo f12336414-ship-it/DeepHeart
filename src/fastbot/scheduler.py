@@ -1,0 +1,875 @@
+from __future__ import annotations
+
+import json
+import math
+import re
+import sqlite3
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from graphlib import TopologicalSorter
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+from .browser import authentication_needed, authentication_snapshot
+from .scheduled_watch import SCHEMA as _WATCH_SCHEMA, ScheduleObservation, ScheduleOutcome, observe
+from .store import _json, _SQLite
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS task_pools (
+    pool TEXT PRIMARY KEY NOT NULL,
+    capacity INTEGER NOT NULL CHECK (capacity > 0)
+);
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY NOT NULL,
+    payload TEXT NOT NULL,
+    priority INTEGER NOT NULL CHECK (priority BETWEEN 0 AND 3),
+    pool TEXT NOT NULL,
+    resource_key TEXT,
+    dedup_key TEXT UNIQUE,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'paused', 'completed', 'failed', 'cancelled')),
+    worker_id TEXT,
+    lease_token TEXT,
+    lease_until REAL,
+    result TEXT,
+    error TEXT,
+    pause_version INTEGER NOT NULL DEFAULT 0,
+    pause_detail TEXT,
+    approval TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    steer_version INTEGER NOT NULL DEFAULT 0,
+    steer_payload TEXT,
+    CHECK ((status = 'running') = (lease_token IS NOT NULL AND lease_until IS NOT NULL AND worker_id IS NOT NULL))
+);
+CREATE INDEX IF NOT EXISTS tasks_by_pool ON tasks (pool, status);
+CREATE INDEX IF NOT EXISTS tasks_by_lease ON tasks (status, lease_until);
+CREATE INDEX IF NOT EXISTS publication_source_pending ON tasks (json_extract(payload, '$.source_thread'))
+    WHERE json_extract(payload, '$.kind') = 'git_publication' AND status IN ('queued', 'running', 'paused');
+CREATE UNIQUE INDEX IF NOT EXISTS leased_task_resources ON tasks (resource_key)
+    WHERE status = 'running' AND resource_key IS NOT NULL;
+CREATE TABLE IF NOT EXISTS task_deliveries (
+    task_id TEXT PRIMARY KEY REFERENCES tasks (task_id),
+    record TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_batches (
+    batch_id TEXT PRIMARY KEY,
+    plan TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    task_id TEXT NOT NULL REFERENCES tasks (task_id),
+    prerequisite TEXT NOT NULL REFERENCES tasks (task_id),
+    PRIMARY KEY (task_id, prerequisite)
+);
+CREATE INDEX IF NOT EXISTS task_dependents ON task_dependencies (prerequisite);
+CREATE TABLE IF NOT EXISTS trigger_tasks (
+    task_id TEXT PRIMARY KEY REFERENCES tasks (task_id),
+    source_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS trigger_tasks_by_source ON trigger_tasks (source_id);
+CREATE TABLE IF NOT EXISTS trigger_events (
+    source_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    request TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('queued', 'skipped', 'coalesced')),
+    task_id TEXT REFERENCES tasks (task_id),
+    PRIMARY KEY (source_id, event_id)
+);
+CREATE TABLE IF NOT EXISTS task_events (
+    cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+CREATE INDEX IF NOT EXISTS task_events_by_task ON task_events (task_id, cursor);
+CREATE TABLE IF NOT EXISTS task_control_operations (
+    operation_id TEXT PRIMARY KEY,
+    request TEXT NOT NULL,
+    result TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS task_event_submit AFTER INSERT ON tasks
+BEGIN
+    INSERT INTO task_events(task_id,kind,body) VALUES (
+        NEW.task_id, 'submitted', json_object('status', NEW.status, 'pool', NEW.pool, 'priority', NEW.priority)
+    );
+END;
+CREATE TRIGGER IF NOT EXISTS task_event_change
+AFTER UPDATE OF status, cancel_requested, steer_version, pause_version ON tasks
+WHEN OLD.status IS NOT NEW.status OR OLD.cancel_requested IS NOT NEW.cancel_requested
+     OR OLD.steer_version IS NOT NEW.steer_version OR OLD.pause_version IS NOT NEW.pause_version
+BEGIN
+    INSERT INTO task_events(task_id,kind,body) VALUES (
+        NEW.task_id,
+        CASE
+            WHEN OLD.status IS NOT NEW.status THEN 'status_changed'
+            WHEN OLD.steer_version IS NOT NEW.steer_version THEN 'steered'
+            ELSE 'cancel_requested'
+        END,
+        json_object(
+            'status', NEW.status, 'previous_status', OLD.status,
+            'cancel_requested', NEW.cancel_requested, 'steer_version', NEW.steer_version,
+            'pause_version', NEW.pause_version
+        )
+    );
+END;
+"""
+
+_DEFAULT_LIMITS = {"light": 4, "browser": 1, "code": 1}
+TaskStatus = Literal["queued", "running", "paused", "completed", "failed", "cancelled"]
+
+
+class TaskConflict(ValueError):
+    """A task ID, event key, or decision has already been bound to another value."""
+
+
+class LeaseLost(RuntimeError):
+    """The worker's lease expired or was replaced."""
+
+
+class TaskSteered(TaskConflict):
+    """A new steering command superseded the worker's result."""
+
+
+class DeliveryCancelled(TaskConflict):
+    """The user cancelled before irreversible publication was reserved."""
+
+
+@dataclass(frozen=True, slots=True)
+class Task:
+    task_id: str
+    payload: Any
+    priority: int
+    pool: str
+    resource_key: str | None
+    status: TaskStatus
+    result: Any
+    error: str | None
+    pause_version: int
+    pause_detail: Any
+    approval: Any
+    cancel_requested: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TaskSubmission:
+    task_id: str
+    payload: Any
+    pool: str
+    priority: int = 1
+    resource_key: str | None = None
+    depends_on: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TriggerReceipt:
+    source_id: str
+    event_id: str
+    outcome: Literal["queued", "skipped", "coalesced"]
+    task_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class TaskEvent:
+    cursor: int
+    task_id: str
+    kind: str
+    body: Any
+    recorded_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class TaskLease:
+    task: Task
+    token: str
+    worker_id: str
+    expires_at: float
+
+
+@dataclass(frozen=True, slots=True)
+class TaskControl:
+    cancel_requested: bool
+    steer_version: int
+    steer_payload: Any
+
+
+def _read_json(text: str | None) -> Any:
+    return json.loads(text) if text is not None else None
+
+
+def _trigger_same_request(stored: str, submitted: str) -> bool:
+    if stored == submitted:
+        return True
+    before = json.loads(stored)
+    if not isinstance(before, dict) or set(before) != {"submission", "overlap"}:
+        return False
+    task = before["submission"]
+    if not isinstance(task, dict) or task.get("pool") != "code" or task.get("depends_on"):
+        return False
+    payload = task.get("payload")
+    fields = {"repo", "base_commit", "request", "test_command", "max_hops"}
+    if (
+        not isinstance(payload, dict)
+        or not fields <= payload.keys()
+        or payload.keys() - fields - {"follow_up"}
+        or task.get("resource_key") != payload["repo"]
+    ):
+        return False
+    original = {
+        "repo": payload["repo"], "request": payload["request"], "test_command": payload["test_command"],
+        "max_hops": payload["max_hops"], "follow_up": payload.get("follow_up"),
+        "priority": task["priority"], "overlap": before["overlap"],
+    }
+    return _json(original) == submitted
+
+
+def _authentication_pause(detail: Any) -> dict | None:
+    if not isinstance(detail, dict) or detail.get("kind") not in {"browser_handoff", "browser_authentication"}:
+        return None
+    browser = detail.get("browser")
+    if not isinstance(browser, dict) or not authentication_needed(browser):
+        return None
+    safe = authentication_snapshot(browser)
+    return {"kind": "browser_authentication", "browser": safe, "summary": safe["summary"]}
+
+
+def _task(row: sqlite3.Row) -> Task:
+    pause = _read_json(row["pause_detail"])
+    authentication = _authentication_pause(pause)
+    return Task(
+        task_id=row["task_id"],
+        payload=json.loads(row["payload"]),
+        priority=row["priority"],
+        pool=row["pool"],
+        resource_key=row["resource_key"],
+        status=row["status"],
+        result=_read_json(row["result"]),
+        error=row["error"],
+        pause_version=row["pause_version"],
+        pause_detail=authentication or pause,
+        approval=None if authentication else _read_json(row["approval"]),
+        cancel_requested=bool(row["cancel_requested"]),
+    )
+
+
+def _lease(row: sqlite3.Row) -> TaskLease:
+    return TaskLease(_task(row), row["lease_token"], row["worker_id"], row["lease_until"])
+
+
+class TaskQueue:
+    """Persistent priority scheduling for trusted workers sharing one SQLite database."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        pool_limits: Mapping[str, int] | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        if pool_limits is not None and (
+            not pool_limits or any(not pool or type(limit) is not int or limit < 1 for pool, limit in pool_limits.items())
+        ):
+            raise ValueError("Specify at least one named pool with a positive integer limit")
+        self._db = _SQLite(db_path, _SCHEMA + _WATCH_SCHEMA)
+        self._clock = clock
+        with self._db.write() as conn:
+            stored = {row["pool"]: row["capacity"] for row in conn.execute("SELECT * FROM task_pools")}
+            if not stored:
+                stored = dict(_DEFAULT_LIMITS if pool_limits is None else pool_limits)
+                conn.executemany("INSERT INTO task_pools VALUES (?, ?)", stored.items())
+            elif pool_limits is not None and stored != pool_limits:
+                raise TaskConflict("Worker pool limits must match the limits already stored by the queue")
+        self._pool_limits = stored
+
+    def submit(
+        self,
+        payload: Any,
+        *,
+        task_id: str | None = None,
+        dedup_key: str | None = None,
+        priority: int = 1,
+        pool: str = "light",
+        resource_key: str | None = None,
+    ) -> Task:
+        if task_id is not None and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", task_id):
+            raise ValueError(f"Invalid task ID: {task_id!r}")
+        if type(priority) is not int or priority not in range(4):
+            raise ValueError("Task priority must be P0, P1, P2 or P3")
+        if pool not in self._pool_limits:
+            raise ValueError(f"Unknown worker pool: {pool!r}")
+        if dedup_key == "" or resource_key == "":
+            raise ValueError("Resource and deduplication keys must be nonempty when supplied")
+        encoded = _json(payload)
+        with self._db.write() as conn:
+            existing = conn.execute(
+                "SELECT * FROM tasks WHERE task_id = ? OR dedup_key = ?", (task_id, dedup_key),
+            ).fetchall()
+            if existing:
+                row = existing[0]
+                fields = (row["payload"], row["priority"], row["pool"], row["resource_key"], row["dedup_key"])
+                if (
+                    len(existing) != 1
+                    or (task_id is not None and task_id != row["task_id"])
+                    or fields != (encoded, priority, pool, resource_key, dedup_key)
+                ):
+                    raise TaskConflict("Task identity already belongs to a different submission")
+                return _task(row)
+            row = conn.execute(
+                """
+                INSERT INTO tasks (task_id, payload, priority, pool, resource_key, dedup_key, status)
+                VALUES (?, ?, ?, ?, ?, ?, 'queued') RETURNING *
+                """,
+                (task_id or uuid4().hex, encoded, priority, pool, resource_key, dedup_key),
+            ).fetchone()
+            return _task(row)
+
+    def claim(self, worker_id: str, *, pool: str | None = None, lease_seconds: float = 30) -> TaskLease | None:
+        if not worker_id:
+            raise ValueError("A worker ID is required")
+        if pool is not None and pool not in self._pool_limits:
+            raise ValueError(f"Unknown worker pool: {pool!r}")
+        self._validate_duration(lease_seconds)
+        with self._db.write() as conn:
+            now = self._clock()
+            conn.execute(
+                """
+                UPDATE tasks SET status = CASE WHEN cancel_requested THEN 'cancelled' ELSE 'queued' END,
+                    worker_id = NULL, lease_token = NULL, lease_until = NULL
+                WHERE status = 'running' AND lease_until <= ?
+                """,
+                (now,),
+            )
+            self._block_dependents(conn)
+            row = conn.execute(
+                """
+                SELECT ready.task_id FROM tasks AS ready JOIN task_pools AS pools ON pools.pool = ready.pool
+                WHERE ready.status = 'queued' AND (? IS NULL OR ready.pool = ?)
+                    AND (SELECT COUNT(*) FROM tasks AS running
+                         WHERE running.status = 'running' AND running.pool = ready.pool) < pools.capacity
+                    AND NOT EXISTS (SELECT 1 FROM tasks AS running
+                                    WHERE running.status = 'running' AND running.resource_key = ready.resource_key)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM task_dependencies AS d JOIN tasks AS upstream ON d.prerequisite = upstream.task_id
+                        WHERE d.task_id = ready.task_id AND upstream.status != 'completed'
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM trigger_tasks AS mine JOIN trigger_tasks AS other USING (source_id)
+                        JOIN tasks AS active ON active.task_id = other.task_id
+                        WHERE mine.task_id = ready.task_id AND other.task_id != ready.task_id
+                            AND active.status IN ('running', 'paused')
+                    )
+                ORDER BY CASE WHEN ready.approval IS NOT NULL THEN 0 ELSE ready.priority END, ready.rowid
+                LIMIT 1
+                """,
+                (pool, pool),
+            ).fetchone()
+            if row is None:
+                return None
+            row = conn.execute(
+                """
+                UPDATE tasks SET status = 'running', worker_id = ?, lease_token = ?, lease_until = ?
+                WHERE task_id = ? RETURNING *
+                """,
+                (worker_id, uuid4().hex, now + lease_seconds, row["task_id"]),
+            ).fetchone()
+            return _lease(row)
+
+    def submit_batch(self, batch_id: str, submissions: Sequence[TaskSubmission]) -> tuple[Task, ...]:
+        """Insert a validated DAG atomically and make an identical request replayable."""
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", batch_id) or not 1 <= len(submissions) <= 16:
+            raise ValueError("A batch needs an ID and between 1 and 16 tasks")
+        ids = {task.task_id for task in submissions}
+        if len(ids) != len(submissions):
+            raise ValueError("Batch task IDs must be unique")
+        for task in submissions:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", task.task_id):
+                raise ValueError(f"Invalid task ID: {task.task_id!r}")
+            if task.pool not in self._pool_limits or type(task.priority) is not int or task.priority not in range(4):
+                raise ValueError("Each batch task needs an allowed pool and priority P0 through P3")
+            if not set(task.depends_on) <= ids or len(set(task.depends_on)) != len(task.depends_on):
+                raise ValueError("Prerequisites must be unique task IDs in the same batch")
+        TopologicalSorter({task.task_id: task.depends_on for task in submissions}).prepare()
+        encoded = _json([asdict(task) for task in submissions])
+        with self._db.write() as conn:
+            existing = conn.execute("SELECT plan FROM task_batches WHERE batch_id = ?", (batch_id,)).fetchone()
+            if existing is not None:
+                if existing["plan"] != encoded:
+                    raise TaskConflict("This batch ID already refers to a different request")
+                return tuple(_task(self._get(conn, task.task_id)) for task in submissions)
+            for task in submissions:
+                if conn.execute("SELECT 1 FROM tasks WHERE task_id = ?", (task.task_id,)).fetchone() is not None:
+                    raise TaskConflict(f"Task {task.task_id!r} already belongs to an existing submission")
+                conn.execute(
+                    "INSERT INTO tasks (task_id, payload, priority, pool, resource_key, status) VALUES (?, ?, ?, ?, ?, 'queued')",
+                    (task.task_id, _json(task.payload), task.priority, task.pool, task.resource_key),
+                )
+            conn.executemany(
+                "INSERT INTO task_dependencies VALUES (?, ?)",
+                ((task.task_id, dependency) for task in submissions for dependency in task.depends_on),
+            )
+            conn.execute("INSERT INTO task_batches VALUES (?, ?)", (batch_id, encoded))
+            return tuple(_task(self._get(conn, task.task_id)) for task in submissions)
+
+    def batch(self, batch_id: str) -> tuple[Task, ...]:
+        with self._db.connect() as conn:
+            conn.execute("BEGIN")
+            row = conn.execute("SELECT plan FROM task_batches WHERE batch_id = ?", (batch_id,)).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown batch {batch_id!r}")
+            return tuple(_task(self._get(conn, entry["task_id"])) for entry in json.loads(row["plan"]))
+
+    def prerequisites(self, task_id: str) -> tuple[Task, ...]:
+        with self._db.connect() as conn:
+            return tuple(
+                _task(row) for row in conn.execute(
+                    """SELECT t.* FROM task_dependencies AS d JOIN tasks AS t ON t.task_id = d.prerequisite
+                       WHERE d.task_id = ? ORDER BY t.task_id""", (task_id,)
+                )
+            )
+
+    def submit_trigger(
+        self, source_id: str, event_id: str, submission: TaskSubmission, *, overlap: Literal["skip", "replace", "queue_one"],
+        original_request: Any | None = None, alert_after: int | None = None,
+    ) -> TriggerReceipt:
+        """Deduplicate an event and decide its overlap with one serialized state change."""
+        if not source_id or not event_id or max(len(source_id), len(event_id)) > 160:
+            raise ValueError("Trigger source and event IDs must contain 1–160 characters")
+        if overlap not in {"skip", "replace", "queue_one"}:
+            raise ValueError("Unsupported trigger overlap policy")
+        if submission.depends_on or submission.pool not in self._pool_limits or submission.priority not in range(4):
+            raise ValueError("A trigger requires a standalone task and an allowed pool and priority")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", submission.task_id):
+            raise ValueError("Invalid triggered task ID")
+        request = _json(
+            {"submission": asdict(submission), "overlap": overlap} if original_request is None else original_request
+        )
+        with self._db.write() as conn:
+            replay = conn.execute(
+                "SELECT * FROM trigger_events WHERE source_id = ? AND event_id = ?", (source_id, event_id),
+            ).fetchone()
+            if replay is not None:
+                if not _trigger_same_request(replay["request"], request):
+                    raise TaskConflict("The trigger event ID already belongs to different input")
+                return TriggerReceipt(source_id, event_id, replay["outcome"], replay["task_id"])
+
+            prior_observation = conn.execute(
+                "SELECT 1 FROM schedule_observations WHERE source_id = ? AND observation_id = ?",
+                (source_id, f"event:{event_id}"),
+            ).fetchone()
+            if prior_observation is not None:
+                raise TaskConflict("The event was already recorded without work")
+
+            active = conn.execute(
+                """SELECT t.task_id, t.status, EXISTS(
+                       SELECT 1 FROM task_deliveries AS d WHERE d.task_id = t.task_id
+                   ) AS sealed
+                   FROM trigger_tasks AS g JOIN tasks AS t USING (task_id)
+                   WHERE g.source_id = ? AND t.status IN ('queued', 'running', 'paused') ORDER BY t.rowid""",
+                (source_id,),
+            ).fetchall()
+            outcome, task_id = "queued", submission.task_id
+            pending = next((row for row in active if row["status"] == "queued"), None)
+            if active and overlap == "skip":
+                outcome, task_id = "skipped", None
+            elif pending and overlap == "queue_one":
+                outcome, task_id = "coalesced", pending["task_id"]
+            if outcome == "queued":
+                if overlap == "replace":
+                    for prior in active:
+                        if prior["sealed"]:
+                            continue
+                        row = conn.execute(
+                            """UPDATE tasks SET cancel_requested = 1,
+                               status = CASE WHEN status = 'running' THEN 'running' ELSE 'cancelled' END
+                               WHERE task_id = ? RETURNING status""", (prior["task_id"],),
+                        ).fetchone()
+                        if row["status"] == "cancelled":
+                            self._block_dependents(conn, prior["task_id"])
+                if conn.execute("SELECT 1 FROM tasks WHERE task_id = ?", (task_id,)).fetchone() is not None:
+                    raise TaskConflict(f"Triggered task ID {task_id!r} already exists")
+                conn.execute(
+                    """INSERT INTO tasks (task_id, payload, priority, pool, resource_key, status)
+                       VALUES (?, ?, ?, ?, ?, 'queued')""",
+                    (task_id, _json(submission.payload), submission.priority, submission.pool, submission.resource_key),
+                )
+                conn.execute("INSERT INTO trigger_tasks VALUES (?, ?)", (task_id, source_id))
+            conn.execute("INSERT INTO trigger_events VALUES (?, ?, ?, ?, ?)", (source_id, event_id, request, outcome, task_id))
+            observe(conn, source_id, f"event:{event_id}", "queued" if outcome == "queued" else "overlap",
+                    now=self._clock(), task_id=task_id, alert_after=alert_after)
+            return TriggerReceipt(source_id, event_id, outcome, task_id)
+
+    def trigger_source(self, task_id: str) -> str | None:
+        with self._db.connect() as conn:
+            row = conn.execute("SELECT source_id FROM trigger_tasks WHERE task_id = ?", (task_id,)).fetchone()
+        return row["source_id"] if row is not None else None
+
+    def record_trigger_idle(self, source_id: str, event_id: str, *, alert_after: int | None = None) -> ScheduleObservation:
+        if not source_id or not event_id or max(len(source_id), len(event_id)) > 160:
+            raise ValueError("Trigger source and event IDs must contain 1–160 characters")
+        with self._db.write() as conn:
+            if conn.execute("SELECT 1 FROM trigger_events WHERE source_id = ? AND event_id = ?", (source_id, event_id)).fetchone():
+                raise TaskConflict("The event was already submitted as a task trigger")
+            return observe(conn, source_id, f"event:{event_id}", "no_work", now=self._clock(), alert_after=alert_after)
+
+    def record_scheduled_result(
+        self, source_id: str, run_id: str, outcome: Literal["no_output", "produced", "failed", "unknown"], *, alert_after: int | None = None,
+    ) -> ScheduleObservation:
+        with self._db.write() as conn:
+            return observe(conn, source_id, f"run:{run_id}", outcome, now=self._clock(), alert_after=alert_after)
+
+    def trigger_receipt(self, source_id: str, event_id: str, original_request: Any) -> TriggerReceipt | None:
+        """Look up a delivered event without reevaluating its pinned task inputs."""
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM trigger_events WHERE source_id = ? AND event_id = ?", (source_id, event_id),
+            ).fetchone()
+        if row is None:
+            return None
+        if not _trigger_same_request(row["request"], _json(original_request)):
+            raise TaskConflict("The trigger event ID already belongs to different input")
+        return TriggerReceipt(source_id, event_id, row["outcome"], row["task_id"])
+
+    def heartbeat(self, lease: TaskLease, *, lease_seconds: float = 30) -> TaskLease:
+        self._validate_duration(lease_seconds)
+        with self._db.write() as conn:
+            now = self._clock()
+            self._live_lease(conn, lease, now)
+            row = conn.execute(
+                "UPDATE tasks SET lease_until = ? WHERE task_id = ? RETURNING *",
+                (now + lease_seconds, lease.task.task_id),
+            ).fetchone()
+            return _lease(row)
+
+    def control(self, lease: TaskLease) -> TaskControl:
+        with self._db.connect() as conn:
+            row = self._live_lease(conn, lease, self._clock())
+            return TaskControl(bool(row["cancel_requested"]), row["steer_version"], _read_json(row["steer_payload"]))
+
+    def finish(self, lease: TaskLease, result: Any, *, steer_version: int | None = None, useful_output: bool | None = None) -> Task:
+        return self._release(lease, "completed", result=_json(result), steer_version=steer_version, useful_output=useful_output)
+
+    def fail(self, lease: TaskLease, error: str) -> Task:
+        return self._release(lease, "failed", error=error)
+
+    def pause(self, lease: TaskLease, detail: Any) -> Task:
+        return self._release(lease, "paused", pause_detail=_json(detail))
+
+    def resume(self, task_id: str, approval: Any = None, *, pause_version: int) -> Task:
+        encoded = _json(approval)
+        with self._db.write() as conn:
+            row = self._get(conn, task_id)
+            if row["pause_version"] != pause_version or row["status"] == "cancelled":
+                raise TaskConflict(f"Task {task_id!r} has no resumable pause at version {pause_version}")
+            paused = _read_json(row["pause_detail"])
+            if _authentication_pause(paused):
+                raise TaskConflict("Authentication or verification requires the operator. This task can only be cancelled.")
+            if row["status"] != "paused":
+                if row["approval"] == encoded:
+                    return _task(row)
+                raise TaskConflict(f"Task {task_id!r} has no pending pause at version {pause_version}")
+            if isinstance(paused, dict) and paused.get("kind") == "approval_required":
+                required = {
+                    "kind": "action_approval", "action_sha256": paused["action_sha256"],
+                    "pause_version": pause_version,
+                }
+                if approval != required:
+                    raise TaskConflict("This pause requires an explicit approval for the displayed action and version")
+            elif isinstance(paused, dict) and paused.get("kind") == "browser_handoff":
+                if (
+                    not isinstance(approval, dict)
+                    or approval.get("kind") != "browser_continuation"
+                    or approval.get("pause_version") != pause_version
+                    or approval.get("browser_version") != paused["browser"]["version"]
+                    or (bool(approval.get("fields")) == bool(approval.get("skip_interaction")))
+                ):
+                    raise TaskConflict("This pause requires an explicit browser continuation for both displayed versions")
+            elif isinstance(approval, dict) and approval.get("kind") in {"action_approval", "browser_continuation"}:
+                raise TaskConflict("This pause is not waiting for an action approval")
+            row = conn.execute(
+                "UPDATE tasks SET status = 'queued', approval = ? WHERE task_id = ? RETURNING *",
+                (encoded, task_id),
+            ).fetchone()
+            return _task(row)
+
+    def steer(
+        self, task_id: str, payload: Any, *, operation_id: str | None = None, expected_version: int | None = None,
+    ) -> TaskControl:
+        encoded = _json(payload)
+        operation = _json(["steer", task_id, payload, expected_version])
+        with self._db.write() as conn:
+            replay = self._stored_control(conn, operation_id, operation)
+            if replay is not None:
+                return TaskControl(**replay)
+            current = self._get(conn, task_id)
+            if expected_version is not None and current["steer_version"] != expected_version:
+                raise TaskConflict("The task changed after this control operation was planned")
+            if conn.execute("SELECT 1 FROM task_deliveries WHERE task_id = ?", (task_id,)).fetchone():
+                raise TaskConflict("The approved publication has already been reserved")
+            row = conn.execute(
+                """
+                UPDATE tasks SET steer_version = steer_version + 1, steer_payload = ?
+                WHERE task_id = ? AND status IN ('queued', 'running', 'paused') AND NOT cancel_requested RETURNING *
+                """,
+                (encoded, task_id),
+            ).fetchone()
+            if row is None:
+                self._get(conn, task_id)
+                raise TaskConflict(f"Task {task_id!r} is no longer accepting steering")
+            result = TaskControl(False, row["steer_version"], json.loads(row["steer_payload"]))
+            self._remember_control(conn, operation_id, operation, result)
+            return result
+
+    def cancel(
+        self, task_id: str, *, operation_id: str | None = None, expected_version: int | None = None,
+    ) -> Task:
+        operation = _json(["cancel", task_id, expected_version])
+        with self._db.write() as conn:
+            replay = self._stored_control(conn, operation_id, operation)
+            if replay is not None:
+                return Task(**replay)
+            row = self._get(conn, task_id)
+            if expected_version is not None and row["steer_version"] != expected_version:
+                raise TaskConflict("The task changed after this control operation was planned")
+            if row["status"] not in {"queued", "running", "paused"}:
+                result = _task(row)
+                self._remember_control(conn, operation_id, operation, result)
+                return result
+            if conn.execute("SELECT 1 FROM task_deliveries WHERE task_id = ?", (task_id,)).fetchone():
+                raise TaskConflict("The approved publication has already been reserved")
+            row = conn.execute(
+                """
+                UPDATE tasks SET cancel_requested = 1,
+                    status = CASE WHEN status = 'running' THEN 'running' ELSE 'cancelled' END
+                WHERE task_id = ? RETURNING *
+                """,
+                (task_id,),
+            ).fetchone()
+            if row["status"] == "cancelled":
+                self._block_dependents(conn, task_id)
+            result = _task(row)
+            self._remember_control(conn, operation_id, operation, result)
+            return result
+
+    @staticmethod
+    def _stored_control(conn: sqlite3.Connection, operation_id: str | None, request: str) -> Any | None:
+        if operation_id is None:
+            return None
+        if not operation_id or len(operation_id) > 180:
+            raise ValueError("Control operation ID must contain 1–180 characters")
+        row = conn.execute(
+            "SELECT request,result FROM task_control_operations WHERE operation_id = ?", (operation_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        if row["request"] != request:
+            raise TaskConflict("The control operation ID already belongs to different input")
+        return json.loads(row["result"])
+
+    @staticmethod
+    def _remember_control(
+        conn: sqlite3.Connection, operation_id: str | None, request: str, result: Task | TaskControl,
+    ) -> None:
+        if operation_id is not None:
+            conn.execute("INSERT INTO task_control_operations VALUES (?, ?, ?)", (operation_id, request, _json(asdict(result))))
+
+    def get(self, task_id: str) -> Task:
+        with self._db.connect() as conn:
+            return _task(self._get(conn, task_id))
+
+    def inspect_control(self, task_id: str) -> tuple[Task, TaskControl]:
+        with self._db.connect() as conn:
+            row = self._get(conn, task_id)
+            return _task(row), TaskControl(
+                bool(row["cancel_requested"]), row["steer_version"], _read_json(row["steer_payload"]),
+            )
+
+    def active_public_tasks(self, focus: str, *, repository: str | None = None, limit: int = 16) -> tuple[Task, ...]:
+        if not 1 <= limit <= 16:
+            raise ValueError("At most 16 active tasks may be supplied to intake")
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.* FROM tasks AS t
+                WHERE t.status IN ('queued', 'running', 'paused') AND NOT t.cancel_requested
+                  AND t.pool IN ('code', 'light', 'browser')
+                  AND json_type(t.payload, '$.request') = 'text'
+                  AND coalesce(json_extract(t.payload, '$.kind'), '') NOT IN ('reflection', 'skill_recovery')
+                  AND NOT EXISTS (SELECT 1 FROM task_deliveries AS d WHERE d.task_id = t.task_id)
+                ORDER BY (instr(lower(?), lower(t.task_id)) > 0) DESC,
+                         (t.resource_key = ?) DESC, (t.status = 'running') DESC, t.rowid DESC
+                LIMIT ?
+                """,
+                (focus, repository, limit),
+            )
+            return tuple(_task(row) for row in rows)
+
+    def reserve_delivery(self, lease: TaskLease, record: Any, *, steer_version: int) -> None:
+        """Seal an authorized delivery under the live, unsteered task lease."""
+        task_id = lease.task.task_id
+        encoded = _json(record)
+        with self._db.write() as conn:
+            row = self._live_lease(conn, lease, self._clock())
+            if row["cancel_requested"]:
+                raise DeliveryCancelled("The user cancelled the task before publication")
+            if row["steer_version"] != steer_version:
+                raise TaskSteered("Task direction changed before publication")
+            existing = conn.execute("SELECT record FROM task_deliveries WHERE task_id = ?", (task_id,)).fetchone()
+            if existing is None:
+                conn.execute("INSERT INTO task_deliveries VALUES (?, ?)", (task_id, encoded))
+            elif existing["record"] != encoded:
+                raise TaskConflict("Publication reservation has different approved input")
+
+    def delivery(self, task_id: str) -> Any | None:
+        with self._db.connect() as conn:
+            row = conn.execute("SELECT record FROM task_deliveries WHERE task_id = ?", (task_id,)).fetchone()
+            return json.loads(row["record"]) if row is not None else None
+
+    def transfer(self, lease: TaskLease, pool: str, *, checkpoint: Mapping[str, Any]) -> Task:
+        """Release a stage's pool slot and queue its checkpoint in the next pool."""
+        if pool not in self._pool_limits:
+            raise ValueError(f"Unknown worker pool: {pool!r}")
+        task_id = lease.task.task_id
+        with self._db.write() as conn:
+            current = self._live_lease(conn, lease, self._clock())
+            if conn.execute("SELECT 1 FROM task_deliveries WHERE task_id = ?", (task_id,)).fetchone():
+                raise TaskConflict("A reserved publication cannot be transferred to another pool")
+            status = "cancelled" if current["cancel_requested"] else "queued"
+            payload = json.loads(current["payload"])
+            row = conn.execute(
+                """UPDATE tasks SET status=?, pool=?, payload=?, resource_key=NULL, worker_id=NULL,
+                   lease_token=NULL, lease_until=NULL, approval=NULL, pause_detail=NULL
+                   WHERE task_id=? RETURNING *""",
+                (status, pool, _json({**payload, **checkpoint}), task_id),
+            ).fetchone()
+            if status == "cancelled":
+                self._block_dependents(conn, task_id)
+            return _task(row)
+
+    def discard_unstarted_delivery(self, lease: TaskLease) -> None:
+        """Release a reservation after the trusted publisher proved no send occurred."""
+        with self._db.write() as conn:
+            self._live_lease(conn, lease, self._clock())
+            conn.execute("DELETE FROM task_deliveries WHERE task_id = ?", (lease.task.task_id,))
+
+    def list_tasks(self, *, status: TaskStatus | None = None) -> list[Task]:
+        with self._db.connect() as conn:
+            rows = conn.execute("SELECT * FROM tasks WHERE (? IS NULL OR status = ?) ORDER BY rowid", (status, status))
+            return [_task(row) for row in rows]
+
+    def has_pending_publication(self, source_thread: str) -> bool:
+        with self._db.connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM tasks WHERE json_extract(payload, '$.kind') = 'git_publication' "
+                "AND status IN ('queued', 'running', 'paused') AND json_extract(payload, '$.source_thread') = ? LIMIT 1",
+                (source_thread,),
+            ).fetchone() is not None
+
+    def known_submission(self, dedup_key: str) -> bool:
+        with self._db.connect() as conn:
+            return conn.execute("SELECT 1 FROM tasks WHERE dedup_key = ?", (dedup_key,)).fetchone() is not None
+
+    def events(self, after: int = 0, *, task_id: str | None = None, limit: int = 100) -> tuple[TaskEvent, ...]:
+        if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Event cursor must be nonnegative and page size between 1 and 1000")
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """SELECT * FROM task_events WHERE cursor > ? AND (? IS NULL OR task_id = ?)
+                   ORDER BY cursor LIMIT ?""",
+                (after, task_id, task_id, limit),
+            )
+            return tuple(
+                TaskEvent(row["cursor"], row["task_id"], row["kind"], json.loads(row["body"]), row["recorded_at"])
+                for row in rows
+            )
+
+    @staticmethod
+    def _get(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row:
+        row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown task: {task_id!r}")
+        return row
+
+    @staticmethod
+    def _validate_duration(lease_seconds: float) -> None:
+        if not math.isfinite(lease_seconds) or lease_seconds <= 0:
+            raise ValueError("Lease duration must be a positive finite number of seconds")
+
+    @staticmethod
+    def _block_dependents(conn: sqlite3.Connection, task_id: str | None = None) -> None:
+        conn.execute(
+            """
+            WITH RECURSIVE blocked(task_id) AS (
+                SELECT task_id FROM tasks WHERE status IN ('failed', 'cancelled') AND (? IS NULL OR task_id = ?)
+                UNION
+                SELECT d.task_id FROM task_dependencies AS d JOIN blocked ON d.prerequisite = blocked.task_id
+            )
+            UPDATE tasks SET status = 'failed', error = 'A prerequisite failed or was cancelled'
+            WHERE status = 'queued' AND task_id IN (SELECT task_id FROM blocked)
+            """,
+            (task_id, task_id),
+        )
+
+    @staticmethod
+    def _live_lease(conn: sqlite3.Connection, lease: TaskLease, now: float) -> sqlite3.Row:
+        row = conn.execute(
+            """
+            SELECT * FROM tasks WHERE task_id = ? AND status = 'running'
+                AND lease_token = ? AND worker_id = ? AND lease_until > ?
+            """,
+            (lease.task.task_id, lease.token, lease.worker_id, now),
+        ).fetchone()
+        if row is None:
+            raise LeaseLost(f"Worker {lease.worker_id!r} lost its lease for task {lease.task.task_id!r}")
+        return row
+
+    def _release(
+        self,
+        lease: TaskLease,
+        status: TaskStatus,
+        *,
+        result: str | None = None,
+        error: str | None = None,
+        pause_detail: str | None = None,
+        steer_version: int | None = None,
+        useful_output: bool | None = None,
+    ) -> Task:
+        with self._db.write() as conn:
+            current = self._live_lease(conn, lease, self._clock())
+            if current["cancel_requested"]:
+                status, result, error, pause_detail = "cancelled", None, None, None
+            elif steer_version is not None and current["steer_version"] != steer_version:
+                raise TaskSteered(f"A new steering command arrived for task {lease.task.task_id!r}")
+            row = conn.execute(
+                """
+                UPDATE tasks SET status = ?, result = ?, error = ?, pause_detail = ?,
+                    approval = CASE WHEN ? = 'paused' THEN NULL ELSE approval END,
+                    pause_version = pause_version + ?,
+                    worker_id = NULL, lease_token = NULL, lease_until = NULL
+                WHERE task_id = ? RETURNING *
+                """,
+                (status, result, error, pause_detail, status, int(status == "paused"), lease.task.task_id),
+            ).fetchone()
+            authentication = _authentication_pause(_read_json(pause_detail)) if status == "paused" else None
+            if authentication:
+                browser = authentication["browser"]
+                conn.execute(
+                    "INSERT INTO task_events(task_id, kind, body) VALUES (?, 'browser_authentication', ?)",
+                    (row["task_id"], _json({
+                        "status": "paused", "pause_version": row["pause_version"],
+                        "browser_version": browser["version"], "operator_action": browser["operator_action"],
+                        "summary": browser["summary"],
+                    })),
+                )
+            if status in {"failed", "cancelled"}:
+                self._block_dependents(conn, lease.task.task_id)
+            if status in {"completed", "failed", "cancelled"}:
+                linked = conn.execute("SELECT source_id FROM trigger_tasks WHERE task_id = ?", (lease.task.task_id,)).fetchone()
+                if linked is not None:
+                    outcome: ScheduleOutcome = (
+                        "cancelled" if status == "cancelled" else "failed" if status == "failed" else
+                        "unknown" if useful_output is None else "produced" if useful_output else "no_output"
+                    )
+                    observe(conn, linked["source_id"], f"task:{lease.task.task_id}", outcome,
+                            now=self._clock(), task_id=lease.task.task_id)
+            return _task(row)

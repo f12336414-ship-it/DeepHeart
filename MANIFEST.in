@@ -1,0 +1,1 @@
+include src/fastbot/browser_worker.cjs

@@ -1,0 +1,17 @@
+[Unit]
+Description=FastBot worker for the %i pool
+
+[Service]
+Type=simple
+WorkingDirectory=%h/fastbot
+EnvironmentFile=%E/fastbot/controller.env
+StateDirectory=fastbot
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=%h/fastbot/.venv/bin/fastbot --state-dir ${STATE_DIRECTORY} worker --pool %i
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=90s
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,814 @@
+"""Playwright research sessions with bounded egress and operator handoff."""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import socketserver
+import ssl
+import tempfile
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+from filelock import FileLock, Timeout
+
+from .desktop_view import DesktopDisplay
+from .sandbox import BrowserMounts, LinuxSandbox, SandboxLimits, ToolBlockedError, ToolExecutionError
+from .store import Artifact, ArtifactStore, _json, _SQLite
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS browser_jobs (
+    id TEXT PRIMARY KEY, target TEXT NOT NULL, state TEXT NOT NULL,
+    version INTEGER NOT NULL, result TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS browser_events (
+    seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL, value TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS browser_events_by_job ON browser_events (job_id, seq);
+CREATE TABLE IF NOT EXISTS browser_live_commands (
+    job_id TEXT PRIMARY KEY, version INTEGER NOT NULL, payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS browser_job_owners (
+    job_id TEXT PRIMARY KEY, task_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS browser_artifact_pins (
+    job_id TEXT NOT NULL, artifact_id TEXT NOT NULL,
+    PRIMARY KEY (job_id, artifact_id)
+);
+"""
+_MAX_BODY = 4 * 1024**2
+_RESPONSE_HEADERS = {"content-type", "content-encoding", "content-security-policy", "location", "set-cookie"}
+_TERMINAL_BROWSER_STATES = frozenset({"complete", "failed", "canceled", "expired"})
+AUTHENTICATION_REQUIRED = "authentication_required"
+_LEGACY_AUTHENTICATION = "authentication or verification"
+_AUTHENTICATION_NOTICE = (
+    "The site requires you to handle authentication or verification. "
+    "This session has closed. The task can be cancelled while waiting for you."
+)
+
+
+def authentication_needed(snapshot: dict) -> bool:
+    return (snapshot.get("operator_action") == AUTHENTICATION_REQUIRED
+            or snapshot.get("reason") == _LEGACY_AUTHENTICATION)
+
+
+def authentication_snapshot(snapshot: dict) -> dict:
+    return {
+        **{name: snapshot[name] for name in ("task_id", "status", "version", "timestamp") if name in snapshot},
+        "operator_action": AUTHENTICATION_REQUIRED,
+        "summary": ("The authentication handoff was cancelled." if snapshot.get("status") == "canceled"
+                    else _AUTHENTICATION_NOTICE),
+    }
+
+
+@dataclass(frozen=True)
+class AuthorizedOrigin:
+    url: str
+    origin: str
+    address: str
+    local: bool
+
+    @classmethod
+    def resolve(cls, url: str, *, allow_loopback: bool = False) -> AuthorizedOrigin:
+        normalized, origin, host, port, local = cls._validated_url(url, allow_loopback=allow_loopback)
+        if local:
+            address = host
+        else:
+            addresses = {answer[4][0] for answer in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+            if not addresses or any(not ipaddress.ip_address(address).is_global or ipaddress.ip_address(address).is_multicast
+                                    for address in addresses):
+                raise ValueError("browser research rejects non-public network destinations")
+            address = min(addresses, key=lambda value: (ipaddress.ip_address(value).version, value))
+        return cls(normalized, origin, address, local)
+
+    @classmethod
+    def normalize(cls, url: str, *, allow_loopback: bool = False) -> str:
+        return cls._validated_url(url, allow_loopback=allow_loopback)[0]
+
+    @staticmethod
+    def _validated_url(url: str, *, allow_loopback: bool) -> tuple[str, str, str, int, bool]:
+        if not url or len(url) > 2048 or any(ord(char) <= 32 or char == "\\" for char in url):
+            raise ValueError("use a valid HTTPS URL for browser research")
+        parts = urlsplit(url)
+        if not parts.hostname or parts.username is not None or parts.password is not None or parts.fragment:
+            raise ValueError("the browser URL requires a host and cannot contain credentials or a fragment")
+        if parts.port == 0:
+            raise ValueError("the browser URL needs a usable port")
+        host = parts.hostname.encode("idna").decode("ascii")
+        local = allow_loopback and host in {"127.0.0.1", "::1"} and parts.scheme == "http" and parts.port is not None
+        if not local and parts.scheme != "https":
+            raise ValueError("browser research uses HTTPS; explicit HTTP loopback is available for local fixtures")
+        if not local and not re.fullmatch(r"[a-z0-9.-]+", host):
+            raise ValueError("use a public HTTPS host")
+        port = parts.port or (80 if local else 443)
+        authority = f"[{host}]" if ":" in host else host
+        if parts.port is not None and parts.port != (80 if parts.scheme == "http" else 443):
+            authority += f":{parts.port}"
+        normalized = urlunsplit((parts.scheme, authority, parts.path or "/", parts.query, ""))
+        return normalized, f"{parts.scheme}://{authority}", host, port, local
+
+
+class _UnixGateway(socketserver.TCPServer):
+    address_family = getattr(socket, "AF_UNIX", socket.AF_UNSPEC)
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        pass
+
+
+class _OriginGateway(_UnixGateway):
+    def __init__(self, socket_path: Path, target: AuthorizedOrigin) -> None:
+        self.target = target
+        self.remaining = 64
+        self.remaining_bytes = 24 * 1024**2
+        super().__init__(str(socket_path), _OriginHandler)
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int | None, address: str) -> None:
+        super().__init__(host, port, timeout=7)
+        self.address = address
+
+    def connect(self) -> None:
+        raw = socket.create_connection((self.address, self.port), self.timeout)
+        try:
+            self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=self.host)
+        except BaseException:
+            raw.close()
+            raise
+
+
+class _OriginHandler(BaseHTTPRequestHandler):
+    server: _OriginGateway
+    timeout = 8
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+    def do_HEAD(self) -> None:
+        self.do_GET()
+
+    def do_GET(self) -> None:
+        if not self.path.startswith("/") or self.path.startswith("//") or len(self.path) > 5000:
+            self.send_error(403, "browser path outside the task's authorized origin")
+            return
+        if self.server.remaining < 1 or self.server.remaining_bytes < 1:
+            self.send_error(429, "browser request budget exhausted")
+            return
+        self.server.remaining -= 1
+        target = self.server.target
+        origin = urlsplit(target.origin)
+        connection = (http.client.HTTPConnection(target.address, origin.port, timeout=7) if target.local
+                      else _PinnedHTTPSConnection(origin.hostname, origin.port, target.address))
+        headers = {"Accept-Encoding": "identity", "Connection": "close", "User-Agent": "FastBot research"}
+        cookie = self.headers.get("Cookie", "")
+        if cookie and len(cookie) <= 4096 and all(32 <= ord(char) < 127 for char in cookie):
+            headers["Cookie"] = cookie
+        try:
+            connection.request(self.command, self.path, headers=headers)
+            upstream = connection.getresponse()
+            data = upstream.read(min(_MAX_BODY, self.server.remaining_bytes) + 1)
+            if len(data) > min(_MAX_BODY, self.server.remaining_bytes):
+                self.send_error(413, "browser response exceeds its configured limit")
+                return
+            self.server.remaining_bytes -= len(data)
+            self.send_response(upstream.status)
+            for name, value in upstream.getheaders():
+                if name.lower() in _RESPONSE_HEADERS:
+                    self.send_header(name, value)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if self.command == "GET":
+                self.wfile.write(data)
+        except (OSError, http.client.HTTPException):
+            self.send_error(502, "the authorized browser origin is unavailable")
+        finally:
+            connection.close()
+
+
+@contextmanager
+def _socket_gateway(prefix: str, gateway_factory: Callable[[Path], _UnixGateway], *, scratch: Path | str = "/tmp"):
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=scratch) as directory:
+        address = Path(directory) / "browser.sock"
+        with gateway_factory(address) as gateway:
+            gateway.timeout = 0.1
+            stop = threading.Event()
+
+            def serve() -> None:
+                while not stop.is_set():
+                    gateway.handle_request()
+
+            server = threading.Thread(target=serve, daemon=True)
+            server.start()
+            try:
+                yield address
+            finally:
+                stop.set()
+                server.join(timeout=0.2)
+
+
+@dataclass(frozen=True)
+class _LiveControl:
+    deadline: float
+    publish: Callable[[dict], int]
+    take: Callable[[int], dict | None]
+    desktop: DesktopDisplay | None = None
+
+
+class _LiveGateway(_UnixGateway):
+    def __init__(self, socket_path: Path, control: _LiveControl) -> None:
+        self.control = control
+        super().__init__(str(socket_path), _LiveHandler)
+
+
+class _LiveHandler(BaseHTTPRequestHandler):
+    server: _LiveGateway
+    timeout = 5
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+    def do_POST(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if self.path != "/pause" or not 1 <= length <= 64 * 1024:
+                raise ValueError
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict) or body.get("status") != "awaiting_operator":
+                raise ValueError
+        except (ValueError, TypeError, RecursionError):
+            self.send_error(400, "invalid browser session event")
+            return
+        self._respond({"version": self.server.control.publish(body)})
+
+    def do_GET(self) -> None:
+        command = re.fullmatch(r"/command/(\d{1,9})", self.path)
+        if command is None:
+            self.send_error(404, "invalid browser command cursor")
+            return
+        self._respond(self.server.control.take(int(command[1])))
+
+    def _respond(self, value: object) -> None:
+        encoded = _json(value).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+
+class BrowserJobNotFound(ValueError):
+    pass
+
+
+class BrowserService:
+    """Read-only research and explicitly authorized continuation of a paused session."""
+
+    def __init__(self, state_dir: Path, sandbox: LinuxSandbox, driver: Path, chromium: Path) -> None:
+        state_dir.mkdir(mode=0o700, exist_ok=True, parents=True)
+        metadata = state_dir.lstat()
+        if (state_dir.is_symlink() or (os.name == "posix"
+                and (metadata.st_uid != os.getuid() or metadata.st_mode & 0o077))):
+            raise ToolBlockedError("browser state must be private to the local controller account")
+        self.state_dir = state_dir.resolve()
+        self.sandbox = sandbox
+        self.driver = driver
+        self.chromium = chromium
+        self.db = _SQLite(self.state_dir / "browser.sqlite", _SCHEMA)
+        self.artifacts = ArtifactStore(self.state_dir / "browser-artifacts.sqlite")
+
+    @classmethod
+    def from_environment(cls, state_dir: Path) -> BrowserService:
+        from .engine import private_state_directory
+
+        state_dir = state_dir.resolve()
+        private_state_directory(state_dir)
+        return cls(
+            state_dir / "web",
+            LinuxSandbox(bwrap=Path(os.getenv("FASTBOT_BWRAP_BIN", "/usr/bin/bwrap")),
+                         limits=SandboxLimits(memory_bytes=1536 * 1024**2, tasks=192)),
+            Path(os.getenv("FASTBOT_PLAYWRIGHT_DIR", "/opt/fastbot/playwright-core")),
+            Path(os.getenv("FASTBOT_CHROMIUM_BIN", "/usr/lib/chromium/chromium")),
+        )
+
+    def _preflight(self) -> None:
+        self.sandbox.preflight()
+        self.sandbox._executable(Path("/usr/bin/node"))
+        self.sandbox._executable(self.chromium)
+        metadata = self.driver / "package.json"
+        if not self.driver.is_absolute() or not metadata.is_file():
+            raise ToolBlockedError("FASTBOT_PLAYWRIGHT_DIR must point to an installed playwright-core package")
+        if json.loads(metadata.read_text(encoding="utf-8")).get("name") != "playwright-core":
+            raise ToolBlockedError("FASTBOT_PLAYWRIGHT_DIR must identify the official playwright-core package")
+
+    def start(
+        self, url: str, *, allow_loopback: bool = False, live_seconds: int | None = None,
+        desktop_seconds: int | None = None,
+        on_pause: Callable[[dict], None] | None = None,
+        task_id: str | None = None,
+        queue_owner: str | None = None,
+    ) -> dict:
+        if live_seconds is not None and desktop_seconds is not None:
+            raise ValueError("choose either a live view or a desktop window")
+        if desktop_seconds is not None and queue_owner is not None:
+            raise ValueError("a desktop window must be explicitly opened at this workstation")
+        duration = desktop_seconds if desktop_seconds is not None else live_seconds
+        if duration is not None and not 1 <= duration <= 900:
+            raise ValueError("live handoff must be bounded to 1–900 seconds")
+        task_id = str(uuid.uuid4()) if task_id is None else task_id
+        profile = self.state_dir / "profiles" / task_id
+        with self._lock(task_id):
+            with self.db.write() as database:
+                prior = database.execute("SELECT * FROM browser_jobs WHERE id=?", (task_id,)).fetchone()
+                if prior is not None:
+                    checked = AuthorizedOrigin.normalize(url, allow_loopback=allow_loopback)
+                    if json.loads(prior["target"])["url"] != checked or self._owner(database, task_id) != queue_owner:
+                        raise ValueError("Browser task ID already belongs to another source")
+                    row = self._mark_interrupted(database, prior)
+                    return {"task_id": task_id, "status": row["state"], "version": row["version"],
+                            **json.loads(row["result"])}
+            self._preflight()
+            desktop = DesktopDisplay.from_environment(self.sandbox) if desktop_seconds is not None else None
+            target = AuthorizedOrigin.resolve(url, allow_loopback=allow_loopback)
+            if desktop is None:
+                profile.mkdir(parents=True, mode=0o700, exist_ok=True)
+            with self.db.write() as database:
+                database.execute("INSERT INTO browser_jobs VALUES (?, ?, 'running', 1, ?)",
+                                 (task_id, _json(asdict(target)), "{}"))
+                if queue_owner is not None:
+                    database.execute("INSERT INTO browser_job_owners VALUES (?, ?)", (task_id, queue_owner))
+                self._event(database, task_id, "running", 1, {})
+            live = None
+            if duration is not None:
+                deadline = time.time() + duration
+                live = _LiveControl(
+                    deadline,
+                    lambda value: self._publish_live(task_id, profile, deadline, value, on_pause),
+                    lambda version: self._take_live_command(task_id, version, deadline),
+                    desktop,
+                )
+            return self._execute(task_id, target, profile, {}, live)
+
+    def resume(self, task_id: str, version: int, *, fields: dict[str, str] | None = None,
+               skip_interaction: bool = False, queue_owner: str | None = None) -> dict:
+        if bool(fields) == skip_interaction:
+            raise ValueError("choose either an explicit form submission or a read-only continuation")
+        with self._lock(task_id):
+            with self.db.connect() as database:
+                if self._owner(database, task_id) != queue_owner:
+                    raise ValueError("Use the matching queued task to resume this browser")
+                current = self._row(database, task_id)
+                if authentication_needed(json.loads(current["result"])):
+                    raise ValueError("Authentication or verification requires the operator. This task can only be cancelled.")
+            self._preflight()
+            with self.db.write() as database:
+                job = self._mark_interrupted(database, self._row(database, task_id))
+                if job["version"] != version or job["state"] not in {"awaiting_operator", "interrupted"}:
+                    raise ValueError("the browser handoff version is no longer available")
+                if job["state"] == "interrupted" and not skip_interaction:
+                    raise ValueError("an interrupted form action can only continue in read-only mode")
+                target = AuthorizedOrigin(**json.loads(job["target"]))
+                paused = json.loads(job["result"])
+                if paused.get("live"):
+                    raise ValueError("this browser still has an active page; use the versioned live handoff")
+                action = {"skip": True} if skip_interaction else self._operator_input(paused, fields or {})
+                attempt = version + 1
+                database.execute("UPDATE browser_jobs SET state='running', version=? WHERE id=?", (attempt, task_id))
+                self._event(database, task_id, "running", attempt, {"operator_action": "skip" if skip_interaction else "form"})
+            profile = self.state_dir / "profiles" / task_id
+            return self._execute(task_id, target, profile, action | {"paused_url": paused.get("url", target.url)})
+
+    def live_command(self, task_id: str, version: int, action: str, *, fields: dict[str, str] | None = None) -> dict:
+        if action not in {"view", "fill", "continue", "cancel"} or bool(fields) != (action == "fill"):
+            raise ValueError("invalid live browser command")
+        current = self.status(task_id)
+        if current.get("operator_action") == AUTHENTICATION_REQUIRED:
+            if action == "cancel":
+                return self.cancel(task_id, version)
+            raise ValueError("Authentication or verification requires the operator. This task can only be cancelled.")
+        with self.db.write() as database:
+            job = self._row(database, task_id)
+            paused = json.loads(job["result"])
+            if (job["state"] != "awaiting_operator" or job["version"] != version or not paused.get("live")
+                    or paused["expires_at"] <= time.time()):
+                raise ValueError("the live browser handoff version is no longer available")
+            if paused.get("desktop") and action == "fill":
+                raise ValueError("Use the local window to edit ordinary fields in a desktop handoff")
+            if database.execute("SELECT 1 FROM browser_live_commands WHERE job_id=?", (task_id,)).fetchone():
+                raise ValueError("a command is already pending for this live browser handoff")
+            payload = {"action": action}
+            if fields:
+                payload.update(self._operator_input(paused, fields))
+            database.execute("INSERT INTO browser_live_commands VALUES (?, ?, ?)", (task_id, version, _json(payload)))
+        return {"task_id": task_id, "version": version, "status": "queued", "action": action}
+
+    def cancel(self, task_id: str, version: int, *, queue_owner: str | None = None) -> dict:
+        current = self.status(task_id)
+        if current.get("live"):
+            return self.live_command(task_id, version, "cancel")
+        with self._lock(task_id), self.db.write() as database:
+            if self._owner(database, task_id) != queue_owner:
+                raise ValueError("Use the matching queued task to cancel this browser")
+            row = self._row(database, task_id)
+            if row["version"] != version or row["state"] not in {"awaiting_operator", "canceled"}:
+                raise ValueError("the browser handoff version is no longer available")
+            row = self._cancel_row(database, row)
+            profile = self.state_dir / "profiles" / task_id
+            if profile.is_dir() and not profile.is_symlink() and profile.resolve() == profile:
+                (profile / ".storage-next.json").unlink(missing_ok=True)
+        outcome = {"task_id": task_id, "status": row["state"], "version": version, **json.loads(row["result"])}
+        return authentication_snapshot(outcome) if authentication_needed(outcome) else outcome
+
+    def _cancel_row(self, database, row):
+        if row["state"] == "canceled":
+            return row
+        task_id = row["id"]
+        result = json.loads(row["result"])
+        outcome = {"operator_action": AUTHENTICATION_REQUIRED} if (
+            result.get("operator_action") == AUTHENTICATION_REQUIRED
+        ) else {}
+        database.execute("DELETE FROM browser_live_commands WHERE job_id=?", (task_id,))
+        database.execute("UPDATE browser_jobs SET state='canceled', result=? WHERE id=?", (_json(outcome), task_id))
+        self._event(database, task_id, "canceled", row["version"], outcome)
+        return self._row(database, task_id)
+
+    def _take_live_command(self, task_id: str, version: int, deadline: float) -> dict | None:
+        if deadline <= time.time():
+            return None
+        with self.db.write() as database:
+            row = database.execute("SELECT payload FROM browser_live_commands WHERE job_id=? AND version=?",
+                                   (task_id, version)).fetchone()
+            if row is None:
+                return None
+            payload = json.loads(row["payload"])
+            database.execute("DELETE FROM browser_live_commands WHERE job_id=?", (task_id,))
+            database.execute("UPDATE browser_jobs SET state='running' WHERE id=?", (task_id,))
+            self._event(database, task_id, "running", version, {"operator_action": payload["action"]})
+            return payload
+
+    def _publish_live(self, task_id: str, profile: Path, deadline: float, snapshot: dict,
+                      on_pause: Callable[[dict], None] | None) -> int:
+        if snapshot.get("desktop"):
+            data = {"desktop": True, "url": snapshot["url"]}
+        else:
+            _, data = self._save_artifacts(task_id, profile, snapshot)
+        data.update(live=True, expires_at=deadline)
+        with self.db.write() as database:
+            job = self._row(database, task_id)
+            if job["state"] != "running":
+                raise ValueError("invalid live browser pause state")
+            generation = job["version"] + 1
+            database.execute("UPDATE browser_jobs SET state='awaiting_operator', version=?, result=? WHERE id=?",
+                             (generation, _json(data), task_id))
+            self._event(database, task_id, "awaiting_operator", generation, data)
+        if on_pause:
+            on_pause({"task_id": task_id, "status": "awaiting_operator", "version": generation, **data})
+        return generation
+
+    @staticmethod
+    def _operator_input(paused: dict, fields: dict[str, str]) -> dict:
+        form = paused.get("form")
+        if not form or not isinstance(form.get("fields"), list):
+            raise ValueError("this handoff does not offer an ordinary GET form for operator continuation")
+        if not set(fields) <= set(form["fields"]) or any(not isinstance(value, str) or len(value) > 256
+                or any(ord(character) < 32 for character in value) for value in fields.values()):
+            raise ValueError("only the names and ordinary text values from the paused form are accepted")
+        return {"fields": fields, "form": form}
+
+    def status(self, task_id: str) -> dict:
+        with self.db.connect() as database:
+            row = self._row(database, task_id)
+        result = json.loads(row["result"])
+        if (row["state"] == "running" or (row["state"] == "awaiting_operator" and result.get("live"))
+                or result.get("reason") == _LEGACY_AUTHENTICATION):
+            try:
+                with self._lock(task_id), self.db.write() as database:
+                    row = self._mark_interrupted(database, self._row(database, task_id))
+            except Timeout:
+                pass
+        outcome = {"task_id": task_id, "status": row["state"], "version": row["version"], **json.loads(row["result"])}
+        return authentication_snapshot(outcome) if authentication_needed(outcome) else outcome
+
+    def events(self, task_id: str, *, after: int = 0) -> list[dict]:
+        self.status(task_id)
+        with self.db.connect() as database:
+            events = [{"seq": row["seq"], **json.loads(row["value"])} for row in database.execute(
+                "SELECT seq, value FROM browser_events WHERE job_id=? AND seq>? ORDER BY seq LIMIT 100", (task_id, after),
+            )]
+        return [
+            {"seq": event["seq"], **authentication_snapshot(event)} if authentication_needed(event) else event
+            for event in events
+        ]
+
+    def retain_export(self, task_id: str, artifact_id: str) -> Artifact:
+        if authentication_needed(self.status(task_id)):
+            raise ValueError("Browser evidence cannot be exported from an authentication or verification pause")
+
+        def read_and_pin() -> Artifact:
+            artifact = self.artifacts.read(task_id, artifact_id)
+            with self.db.write() as database:
+                database.execute("INSERT OR IGNORE INTO browser_artifact_pins VALUES (?, ?)", (task_id, artifact_id))
+            return artifact
+
+        try:
+            with self._lock(task_id):
+                return read_and_pin()
+        except Timeout:
+            if self.status(task_id)["status"] in _TERMINAL_BROWSER_STATES:
+                raise
+            # Active browser tasks are already excluded from collection.
+            return read_and_pin()
+
+    def collect_expired(self, *, older_than: float, queue_terminal: Callable[[str], bool]) -> tuple[tuple[str, ...], int]:
+        with self.db.connect() as database:
+            jobs = database.execute(
+                """SELECT j.id, o.task_id FROM browser_jobs AS j
+                   LEFT JOIN browser_job_owners AS o ON o.job_id = j.id
+                   WHERE j.state IN ('complete','failed','canceled','expired')
+                      OR (o.task_id IS NOT NULL AND j.state IN ('awaiting_operator','interrupted')
+                          AND (json_extract(j.result, '$.operator_action') = ?
+                               OR json_extract(j.result, '$.reason') = ?))""",
+                (AUTHENTICATION_REQUIRED, _LEGACY_AUTHENTICATION),
+            ).fetchall()
+        profiles = self.state_dir / "profiles"
+        removed = []
+        pruned = 0
+        for job in jobs:
+            job_id = job["id"]
+            owner = job["task_id"]
+            if owner is not None and not queue_terminal(owner):
+                continue
+            try:
+                with self._lock(job_id):
+                    if owner is not None and not queue_terminal(owner):
+                        continue
+                    with self.db.write() as database:
+                        current = self._row(database, job_id)
+                        if (owner is not None and current["state"] in {"awaiting_operator", "interrupted"}
+                                and authentication_needed(json.loads(current["result"]))):
+                            current = self._cancel_row(database, current)
+                        if current["state"] not in _TERMINAL_BROWSER_STATES:
+                            continue
+                        latest = database.execute(
+                            "SELECT value FROM browser_events WHERE job_id=? ORDER BY seq DESC LIMIT 1", (job_id,),
+                        ).fetchone()
+                        if latest is None or json.loads(latest["value"])["timestamp"] > older_than:
+                            continue
+                        keep = {
+                            row["artifact_id"] for row in database.execute(
+                                "SELECT artifact_id FROM browser_artifact_pins WHERE job_id=?", (job_id,),
+                            )
+                        }
+                    outcome = json.loads(current["result"])
+                    keep.update(outcome[key] for key in ("text_artifact", "screenshot_artifact") if key in outcome)
+                    if self._remove_profile(profiles / job_id):
+                        removed.append(job_id)
+                    pruned += len(self.artifacts.collect_unreferenced(job_id, keep, older_than=older_than))
+            except Timeout:
+                continue
+        return tuple(removed), pruned
+
+    def _remove_profile(self, profile: Path) -> bool:
+        profiles = self.state_dir / "profiles"
+        if (profile.parent != profiles or not profile.is_dir() or profiles.is_symlink() or profiles.is_junction()
+                or profile.is_symlink() or profile.is_junction() or profile.resolve() != profile):
+            return False
+        shutil.rmtree(profile)
+        return True
+
+    def _lock(self, task_id: str) -> FileLock:
+        if str(uuid.UUID(task_id)) != task_id:
+            raise ValueError("invalid browser task ID")
+        directory = self.state_dir / "locks"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        return FileLock(directory / f"{task_id}.lock", timeout=0)
+
+    def _mark_interrupted(self, database, row):
+        result = json.loads(row["result"])
+        if result.get("reason") == _LEGACY_AUTHENTICATION and row["state"] in {"awaiting_operator", "interrupted"}:
+            task_id, version = row["id"], row["version"] + 1
+            self._remove_profile(self.state_dir / "profiles" / task_id)
+            outcome = authentication_snapshot({})
+            database.execute("DELETE FROM browser_live_commands WHERE job_id=?", (task_id,))
+            database.execute("UPDATE browser_jobs SET state='awaiting_operator', version=?, result=? WHERE id=?",
+                             (version, _json(outcome), task_id))
+            self._event(database, task_id, "awaiting_operator", version, outcome)
+            return self._row(database, task_id)
+        if row["state"] != "running" and not (row["state"] == "awaiting_operator" and result.get("live")):
+            return row
+        task_id = row["id"]
+        result.pop("form", None)
+        result.pop("live", None)
+        result.pop("expires_at", None)
+        result["error"] = "Browser execution stopped before recording an outcome. Read-only continuation is available."
+        database.execute("DELETE FROM browser_live_commands WHERE job_id=?", (task_id,))
+        database.execute("UPDATE browser_jobs SET state='interrupted', result=? WHERE id=?", (_json(result), task_id))
+        self._event(database, task_id, "interrupted", row["version"], result)
+        return self._row(database, task_id)
+
+    @staticmethod
+    def _row(database, task_id: str):
+        row = database.execute("SELECT * FROM browser_jobs WHERE id=?", (task_id,)).fetchone()
+        if row is None:
+            raise BrowserJobNotFound("unknown browser task")
+        return row
+
+    @staticmethod
+    def _owner(database, job_id: str) -> str | None:
+        row = database.execute("SELECT task_id FROM browser_job_owners WHERE job_id=?", (job_id,)).fetchone()
+        return row["task_id"] if row is not None else None
+
+    @staticmethod
+    def _event(database, task_id: str, state: str, version: int, result: dict) -> None:
+        payload = {"status": state, "version": version, "timestamp": time.time(), **result}
+        database.execute("INSERT INTO browser_events (job_id, value) VALUES (?, ?)", (task_id, _json(payload)))
+
+    def _save_artifacts(self, task_id: str, profile: Path, snapshot: dict) -> tuple[str, dict]:
+        outcome = snapshot.copy()
+        state = outcome.pop("status")
+        summary = outcome.pop("text")
+        outcome["text_artifact"] = self.artifacts.put(task_id, "research.txt", summary)
+        screenshot = profile / "view.png"
+        if (not outcome.get("desktop") and screenshot.is_file()
+                and not screenshot.is_symlink() and screenshot.stat().st_size <= _MAX_BODY):
+            contents = screenshot.read_bytes()
+            if contents.startswith(b"\x89PNG\r\n\x1a\n"):
+                outcome["screenshot_artifact"] = self.artifacts.put(task_id, "view.png", contents)
+        return state, outcome
+
+    def _execute(self, task_id: str, target: AuthorizedOrigin, profile: Path, action: dict,
+                 live: _LiveControl | None = None) -> dict:
+        try:
+            result = self._playwright(target, profile, action, live)
+            if result.get("operator_action") == AUTHENTICATION_REQUIRED:
+                state, outcome = "awaiting_operator", authentication_snapshot({})
+            elif live and live.desktop and result.get("status") == "failed":
+                state, outcome = "failed", {"url": target.url, "error": result["error"]}
+            elif live and live.desktop and result.get("status") in {"canceled", "expired"}:
+                state, outcome = result["status"], {"url": target.url, "desktop": True}
+            else:
+                state, outcome = self._save_artifacts(task_id, profile, result)
+                if state not in {"complete", "awaiting_operator", "canceled", "expired"}:
+                    raise ToolExecutionError("unexpected browser result")
+        except ToolBlockedError as exc:
+            state, outcome = "failed", {"error": str(exc)}
+        except (ToolExecutionError, OSError, ValueError, KeyError) as exc:
+            state = "interrupted" if action.get("fields") else "failed"
+            outcome = {"url": action.get("paused_url", target.url), "error": str(exc)}
+        authentication = outcome.get("operator_action") == AUTHENTICATION_REQUIRED
+        if authentication or (live and live.desktop and state == "failed"):
+            self._remove_profile(profile)
+        with self.db.write() as database:
+            version = self._row(database, task_id)["version"] + int(authentication)
+            database.execute("DELETE FROM browser_live_commands WHERE job_id=?", (task_id,))
+            database.execute("UPDATE browser_jobs SET state=?, version=?, result=? WHERE id=?",
+                             (state, version, _json(outcome), task_id))
+            self._event(database, task_id, state, version, outcome)
+        return self.status(task_id)
+
+    def _playwright(self, target: AuthorizedOrigin, profile: Path, action: dict, live: _LiveControl | None) -> dict:
+        with ExitStack() as capabilities:
+            display = capabilities.enter_context(live.desktop.open(profile.name, live.deadline)) if live and live.desktop else None
+            scratch = display.root if display is not None else "/tmp"
+            path = capabilities.enter_context(tempfile.TemporaryDirectory(prefix="fastbot-playwright-", dir=scratch))
+            gateway = capabilities.enter_context(_socket_gateway(
+                "fastbot-web-", lambda socket: _OriginGateway(socket, target), scratch=scratch,
+            ))
+            workspace = Path(path)
+            shutil.copyfile(Path(__file__).with_name("browser_worker.cjs"), workspace / "worker.cjs")
+            payload = {"url": target.url, "origin": target.origin,
+                       "chromium": f"/opt/fastbot/chromium/{self.chromium.resolve().name}", **action}
+            legacy = profile / "profile"
+            if display is None and legacy.is_dir() and not legacy.is_symlink() and not (profile / "storage.json").is_file():
+                payload["legacy_profile"] = True
+            live_socket = None
+            timeout = 45
+            if live:
+                live_socket = capabilities.enter_context(_socket_gateway(
+                    "fastbot-live-", lambda socket: _LiveGateway(socket, live), scratch=scratch,
+                ))
+                payload["live_until"] = live.deadline
+                timeout += max(0, live.deadline - time.time())
+                if display is not None:
+                    from .live_view import _QUERY_FIELDS
+
+                    payload["desktop_fields"] = sorted(_QUERY_FIELDS)
+            result = self.sandbox.run(["/usr/bin/node", "/workspace/worker.cjs"], workspace,
+                                      session=profile if display is None else None,
+                                      browser=BrowserMounts(self.driver, self.chromium, gateway, live_socket),
+                                      **({"display": display.mounts} if display is not None else {}),
+                                      prompt=_json(payload), timeout=timeout)
+            if result.returncode and display is not None and display.closed.is_set():
+                return {"status": "canceled", "title": "", "text": "", "url": target.url, "desktop": True}
+        if result.returncode:
+            raise ToolExecutionError("Playwright did not complete the bounded browser operation")
+        for line in reversed(result.output.splitlines()):
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(value, dict) and "status" in value:
+                return value
+        raise ToolExecutionError("Playwright returned no browser result")
+
+
+def configure(parser: argparse.ArgumentParser) -> None:
+    commands = parser.add_subparsers(dest="web_command", required=True)
+    start = commands.add_parser("start", help="research one authorized origin")
+    start.add_argument("url")
+    start.add_argument("--allow-loopback", action="store_true", help="allow this exact HTTP loopback origin for a local fixture")
+    presentation = start.add_mutually_exclusive_group()
+    presentation.add_argument("--live", type=int, nargs="?", const=120, metavar="SECONDS",
+                              help="keep the original page open for local operator handoff")
+    presentation.add_argument("--desktop", type=int, nargs="?", const=120, metavar="SECONDS",
+                              help="open an isolated local X11 window for the original page")
+    status = commands.add_parser("status", help="inspect the browser result or handoff")
+    status.add_argument("task_id")
+    resume = commands.add_parser("resume", help="authorize continuation of one specific browser handoff")
+    resume.add_argument("task_id")
+    resume.add_argument("--version", type=int, required=True)
+    action = resume.add_mutually_exclusive_group(required=True)
+    action.add_argument("--skip-interaction", action="store_true")
+    action.add_argument("--field", action="append", default=[], metavar="NAME=VALUE")
+    cancel = commands.add_parser("cancel", help="cancel one specific browser handoff")
+    cancel.add_argument("task_id")
+    cancel.add_argument("--version", type=int, required=True)
+    live = commands.add_parser("live", help="control the original browser page from a second local terminal")
+    live.add_argument("task_id")
+    live.add_argument("--version", type=int, required=True)
+    live_action = live.add_mutually_exclusive_group(required=True)
+    live_action.add_argument("--view", dest="action", action="store_const", const="view")
+    live_action.add_argument("--field", action="append", default=[], metavar="NAME=VALUE")
+    live_action.add_argument("--continue", dest="action", action="store_const", const="continue")
+    live_action.add_argument("--cancel", dest="action", action="store_const", const="cancel")
+    view = commands.add_parser("view", help="open a temporary local operator panel for an active live handoff")
+    view.add_argument("task_id")
+    events = commands.add_parser("events", help="read browser events after a subscription cursor")
+    events.add_argument("task_id")
+    events.add_argument("--after", type=int, default=0)
+    export = commands.add_parser("export", help="export a read-only text or screenshot artifact to a new file")
+    export.add_argument("task_id")
+    export.add_argument("artifact_id")
+    export.add_argument("--output", type=Path, required=True)
+
+
+def _fields(values: list[str]) -> dict[str, str]:
+    pairs = [field.partition("=") for field in values]
+    if any(not name or not separator for name, separator, _ in pairs) or len({name for name, _, _ in pairs}) != len(pairs):
+        raise ValueError("form fields must be distinct NAME=VALUE entries")
+    return {name: value for name, _, value in pairs}
+
+
+def run(args: argparse.Namespace, state_dir: Path) -> int:
+    service = BrowserService.from_environment(state_dir)
+    if args.web_command == "view":
+        from .live_view import BrowserLiveView, serve_local_view
+
+        serve_local_view(
+            BrowserLiveView(service, args.task_id),
+            lambda url, expires_at: print(_json({"operator_url": url, "expires_at": expires_at}), flush=True),
+        )
+        return 0
+    if args.web_command == "start":
+        result = service.start(args.url, allow_loopback=args.allow_loopback, live_seconds=args.live,
+                               desktop_seconds=args.desktop,
+                               on_pause=lambda value: print(_json(value), flush=True))
+    elif args.web_command == "resume":
+        result = service.resume(args.task_id, args.version, fields=_fields(args.field),
+                                skip_interaction=args.skip_interaction)
+    elif args.web_command == "cancel":
+        result = service.cancel(args.task_id, args.version)
+    elif args.web_command == "live":
+        result = service.live_command(args.task_id, args.version, args.action or "fill", fields=_fields(args.field))
+    elif args.web_command == "status":
+        result = service.status(args.task_id)
+    elif args.web_command == "events":
+        result = {"events": service.events(args.task_id, after=args.after)}
+    else:
+        artifact = service.retain_export(args.task_id, args.artifact_id)
+        with args.output.open("xb") as output:
+            output.write(artifact.content)
+        result = {"artifact_id": artifact.artifact_id, "output": str(args.output.resolve())}
+    stream = args.web_command == "start" and (args.live is not None or args.desktop is not None)
+    print(json.dumps(result, ensure_ascii=False, indent=None if stream else 2), flush=True)
+    return int(args.web_command in {"start", "resume"} and result.get("status") in {"failed", "interrupted", "expired"})
+
+
+def collect_browser_runtime(
+    state_dir: Path, *, older_than: float, queue_terminal: Callable[[str], bool],
+) -> tuple[tuple[str, ...], int]:
+    web = state_dir / "web"
+    if web.is_symlink() or web.is_junction() or not (web / "browser.sqlite").is_file():
+        return (), 0
+    return BrowserService.from_environment(state_dir).collect_expired(older_than=older_than, queue_terminal=queue_terminal)
