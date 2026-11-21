@@ -1,7 +1,11 @@
 import json
+import sqlite3
+from contextlib import closing
+
+import pytest
 
 from fastbot.cli import main
-from fastbot.scheduler import TaskQueue, TaskSubmission
+from fastbot.scheduler import TaskConflict, TaskQueue, TaskSubmission
 from fastbot.triggers import IntervalEvent
 from fastbot.worker import CodingWorker, queue_for
 
@@ -51,6 +55,34 @@ def test_idle_reminder_is_one_per_streak_and_uses_actual_useful_result(tmp_path,
     for event in ("four", "five"):
         restarted.record_trigger_idle("poll", event)
     assert [event.kind for event in restarted.events(task_id="schedule:poll")] == ["schedule_idle", "schedule_recovered", "schedule_idle"]
+
+
+def test_idle_and_work_are_mutually_exclusive_even_with_a_legacy_trigger_receipt(tmp_path):
+    path = tmp_path / "queue.sqlite"
+    queue = TaskQueue(path)
+    event = "same-period"
+    idle = queue.record_trigger_idle("idle-first", event, alert_after=1)
+    with pytest.raises(TaskConflict, match="already recorded without work"):
+        queue.submit_trigger("idle-first", event, TaskSubmission("never-queued", {}, "light"), overlap="skip")
+    assert queue.record_trigger_idle("idle-first", event) == idle
+    assert [item.kind for item in queue.events(task_id="schedule:idle-first")] == ["schedule_idle"]
+
+    work = TaskSubmission("synthetic-work", {}, "light")
+    request = {"fixture": "existing work"}
+    accepted = queue.submit_trigger("work-first", event, work, overlap="skip", original_request=request)
+    with pytest.raises(TaskConflict, match="already submitted as a task trigger"):
+        queue.record_trigger_idle("work-first", event, alert_after=1)
+
+    # Legacy trigger receipts can exist without a corresponding schedule observation.
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("DELETE FROM schedule_observations WHERE source_id = ?", ("work-first",))
+    restarted = TaskQueue(path)
+    with pytest.raises(TaskConflict, match="already submitted as a task trigger"):
+        restarted.record_trigger_idle("work-first", event, alert_after=1)
+    assert restarted.trigger_receipt("work-first", event, request) == accepted
+    assert restarted.submit_trigger("work-first", event, work, overlap="skip", original_request=request) == accepted
+    assert [task.task_id for task in restarted.list_tasks()] == [work.task_id]
+    assert not restarted.events(task_id="schedule:work-first")
 
 
 def test_worker_detects_empty_approved_patch_for_scheduled_relay(tmp_path, repo):
