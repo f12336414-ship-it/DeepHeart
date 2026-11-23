@@ -9,11 +9,13 @@ from tempfile import TemporaryDirectory
 
 import yaml
 
-from fastbot.workflows.engine import AssistanceWorkflow, RelayEngine, RelayError, queued_task
 from fastbot.bots.recipes import _CONTENT_LIMIT, read_recipe_content
-from fastbot.runtime.storage.runtime_stores import RuntimeStoreProvider
-from .skill_catalog import documentation_skill_metadata
-from fastbot.scheduling.worker import relay_thread
+from fastbot.bots.skills.skill_catalog import documentation_skill_metadata
+from fastbot.runtime.errors import RelayError
+from fastbot.runtime.state import relay_thread
+from fastbot.runtime.storage.checkpoints import RuntimeStoreProvider
+from fastbot.scheduling.scheduler import queued_task
+from fastbot.workflows.engine import AssistanceWorkflow, RelayEngine
 
 
 def configure(parser: argparse.ArgumentParser) -> None:

@@ -5,9 +5,9 @@ from contextlib import closing
 import pytest
 
 from fastbot.entrypoints.cli import main
-from fastbot.scheduling.scheduler import TaskConflict, TaskQueue, TaskSubmission
 from fastbot.entrypoints.triggers import IntervalEvent
-from fastbot.scheduling.worker import CodingWorker, queue_for
+from fastbot.scheduling.scheduler import TaskConflict, TaskQueue, TaskSubmission, queue_for
+from fastbot.workflows.worker import CodingWorker
 
 from test_relay import _TEST, FixtureRunner
 from test_workspace import git, repo

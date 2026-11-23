@@ -12,6 +12,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal
 
+from fastbot.runtime.redaction import redact
 from .memory_vectors import MemoryVectorIndex, Scope as VectorScope
 from fastbot.runtime.storage.store import _json, _SQLite
 
@@ -277,8 +278,6 @@ class MemoryStore:
         source_ref: str,
         origin: Literal["tool", "harvest"] = "tool",
     ) -> str:
-        from .memory_harvest import redact
-
         if not principal.can_write or scope not in {"space", "bot"}:
             raise PermissionError("Memory grant does not allow writing this scope")
         if kind not in {"fact", "lesson", "decision"} or origin not in {"tool", "harvest"}:
@@ -448,6 +447,89 @@ class MemoryStore:
             paths[filename] = path
         return paths
 
+    def list_spaces(self) -> list[str]:
+        """List distinct project space IDs known to memory storage (operator-only)."""
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT space_id FROM memory_entries WHERE space_id != ''
+                UNION
+                SELECT DISTINCT space_id FROM memory_candidates WHERE space_id != ''
+                ORDER BY space_id
+                """
+            )
+            return [row[0] for row in rows]
+
+    def list_rules_all(
+        self,
+        *,
+        scope: Scope | None = None,
+        space_id: str | None = None,
+        bot_id: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List current operator-published rules across scopes (never exposed over MCP)."""
+        _limit(limit)
+        clauses = ["current = 1", "kind = 'rule'"]
+        params: list[Any] = []
+        if scope is not None:
+            clauses.append("scope = ?")
+            params.append(scope)
+        if space_id is not None:
+            clauses.append("space_id = ?")
+            params.append(space_id)
+        if bot_id is not None:
+            clauses.append("bot_id = ?")
+            params.append(bot_id)
+        params.append(limit)
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM memory_entries WHERE {' AND '.join(clauses)} ORDER BY scope, key, id DESC LIMIT ?",
+                params,
+            )
+            return [_operator_entry(row) for row in rows]
+
+    def list_entries_all(
+        self,
+        *,
+        query: str = "",
+        scope: Scope | None = None,
+        space_id: str | None = None,
+        bot_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Search or list current memory entries for operator console (never exposed over MCP)."""
+        _limit(limit)
+        clauses = ["e.current = 1"]
+        params: list[Any] = []
+        cleaned = query.strip()
+        from_sql = "memory_entries AS e"
+        if cleaned:
+            cleaned = _text(cleaned, "Query", 200)
+            if len(cleaned) >= 3:
+                from_sql = "memory_fts JOIN memory_entries AS e ON e.id = memory_fts.rowid"
+                clauses.append("memory_fts MATCH ?")
+                params.append('"' + cleaned.replace('"', '""') + '"')
+            else:
+                clauses.append("(instr(lower(e.key), lower(?)) > 0 OR instr(lower(e.value), lower(?)) > 0)")
+                params.extend((cleaned, cleaned))
+        if scope is not None:
+            clauses.append("e.scope = ?")
+            params.append(scope)
+        if space_id is not None:
+            clauses.append("e.space_id = ?")
+            params.append(space_id)
+        if bot_id is not None:
+            clauses.append("e.bot_id = ?")
+            params.append(bot_id)
+        params.append(limit)
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT e.* FROM {from_sql} WHERE {' AND '.join(clauses)} ORDER BY e.id DESC LIMIT ?",
+                params,
+            )
+            return [_operator_entry(row) for row in rows]
+
 
 def _current(conn: sqlite3.Connection, scope: str, space: str, bot: str, key: str) -> sqlite3.Row | None:
     return conn.execute(
@@ -489,6 +571,10 @@ def _entry(row: sqlite3.Row) -> dict[str, Any]:
                    "bot_id": row["source_bot"]},
         "verification": {"by": row["verifier"], "reference": row["evidence"]},
     }
+
+
+def _operator_entry(row: sqlite3.Row) -> dict[str, Any]:
+    return {**_entry(row), "space_id": row["space_id"], "bot_id": row["bot_id"]}
 
 
 def _visible_candidates(

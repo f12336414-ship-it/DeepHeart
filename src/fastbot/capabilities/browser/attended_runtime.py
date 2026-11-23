@@ -22,8 +22,7 @@ from uuid import uuid4
 
 from filelock import FileLock, Timeout
 
-from fastbot.capabilities.documents.document_view import _owned_directory
-from fastbot.workflows.engine import private_state_directory
+from fastbot.runtime.state import owned_directory as _owned_directory, private_state_directory
 
 _LEASE_KIND = "fastbot-attended-browser/v2"
 _LEASES_DIR = "attended-browser-leases"

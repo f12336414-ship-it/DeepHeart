@@ -14,15 +14,18 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from filelock import Timeout
 
-from fastbot.capabilities.browser.browser import DEEPSEEK_RESEARCH_URL, AuthorizedOrigin, BrowserService, authentication_needed
+from fastbot.capabilities.browser.browser import AuthorizedOrigin, BrowserService
 from fastbot.capabilities.documents.documents import capture_documents
-from fastbot.workflows.engine import RelayEngine, RelayError, TaskNotFound, capture_readonly_inputs, task_lock, validate_submission_models
+from fastbot.runtime.contracts import DEEPSEEK_RESEARCH_URL, authentication_needed
+from fastbot.runtime.errors import RelayError, TaskNotFound
 from fastbot.runtime.models.model_router import ASSISTANCE_MODEL_ROLES, model_selection
-from fastbot.runtime.storage.runtime_stores import RuntimeStoreProvider, SQLiteRuntimeStores
-from fastbot.scheduling.scheduler import Task, TaskConflict, TaskControl, TaskEvent
+from fastbot.runtime.state import relay_thread, task_lock
 from fastbot.runtime.storage.store import submission_digest
-from fastbot.scheduling.worker import queue_for, relay_thread, submit_coding_task
-from fastbot.capabilities.coding.workspace import repository_root
+from fastbot.runtime.workspace import repository_root
+from fastbot.scheduling.scheduler import Task, TaskConflict, TaskControl, TaskEvent, queue_for
+from fastbot.workflows.engine import RelayEngine, capture_readonly_inputs, validate_submission_models
+from fastbot.workflows.runtime_stores import RuntimeStoreProvider, SQLiteRuntimeStores
+from fastbot.workflows.worker import submit_coding_task
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,11 +37,16 @@ class ApprovalRequest:
 
 
 class TaskChannel(Protocol):
+    def submit_connection(
+        self, request: str, *, bot_id: str = "analyst", task_id: str | None = None, priority: int = 1,
+    ) -> Task: ...
+
     def submit_readonly(
         self, request: str, inputs: Sequence[Path] = (), *, task_id: str | None = None,
         max_hops: int = 6, priority: int = 1, memory_repo: Path | None = None,
         documents: Path | None = None,
         model_overrides: Mapping[str, str] | None = None,
+        bot_id: str = "analyst", choose_tool: bool = False, chat_context: dict | None = None,
     ) -> Task: ...
 
     def submit_coding(self, repo: Path, request: str, test_command: Sequence[str], **options) -> Task: ...
@@ -91,20 +99,36 @@ class LocalChannels:
     def queue(self):
         return queue_for(self.state_dir, stores=self.stores)
 
+    def submit_connection(
+        self, request: str, *, bot_id: str = "analyst", task_id: str | None = None, priority: int = 1,
+    ) -> Task:
+        if not request.strip():
+            raise RelayError("A connection request needs a service")
+        RelayEngine(self.state_dir, stores=self.stores).require_readonly_bot(bot_id)
+        return self.queue.submit({"kind": "connection", "bot_id": bot_id, "request": request},
+                                 task_id=task_id, priority=priority, pool="light")
+
     def submit_readonly(
         self, request: str, inputs: Sequence[Path] = (), *, task_id: str | None = None,
         max_hops: int = 6, priority: int = 1, memory_repo: Path | None = None,
         documents: Path | None = None,
         model_overrides: Mapping[str, str] | None = None,
+        bot_id: str = "analyst", choose_tool: bool = False, chat_context: dict | None = None,
     ) -> Task:
         if not request.strip() or max_hops < 1:
             raise RelayError("A read-only task needs a request and positive hop limit")
-        selection = model_selection(model_overrides, ASSISTANCE_MODEL_ROLES)
+        selection = model_selection(model_overrides, {bot_id})
+        recipient = {"bot_id": bot_id} if bot_id != "analyst" else {}
+        if choose_tool:
+            recipient["choose_tool"] = True
+        if chat_context is not None:
+            recipient["chat_context"] = chat_context
         digest = submission_digest({
             "kind": "assistance", "request": request, "max_hops": max_hops, "priority": priority,
             "memory_repo": str(memory_repo.absolute()) if memory_repo is not None else None,
             "inputs": [str(path.absolute()) for path in inputs],
             "documents": str(documents.absolute()) if documents is not None else None,
+            **recipient,
             **selection,
         })
         task_id = task_id if task_id is not None else uuid4().hex
@@ -120,7 +144,7 @@ class LocalChannels:
                     "snapshot_ids": [],
                 }
                 if existing.payload.get("submitted_sha256") == digest or (
-                    not selection and not inputs and documents is None and existing.pool == "light"
+                    not recipient and not selection and not inputs and documents is None and existing.pool == "light"
                     and existing.priority == priority and existing.payload == legacy
                 ):
                     if inputs or documents is not None:
@@ -131,9 +155,11 @@ class LocalChannels:
                 memory_repo = repository_root(memory_repo)
                 if self.state_dir.is_relative_to(memory_repo):
                     raise RelayError("The FastBot state directory must be outside the memory repository")
+            engine = RelayEngine(self.state_dir, stores=self.stores)
             try:
-                RelayEngine(self.state_dir, stores=self.stores).status(task_id)
+                engine.status(task_id)
             except TaskNotFound:
+                engine.require_readonly_bot(bot_id)
                 validate_submission_models(self.state_dir, selection, stores=self.stores)
                 store = self.stores.artifacts()
                 thread = relay_thread(task_id)
@@ -141,6 +167,7 @@ class LocalChannels:
                     "kind": "assistance", "request": request, "max_hops": max_hops,
                     "memory_repo": str(memory_repo) if memory_repo is not None else None, "snapshot_ids": [],
                     "submitted_sha256": digest,
+                    **recipient,
                     **selection,
                 }
                 if not inputs and documents is None:

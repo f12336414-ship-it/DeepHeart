@@ -10,8 +10,8 @@ import pytest
 
 from fastbot.capabilities.browser import attended, attended_runtime
 from fastbot.capabilities.browser.attended_runtime import AttendedRuntime
-from fastbot.workflows.engine import task_lock
-from fastbot.runtime.storage.runtime_gc import collect_runtime
+from fastbot.runtime.state import task_lock
+from fastbot.workflows.runtime_gc import collect_runtime
 
 
 def test_gc_recovers_only_expired_owned_and_closed_attended_directories(tmp_path):

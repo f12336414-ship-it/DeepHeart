@@ -12,12 +12,13 @@ from langchain_core.messages import ToolMessage
 
 from fastbot.capabilities.browser import attended
 from fastbot.capabilities.browser.attended import serve_handoff
-from fastbot.capabilities.browser.browser import DEEPSEEK_RESEARCH_URL
 from fastbot.entrypoints.channels import LocalChannels
 from fastbot.entrypoints.cli import main
-from fastbot.runtime.storage.runtime_gc import collect_runtime
+from fastbot.runtime.contracts import DEEPSEEK_RESEARCH_URL
+from fastbot.runtime.state import relay_thread
 from fastbot.scheduling.scheduler import TaskConflict
-from fastbot.scheduling.worker import CodingWorker, relay_thread
+from fastbot.workflows.runtime_gc import collect_runtime
+from fastbot.workflows.worker import CodingWorker
 
 from test_assistance import _Scripted, call
 

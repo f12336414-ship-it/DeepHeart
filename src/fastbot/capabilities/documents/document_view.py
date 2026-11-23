@@ -25,10 +25,16 @@ from filelock import Timeout
 from . import document_viewer
 from fastbot.capabilities.browser.desktop_view import DesktopDisplay
 from .documents import DocumentSearch
-from fastbot.workflows.engine import RelayEngine, private_state_directory, queued_task, task_lock
-from fastbot.runtime.storage.runtime_stores import RuntimeStoreProvider, SQLiteRuntimeStores
 from fastbot.runtime.sandbox import LinuxSandbox, PopplerMounts, SandboxLimits, ToolBlockedError, ToolExecutionError
-from fastbot.runtime.storage.store import Artifact, ArtifactLimit
+from fastbot.runtime.state import owned_directory as _owned_directory, private_state_directory, task_lock
+from fastbot.runtime.storage.checkpoints import (
+    RuntimeStoreProvider,
+    SQLiteCheckpointProvider,
+    extract_relay_artifact_ids,
+    read_relay_checkpoint_values,
+)
+from fastbot.runtime.storage.store import Artifact, ArtifactLimit, ArtifactStore
+from fastbot.scheduling.scheduler import queued_task
 
 _MAX_PDF_BYTES = 64 * 1024**2
 _MAX_PAGES = 24
@@ -41,18 +47,6 @@ _LEGACY_SESSION_NAME = re.compile(r"[0-9a-f]{32}")
 _DIRECTORY_SESSION_NAME = re.compile(r"view-[0-9a-f]{32}")
 _LEGACY_LEASE = "fastbot-local-pdf-view/v1"
 _DIRECTORY_LEASE = "fastbot-local-pdf-view/v2"
-
-
-def _owned_directory(parent: Path, path: Path) -> bool:
-    if path.parent != parent or path.is_symlink() or path.is_junction() or path.resolve() != path:
-        return False
-    try:
-        info = path.stat()
-    except OSError:
-        return False
-    return stat.S_ISDIR(info.st_mode) and (os.name != "posix" or (
-        info.st_uid == os.getuid() and info.st_mode & 0o077 == 0
-    ))
 
 
 @contextmanager
@@ -166,12 +160,16 @@ def collect_document_views(state_dir: Path, *, now: float) -> int:
     return removed
 
 
-def _approved_pdf(state_dir: Path, task_id: str, artifact_id: str, provider: RuntimeStoreProvider) -> Artifact:
+def _approved_pdf(state_dir: Path, task_id: str, artifact_id: str, provider: RuntimeStoreProvider | None) -> Artifact:
+    root = state_dir.resolve()
     owner = queued_task(state_dir, task_id, stores=provider)
     thread = f"queue:{task_id}" if owner is not None else task_id
-    refs = RelayEngine(state_dir, stores=provider).runtime_task(thread)
-    allowed = set(refs.artifact_ids if refs else ())
-    artifacts = provider.artifacts()
+    checkpoints = provider.checkpoints if provider is not None else SQLiteCheckpointProvider(root)
+    state = read_relay_checkpoint_values(checkpoints, thread)
+    allowed = extract_relay_artifact_ids(state) if state is not None else set()
+    artifacts = provider.artifacts() if provider is not None else ArtifactStore(root / "relay.sqlite")
+    if state and state.get("document_manifest_id"):
+        allowed.update(DocumentSearch(artifacts, thread, state["document_manifest_id"], state_dir=state_dir).artifact_ids)
     if owner is not None and owner.payload.get("kind") == "assistance":
         allowed.update(owner.payload.get("snapshot_ids", ()))
         manifest = owner.payload.get("document_manifest_id")
@@ -238,8 +236,7 @@ def open_view(
     deadline = time.monotonic() + timeout
     state_dir = state_dir.resolve()
     private_state_directory(state_dir)
-    provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
-    pdf = _approved_pdf(state_dir, task_id, artifact_id, provider)
+    pdf = _approved_pdf(state_dir, task_id, artifact_id, stores)
     sandbox = LinuxSandbox(bwrap=Path(os.getenv("FASTBOT_BWRAP_BIN", "/usr/bin/bwrap")),
                            limits=SandboxLimits(memory_bytes=512 * 1024**2, tasks=32))
     sandbox.cancel_event = active

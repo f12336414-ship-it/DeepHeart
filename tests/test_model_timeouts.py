@@ -16,9 +16,10 @@ import httpx
 import pytest
 from openai import APIStatusError, APITimeoutError
 
-from fastbot.capabilities.assistant.assistance import _ModelBudgetCallback, choose_role, configured_model
-from fastbot.runtime.models.model_router import BudgetStore, ModelRequest, ModelRouter, ModelSpec, ModelSpend, ModelUnavailable
+from fastbot.capabilities.assistant.assistance import choose_role
+from fastbot.runtime.models.client import _ModelBudgetCallback, configured_model
 from fastbot.runtime.models.gateway import _Endpoint, _MODEL_PATH, _ModelHandler, _model_capability
+from fastbot.runtime.models.model_router import BudgetStore, ModelRequest, ModelRouter, ModelSpec, ModelSpend, ModelUnavailable
 from fastbot.runtime.storage.store import EffectStore
 
 

@@ -8,12 +8,14 @@ from threading import Event
 
 import pytest
 
-from fastbot.entrypoints.cli import _run_worker, main
-from fastbot.workflows.engine import RelayEngine, RelayError, task_lock
-from fastbot.capabilities.coding import workspace as workspace_module
 from fastbot.capabilities.coding.runner import CodeResult, ReviewResult, TestResult as RunTestResult, ToolBlockedError, ToolExecutionError
-from fastbot.scheduling.scheduler import TaskConflict
-from fastbot.scheduling.worker import CodingWorker, queue_for, submit_coding_task
+from fastbot.entrypoints.cli import _run_worker, main
+from fastbot.runtime import workspace as workspace_module
+from fastbot.runtime.errors import RelayError
+from fastbot.runtime.state import task_lock
+from fastbot.scheduling.scheduler import TaskConflict, queue_for
+from fastbot.workflows.engine import RelayEngine
+from fastbot.workflows.worker import CodingWorker, submit_coding_task
 
 from test_workspace import git, repo
 
@@ -213,7 +215,8 @@ def test_cli_approved_patch_is_exported_without_running_tools(tmp_path, repo, ca
 
 def test_finalized_relay_schedules_p3_reflection_and_reflection_failure_cannot_change_delivery(tmp_path, repo, monkeypatch):
     from fastbot.bots.lifecycle.performance import PerformanceStore
-    from fastbot.scheduling.worker import CodingWorker, queue_for
+    from fastbot.scheduling.scheduler import queue_for
+    from fastbot.workflows.worker import CodingWorker
 
     state = tmp_path / "state"
     runner = FixtureRunner()
@@ -242,7 +245,7 @@ def test_finalized_relay_schedules_p3_reflection_and_reflection_failure_cannot_c
 
 
 def test_reflection_sweep_closes_crash_after_queue_delivery(tmp_path, repo, monkeypatch):
-    from fastbot.scheduling import worker as worker_module
+    from fastbot.workflows import worker as worker_module
 
     state = tmp_path / "state"
     queue = worker_module.queue_for(state)
@@ -532,9 +535,9 @@ def test_follow_up_steer_rollback_on_cancel_watchdog_and_cli_model_preflight(tmp
     from types import SimpleNamespace
 
     from fastbot.entrypoints import cli as cli_mod
-    from fastbot.workflows.engine import RelayCancelled
-    from fastbot.scheduling.scheduler import TaskControl, TaskQueue
+    from fastbot.runtime.errors import RelayCancelled
     from fastbot.runtime.storage.store import EffectStore
+    from fastbot.scheduling.scheduler import TaskControl, TaskQueue
 
     # 1. Steer after review approval during follow_up re-routes to coder and hides approved_tree/patch.
     state = tmp_path / "steer_state"

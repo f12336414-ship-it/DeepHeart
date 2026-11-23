@@ -10,12 +10,12 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from fastbot.memory.memory import MemoryPrincipal, MemoryStore
 from fastbot.entrypoints.channels import LocalChannels
+from fastbot.memory.memory import MemoryPrincipal, MemoryStore
 from fastbot.memory.memory_harvest import harvest_authorized_artifacts
 from fastbot.runtime.models.model_router import BudgetStore, ModelRouter, ModelSpec
 from fastbot.runtime.storage.store import ArtifactStore
-from fastbot.scheduling.worker import CodingWorker, submit_coding_task
+from fastbot.workflows.worker import CodingWorker, submit_coding_task
 
 from test_assistance import _Scripted, call
 from test_relay import FixtureRunner, _TEST

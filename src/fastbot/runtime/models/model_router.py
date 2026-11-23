@@ -103,7 +103,7 @@ class ModelSpec:
 
     def __post_init__(self) -> None:
         if (not self.id.strip() or not self.name.strip() or not self.provider.strip()
-                or self.protocol not in {"codex", "claude", "agy", "internal"} or self.tier not in MODEL_TIERS):
+                or self.protocol not in {"codex", "claude", "agy", "acp", "internal"} or self.tier not in MODEL_TIERS):
             raise ValueError("Model ID, provider, protocol and supported tier are required")
         if type(self.context_tokens) is not int or self.context_tokens < 1 or type(self.max_output_tokens) is not int or self.max_output_tokens < 1:
             raise ValueError("Model token limits must be positive integers")

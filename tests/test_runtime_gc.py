@@ -9,19 +9,21 @@ from types import SimpleNamespace
 
 import pytest
 
-from fastbot.entrypoints.channels import LocalChannels
-from fastbot.capabilities.assistant.assistant_runtime import AssistantJournal, assistant_checkpoint_root, assistant_operation_key
-from fastbot.workflows.engine import RelayEngine, RelayError, assistant_graph_thread, task_lock
-from fastbot.runtime.models.model_router import BudgetStore, ModelSpec, TokenUsage
 from fastbot.bots.registry import BotCard, BotRegistry
-from fastbot.runtime.risk_policy import publication_approval
+from fastbot.capabilities.assistant.assistant_runtime import AssistantJournal, assistant_checkpoint_root, assistant_operation_key
 from fastbot.capabilities.coding.runner import coder_session_root, review_session_root
-from fastbot.runtime.storage import runtime_gc
-from fastbot.runtime.storage.runtime_gc import collect_runtime
-from fastbot.runtime.storage.runtime_stores import SQLiteCheckpointProvider, SQLiteRuntimeStores
-from fastbot.scheduling.scheduler import TaskConflict, TaskQueue
+from fastbot.entrypoints.channels import LocalChannels
+from fastbot.runtime.errors import RelayError
+from fastbot.runtime.models.model_router import BudgetStore, ModelSpec, TokenUsage
+from fastbot.runtime.risk_policy import publication_approval
+from fastbot.runtime.state import assistant_graph_thread, relay_thread, task_lock
 from fastbot.runtime.storage.store import ArtifactStore, EffectStore, IndeterminateEffect
-from fastbot.scheduling.worker import CodingWorker, queue_for, relay_thread, submit_publication_approval
+from fastbot.scheduling.scheduler import TaskConflict, TaskQueue, queue_for
+from fastbot.workflows import runtime_gc
+from fastbot.workflows.engine import RelayEngine
+from fastbot.workflows.runtime_gc import collect_runtime
+from fastbot.workflows.runtime_stores import SQLiteCheckpointProvider, SQLiteRuntimeStores
+from fastbot.workflows.worker import CodingWorker, submit_publication_approval
 from test_assistance import _Scripted, call
 from test_publication import remote
 from test_relay import FixtureRunner, _TEST
@@ -445,9 +447,8 @@ def test_gc_recovers_unacknowledged_intakes_without_removing_accepted_or_active_
 import os
 import sys
 from pathlib import Path
-from fastbot.workflows.engine import task_lock
+from fastbot.runtime.state import relay_thread, task_lock
 from fastbot.runtime.storage.store import ArtifactStore
-from fastbot.scheduling.worker import relay_thread
 
 state = Path(sys.argv[1])
 thread = relay_thread('abandoned')

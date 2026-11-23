@@ -8,23 +8,36 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import asdict
 from graphlib import TopologicalSorter
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from fastbot.capabilities.assistant.assistance import configured_model, invoke_structured
-from fastbot.entrypoints.channels import LocalChannels
-from .engine import (RelayEngine, RelayError, TaskNotFound, capture_readonly_inputs, private_state_directory,
-                     task_lock, validate_submission_models)
+from fastbot.runtime.errors import RelayError, TaskNotFound
+from fastbot.runtime.models.client import configured_model, invoke_structured
 from fastbot.runtime.models.model_router import (ASSISTANCE_MODEL_ROLES, CODING_MODEL_ROLES, BudgetLimit, ModelRequest,
                            ModelUnavailable, model_selection)
 from fastbot.runtime.sandbox import ToolBlockedError
-from fastbot.scheduling.scheduler import Task, TaskConflict, TaskQueue, TaskSubmission
-from fastbot.runtime.storage.runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
+from fastbot.runtime.state import private_state_directory, relay_thread, task_lock
 from fastbot.runtime.storage.store import EffectNotStarted, _json, submission_digest
-from fastbot.scheduling.worker import queue_for, relay_thread
-from fastbot.capabilities.coding.workspace import WorkspaceError, repository_head, repository_root
+from fastbot.runtime.workspace import WorkspaceError, repository_head, repository_root
+from fastbot.scheduling.scheduler import Task, TaskConflict, TaskQueue, TaskSubmission, queue_for
+from .engine import RelayEngine, capture_readonly_inputs, validate_submission_models
+from .runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
+
+
+class _ControlChannel(Protocol):
+    state_dir: Path
+    stores: RuntimeStoreProvider
+    queue: TaskQueue
+
+    def steer(
+        self, task_id: str, instruction: str, *, operation_id: str | None = None, expected_version: int | None = None,
+    ) -> Any: ...
+
+    def cancel(
+        self, task_id: str, *, operation_id: str | None = None, expected_version: int | None = None,
+    ) -> Task: ...
 
 
 _CANCEL_COMMAND = re.compile(
@@ -155,7 +168,7 @@ def _intake(
 
 
 def apply_control_request(
-    channels: LocalChannels,
+    channels: _ControlChannel,
     request: str,
     visible_task_ids: Sequence[str],
     *,
@@ -223,7 +236,7 @@ def apply_control_request(
 
 
 def _apply_control(
-    channels: LocalChannels, decision: ControlDecision, operation_id: str, *,
+    channels: _ControlChannel, decision: ControlDecision, operation_id: str, *,
     reference: str | None, visible: Collection[str] | None = None,
 ) -> dict:
     outcome = {"operation_id": operation_id, **decision.model_dump()}
@@ -252,7 +265,7 @@ def _apply_control(
 
 
 def resolve_request(
-    channels: LocalChannels,
+    channels: _ControlChannel,
     request: str,
     *,
     allowed_roles: frozenset[str],

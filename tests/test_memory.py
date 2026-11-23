@@ -73,8 +73,8 @@ def test_redact_caps_reject_pagination_and_gc_candidates(tmp_path):
     import json as json_mod
 
     from fastbot.entrypoints.cli import main
-    from fastbot.memory.memory_harvest import redact
-    from fastbot.runtime.storage.runtime_gc import collect_runtime
+    from fastbot.runtime.redaction import redact
+    from fastbot.workflows.runtime_gc import collect_runtime
 
     sample = (
         "AWS_SECRET_ACCESS_KEY=SuperSecret99 "

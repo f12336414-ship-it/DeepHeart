@@ -4,8 +4,12 @@ version = "0.1.0"
 description = "Durable, isolated coding-task relays"
 requires-python = ">=3.12"
 dependencies = [
+    "agent-client-protocol>=1.0,<2",
+    "cryptography>=46",
     "deepagents>=0.7.40,<0.8",
     "filelock>=3.18,<4",
+    "imapclient>=4.3,<5",
+    "jmespath>=1,<2",
     "langchain>=1,<2",
     "langchain-openai>=1,<2",
     "langgraph>=1,<2",
@@ -14,6 +18,9 @@ dependencies = [
     "mcp>=1.26,<2",
     "pydantic>=2,<3",
     "pyyaml>=6,<7",
+    "qqbot-agent-sdk==1.2.2",
+    "redis>=6,<9",
+    "segno>=1.6,<2",
     "tzdata>=2025.2; sys_platform == 'win32'",
 ]
 
@@ -32,3 +39,4 @@ testpaths = ["tests"]
 
 [tool.setuptools.package-data]
 "fastbot.capabilities.browser" = ["browser_worker.cjs", "attended_chat.cjs", "csdn_search.cjs", "attended_extension/*"]
+"fastbot.entrypoints.web" = ["static/*", "static/assets/*"]

@@ -8,10 +8,14 @@ from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 
-from .performance import PerformanceSample
+from .performance import PerformanceSample, PerformanceStore
 from fastbot.bots.registry import BotCard, BotRegistry, RegistryConflict
-from fastbot.runtime.storage.runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
-from fastbot.runtime.storage.store import EffectNotStarted, _json, _SQLite
+from fastbot.runtime.models import client as model_client
+from fastbot.runtime.models.model_router import BudgetLimit, ModelRequest, ModelUnavailable
+from fastbot.runtime.redaction import redact
+from fastbot.runtime.sandbox import ToolBlockedError
+from fastbot.runtime.storage.checkpoints import RuntimeStoreProvider, resolve_model_router
+from fastbot.runtime.storage.store import EffectNotStarted, EffectStore, _json, _SQLite
 
 
 _SCHEMA = """
@@ -92,9 +96,9 @@ class OptimizationStore:
     """Project-scoped evaluation, trial assignments and release decisions."""
 
     def __init__(self, state_dir: Path, *, stores: RuntimeStoreProvider | None = None) -> None:
-        self._stores = stores if stores is not None else SQLiteRuntimeStores(state_dir)
-        self._extensions = RuntimeStoreExtensions(state_dir, self._stores)
-        self._db = _SQLite(state_dir / "optimization.sqlite", _SCHEMA)
+        self._state_dir = state_dir.resolve()
+        self._stores = stores
+        self._db = _SQLite(self._state_dir / "optimization.sqlite", _SCHEMA)
         with self._db.write() as conn:
             columns = {row["name"] for row in conn.execute("PRAGMA table_info(optimization_trials)")}
             if "authority_version" not in columns:
@@ -103,6 +107,14 @@ class OptimizationStore:
             if "hold_reason" not in columns:
                 conn.execute("ALTER TABLE optimization_trials ADD COLUMN hold_reason TEXT")
 
+    def _effects(self) -> EffectStore:
+        return self._stores.effects() if self._stores is not None else EffectStore(self._state_dir / "relay.sqlite")
+
+    def _performance(self) -> PerformanceStore:
+        if self._stores is not None and callable(getattr(self._stores, "performance", None)):
+            return self._stores.performance()
+        return PerformanceStore(self._state_dir / "reflection.sqlite")
+
     def trial(self, role: str, space: str) -> dict | None:
         with self._db.connect() as conn:
             row = conn.execute(
@@ -110,6 +122,17 @@ class OptimizationStore:
                 (role, space),
             ).fetchone()
         return dict(row) if row else None
+
+    def trials_for_role(self, role: str, *, limit: int = 10) -> list[dict]:
+        """List recent project-scoped optimization trials for one role."""
+        with self._db.connect() as conn:
+            return [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM optimization_trials WHERE role = ? ORDER BY id DESC LIMIT ?",
+                    (role, max(1, min(int(limit), 50))),
+                )
+            ]
 
     def protected_roles(self) -> set[str]:
         with self._db.connect() as conn:
@@ -181,12 +204,12 @@ class OptimizationStore:
         ids = {case.task_id for case in cases}
         if len(ids) < _MIN_HISTORY or len(ids) != len(cases):
             return {**trial, "reason": "insufficient_distinct_cases"}
-        if not self._extensions.performance().contains_tasks(role, space, ids):
+        if not self._performance().contains_tasks(role, space, ids):
             raise PermissionError("Every replay case must refer to a verified historical task in this project")
         baseline = registry.get_version(role, trial["baseline_version"], include_candidate=True)
         candidate = registry.get_version(role, trial["candidate_version"], include_candidate=True)
         evidence = []
-        effects = self._stores.effects()
+        effects = self._effects()
         for case in cases:
             answers = []
             for version in (baseline, candidate):
@@ -222,7 +245,7 @@ class OptimizationStore:
         ids = {case.task_id for case in cases}
         if len(ids) < _MIN_HISTORY or len(ids) != len(cases):
             raise ValueError("Use at least three distinct historical cases")
-        if not self._extensions.performance().contains_tasks(role, space, ids):
+        if not self._performance().contains_tasks(role, space, ids):
             raise PermissionError("The approved corpus contains cases outside this project's verified history")
         with self._db.write() as conn:
             conn.execute("""
@@ -256,17 +279,12 @@ class OptimizationStore:
         self, registry: BotRegistry, role: str, space: str, cases: tuple[ReplayCase, ...], *, digest: str,
         allowance: int | None = None,
     ) -> dict:
-        from fastbot.capabilities.assistant.assistance import configured_model
-        from fastbot.memory.memory_harvest import redact
-        from fastbot.runtime.models.model_router import BudgetLimit, ModelRequest, ModelUnavailable
-        from fastbot.runtime.sandbox import ToolBlockedError
-
         trial = self.trial(role, space)
         if trial is None:
             raise RegistryConflict("Stage a candidate before replay")
         selection_id = _json(["replay-model", trial["id"], digest])
-        effects = self._stores.effects()
-        router = self._extensions.model_router()
+        effects = self._effects()
+        router = resolve_model_router(self._state_dir, self._stores)
         if router is None:
             return self._hold(trial, "billing_not_configured")
 
@@ -288,7 +306,7 @@ class OptimizationStore:
             if spec is None or (allowance is not None and spec.charge(spec.upper_bound(spec.max_output_tokens)) * 2 * len(cases) > allowance):
                 raise EffectNotStarted("The bound replay model no longer fits the authorized allowance")
             try:
-                model = configured_model(
+                model = model_client.configured_model(
                     router=router, routing=ModelRequest(operation_id, "replay", frozenset(), tier="fast", priority=3, explicit_model=model_id),
                 )
             except (BudgetLimit, ModelUnavailable, ToolBlockedError) as exc:
@@ -335,7 +353,7 @@ class OptimizationStore:
         if sample.succeeded_for_role and not sample.reworks:
             self.observe(sample)
             return True
-        eligibility = getattr(self._extensions.performance(), "optimization_eligibility", None)
+        eligibility = getattr(self._performance(), "optimization_eligibility", None)
         if not callable(eligibility):
             return False
         self._observe(sample, registry=registry, tracked=eligibility(sample))

@@ -6,8 +6,8 @@ import pytest
 from langchain_core.messages import HumanMessage, ToolMessage
 
 from fastbot.entrypoints.cli import main
+from fastbot.scheduling.scheduler import queue_for
 from fastbot.workflows.engine import RelayEngine
-from fastbot.scheduling.worker import queue_for
 
 from test_assistance import _Scripted, call
 from test_relay import FixtureRunner, _TEST

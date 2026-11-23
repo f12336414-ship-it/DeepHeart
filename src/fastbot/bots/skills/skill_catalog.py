@@ -92,6 +92,25 @@ class SkillCatalog:
             ).fetchone()
         return ReadOnlySkill(**json.loads(row["record"])) if row is not None else None
 
+    def list_bindings(self, *, bot_id: str | None = None, limit: int = 50) -> list[dict]:
+        """List persisted skill bindings, optionally filtered by bot ID."""
+        capped = max(1, min(int(limit), 100))
+        with self._db.connect() as conn:
+            if bot_id is not None:
+                rows = conn.execute(
+                    "SELECT task_id, bot_id, record FROM scoped_skill_bindings WHERE bot_id = ? ORDER BY rowid DESC LIMIT ?",
+                    (bot_id, capped),
+                )
+            else:
+                rows = conn.execute(
+                    "SELECT task_id, bot_id, record FROM scoped_skill_bindings ORDER BY rowid DESC LIMIT ?",
+                    (capped,),
+                )
+            return [
+                {"task_id": row["task_id"], "bot_id": row["bot_id"], **json.loads(row["record"])}
+                for row in rows
+            ]
+
     def _pin(self, scope: str, bot_id: str, skill: ReadOnlySkill) -> ReadOnlySkill:
         with self._db.write() as conn:
             conn.execute(

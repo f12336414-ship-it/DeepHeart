@@ -13,8 +13,10 @@ import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from fastbot.capabilities.assistant.assistance import IntakeDecision, choose_role, configured_model
-from fastbot.workflows.engine import RelayEngine, RelayError
+from fastbot.capabilities.assistant.assistance import IntakeDecision, choose_role
+from fastbot.runtime.errors import RelayError
+from fastbot.runtime.models.client import configured_model
+from fastbot.workflows.engine import RelayEngine
 from fastbot.memory.memory import MemoryPrincipal, MemoryStore
 from fastbot.capabilities.coding.runner import ToolBlockedError
 from test_workspace import repo
@@ -38,7 +40,8 @@ def call(tool_name, call_id, **args):
 @pytest.mark.parametrize("max_hops", [1, 2])
 def test_queued_readonly_steering_fences_a_completed_failure(tmp_path, max_hops):
     from fastbot.entrypoints.channels import LocalChannels
-    from fastbot.scheduling.worker import CodingWorker, relay_thread
+    from fastbot.runtime.state import relay_thread
+    from fastbot.workflows.worker import CodingWorker
 
     channels = LocalChannels(tmp_path / "state")
     attachment = tmp_path / "hours.txt"
@@ -398,7 +401,7 @@ ChatOpenAI._agenerate = interrupt_after_model_receipt
             assert conn.execute("SELECT status, count(*) FROM model_billing GROUP BY status ORDER BY status").fetchall() == [
                 ("reserved", 1), ("settled", 1),
             ]
-        from fastbot.runtime.storage.runtime_gc import collect_runtime
+        from fastbot.workflows.runtime_gc import collect_runtime
 
         gc = collect_runtime(state, retention_seconds=0)
         assert gc.assistant_checkpoints_removed == gc.assistant_model_bodies_compacted == 0
@@ -433,7 +436,7 @@ ChatOpenAI._agenerate = interrupt_after_model_receipt
         with sqlite3.connect(state / "models.sqlite") as conn:
             assert conn.execute("SELECT status, count(*) FROM model_billing GROUP BY status").fetchall() == [("settled", 4)]
     if interruption == "none":
-        from fastbot.runtime.storage.runtime_gc import collect_runtime
+        from fastbot.workflows.runtime_gc import collect_runtime
 
         checkpoints = state / "assistant-checkpoints"
         assert len(list(checkpoints.rglob("graph.sqlite"))) == 1
@@ -614,10 +617,10 @@ def test_readonly_internal_bot_retrieves_same_project_memory_from_external_bot(t
 @pytest.mark.parametrize("legacy_ids", [False, True])
 def test_native_fork_correlates_lane_outcomes_and_preserves_partial_success(tmp_path, monkeypatch, legacy_ids):
     from fastbot.capabilities.assistant.assistance import AgentLane
-    from fastbot.workflows.engine import assistant_graph_thread, fork_graph_thread
+    from fastbot.runtime.state import assistant_graph_thread, fork_graph_thread
     from fastbot.workflows.parallel import run_fork
-    from fastbot.runtime.storage.runtime_gc import collect_runtime
-    from fastbot.runtime.storage.runtime_stores import SQLiteRuntimeStores
+    from fastbot.workflows.runtime_gc import collect_runtime
+    from fastbot.workflows.runtime_stores import SQLiteRuntimeStores
 
     barrier = Barrier(2, timeout=12)
     opening = _Scripted(responses=[
@@ -714,7 +717,8 @@ def test_queued_fork_reflection_attributes_usage_failure_and_steering_once(tmp_p
     from fastbot.runtime.models.model_router import TokenUsage
     from fastbot.bots.lifecycle.performance import PerformanceStore, record_relay_result
     from fastbot.bots.registry import BotCard, BotRegistry
-    from fastbot.scheduling.worker import CodingWorker, relay_thread
+    from fastbot.runtime.state import relay_thread
+    from fastbot.workflows.worker import CodingWorker
 
     state = tmp_path / "state"
     registry = BotRegistry(state / "relay.sqlite")

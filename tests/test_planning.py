@@ -3,10 +3,10 @@ import json
 import pytest
 
 from fastbot.entrypoints.cli import main
-from fastbot.workflows.planning import BatchPlan, RequestDecision, enqueue_batch
-from fastbot.scheduling.scheduler import TaskConflict, TaskQueue, TaskSubmission
 from fastbot.runtime.storage.store import ArtifactStore
-from fastbot.scheduling.worker import CodingWorker
+from fastbot.scheduling.scheduler import TaskConflict, TaskQueue, TaskSubmission
+from fastbot.workflows.planning import BatchPlan, RequestDecision, enqueue_batch
+from fastbot.workflows.worker import CodingWorker
 
 from test_assistance import _Scripted, call
 from test_relay import _TEST, FixtureRunner

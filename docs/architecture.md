@@ -205,28 +205,30 @@ flowchart TD
 - **直接复用**：`langgraph`（状态图/`Command`/`Send`/Checkpointer/`BaseStore`）、`deepagents`（`create_deep_agent`/`BaseSandbox`/`Skills`/`Memory`/`HumanInTheLoop`）、`langmem`（热路径工具与后台提炼复盘）、`langchain`（`init_chat_model`/`with_fallbacks`）、`langchain-mcp-adapters`、Linux 原生 `bubblewrap` + `systemd-run (cgroup v2)` + `socat` + `Xvfb/noVNC`、外部 Codex / Claude Code / AGY / `browser-use` / `computer_use`。
 - **自己写的薄核心**：存储与对外端口抽象、`BwrapSandbox` 与 UDS 出口代理、纯通讯录与进化版 Swarm 接力图、前台 Intake 与优先级队列、多模型路由器、统一记忆中枢（MCP + 投影 + 收割器）、Skill 三关体检与自优化回滚、Bot 配方导出导入。
 
-### 代码目录骨架（Python）
+### 代码目录骨架（Python · 6 级严格分层有向无环图）
+> 顶层依赖仅允许严格向下（由 `tests/test_architecture.py` 通过 AST 自动拦截）：`L5 entrypoints` → `L4 workflows` → `L3 capabilities` → `L2 bots` → `L1 scheduling / L1 memory` → `L0 runtime`（`scheduling` 与 `memory` 互不依赖，包级与模块级零循环依赖）。
+
 ```text
 fastbot/
 ├── pyproject.toml
 ├── docs/architecture.md
 ├── src/fastbot/
-│   ├── entrypoints/       # CLI、任务与审批接口、事件触发
-│   ├── scheduling/        # 队列、租约、worker、定时检查
-│   ├── workflows/         # 任务规划、接力状态、并行分支和交付条件
-│   ├── capabilities/      # 执行任务所需的工具
-│   │   ├── coding/        # 编码、测试、工作区与 Git 发布
-│   │   ├── browser/       # 浏览器、交互扩展与虚拟屏
-│   │   ├── documents/     # 文档检索与预览
-│   │   └── assistant/     # 只读助手与隔离运行入口
-│   ├── runtime/           # 沙箱与操作权限
-│   │   ├── models/        # 模型路由、请求网关与用量
-│   │   └── storage/       # 存储初始化、产物、操作回执与清理
-│   ├── bots/              # 角色注册与配方
-│   │   ├── skills/        # 技能验证、签核与装配
-│   │   └── lifecycle/     # 使用统计、复盘、优化与归档
-│   └── memory/            # 项目记忆、检索、权限与 MCP
-└── tests/
+│   ├── entrypoints/       # [L5] CLI、任务与审批接口、事件触发、生命周期与技能编排入口
+│   ├── workflows/         # [L4] 任务规划、接力引擎、队列 Worker、并行分支、复盘与运行时 GC/Stores
+│   ├── capabilities/      # [L3] 执行任务所需的工具能力
+│   │   ├── coding/        # 编码、测试、工作区协调与 Git 发布
+│   │   ├── browser/       # 浏览器、交互扩展、认证接管与虚拟屏
+│   │   ├── documents/     # 文档检索与只读预览
+│   │   └── assistant/     # 只读助手编排与隔离运行入口
+│   ├── bots/              # [L2] 角色注册、权限校验与配方
+│   │   ├── skills/        # 技能检索、三关探针签核与装配
+│   │   └── lifecycle/     # 使用统计、效果评估与自优化（canary/回滚）
+│   ├── scheduling/        # [L1] 优先级队列、租约控制与触发去重
+│   ├── memory/            # [L1] 项目记忆、检索、收割、管理与 Memory MCP
+│   └── runtime/           # [L0] 沙箱、安全红线、工作区、错误/线程契约与脱敏
+│       ├── models/        # 模型网关、路由、预算与客户端构造
+│       └── storage/       # 存储接口契约、Checkpointer、产物与幂等效应账本
+└── tests/                 # 含 test_architecture.py 依赖拓扑与零环 AST 守护
 ```
 
 ---

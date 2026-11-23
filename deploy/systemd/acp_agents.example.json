@@ -1,0 +1,43 @@
+{
+  "default_agent": "codex",
+  "agents": [
+    {
+      "agent_id": "codex",
+      "name": "Codex ACP",
+      "command": ["codex-acp"],
+      "env": {
+        "OPENAI_API_KEY": "${FASTBOT_MODEL_API_KEY}"
+      },
+      "permission_policy": "allow_all",
+      "timeout_seconds": 600
+    },
+    {
+      "agent_id": "agy",
+      "name": "Antigravity / Gemini CLI ACP",
+      "command": ["agy", "acp"],
+      "env": {
+        "GEMINI_API_KEY": "${FASTBOT_AGY_API_KEY}"
+      },
+      "permission_policy": "allow_read",
+      "timeout_seconds": 600
+    },
+    {
+      "agent_id": "claude",
+      "name": "Claude Agent ACP",
+      "command": ["claude-agent-acp"],
+      "env": {
+        "ANTHROPIC_API_KEY": "${FASTBOT_CLAUDE_API_KEY}"
+      },
+      "permission_policy": "allow_read",
+      "timeout_seconds": 600
+    },
+    {
+      "agent_id": "opencode",
+      "name": "OpenCode ACP",
+      "command": ["opencode", "acp"],
+      "passthrough_env": ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"],
+      "permission_policy": "allow_all",
+      "timeout_seconds": 600
+    }
+  ]
+}

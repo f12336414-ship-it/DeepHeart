@@ -16,35 +16,38 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from fastbot.runtime.acp import (
+    AcpAgentRegistry,
+    AcpEventHandler,
+    SdkAcpClient,
+    parse_tool_spec,
+    resolve_bot_execution,
+)
 from fastbot.runtime.models.gateway import _AgentName, _Endpoint, _LAST_CAPABILITY_DIAGNOSTICS, _model_capability
-from fastbot.runtime.models.model_router import BudgetLimit, ModelUnavailable
+from fastbot.runtime.models.model_router import BudgetLimit, ModelRouter, ModelUnavailable
 from fastbot.runtime.sandbox import LinuxSandbox, ToolBlockedError, ToolExecutionError
-from fastbot.runtime.storage.runtime_stores import SQLiteRuntimeStores
+
+from .acp_adapter import AcpCodingAdapter
+from .types import CodeResult, ReviewResult, TestResult
 
 if TYPE_CHECKING:
     from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-    from fastbot.runtime.models.model_router import ModelRequest, ModelRouter
+    from fastbot.runtime.models.model_router import ModelRequest
 
-__all__ = ["CodeResult", "ReviewResult", "TestResult", "ToolBlockedError", "ToolExecutionError", "ToolRunner"]
+RoleToolName = Literal["codex", "claude", "agy", "acp"]
 
-
-@dataclass(frozen=True)
-class CodeResult:
-    summary: str
-    session_id: str | None
-
-
-@dataclass(frozen=True)
-class TestResult:
-    returncode: int
-    summary: str
-
-
-@dataclass(frozen=True)
-class ReviewResult:
-    decision: Literal["approve", "reject"]
-    summary: str
-    session_id: str | None = None
+__all__ = [
+    "CodeResult",
+    "ReviewResult",
+    "RoleToolName",
+    "TestResult",
+    "ToolBlockedError",
+    "ToolExecutionError",
+    "ToolRunner",
+    "configured_role_acp_agent",
+    "configured_role_protocol",
+    "role_tool_overridden_by_env",
+]
 
 
 _REVIEW_SCHEMA = {
@@ -114,16 +117,22 @@ class ToolRunner:
         *,
         agent_timeout: float = 600,
         test_timeout: float = 120,
-        coder_tool: _AgentName = "codex",
-        reviewer_tool: _AgentName = "codex",
+        coder_tool: RoleToolName = "codex",
+        reviewer_tool: RoleToolName = "codex",
         claude: Path = Path("/usr/local/bin/claude"),
         agy: Path = Path("/usr/local/bin/agy"),
+        acp_coder: AcpCodingAdapter | None = None,
+        acp_reviewer: AcpCodingAdapter | None = None,
+        acp_event_handler: AcpEventHandler | None = None,
     ) -> None:
         self.state_dir = state_dir
         self.sandbox = sandbox
         self.executables = {"codex": codex, "claude": claude, "agy": agy}
         self.coder_tool = coder_tool
         self.reviewer_tool = reviewer_tool
+        self.acp_coder = acp_coder
+        self.acp_reviewer = acp_reviewer
+        self.acp_event_handler = acp_event_handler
         self._claude_restricted = False
         if "claude" in (coder_tool, reviewer_tool):
             restricted = os.getenv("FASTBOT_CLAUDE_RESTRICTED", "0")
@@ -138,8 +147,22 @@ class ToolRunner:
 
     @classmethod
     def from_environment(cls, state_dir: Path) -> ToolRunner:
-        coder = configured_role_protocol("coder")
-        reviewer = configured_role_protocol("reviewer")
+        coder = configured_role_protocol("coder", state_dir=state_dir)
+        reviewer = configured_role_protocol("reviewer", state_dir=state_dir)
+        acp_coder = None
+        acp_reviewer = None
+        if "acp" in (coder, reviewer):
+            registry = AcpAgentRegistry.from_environment(state_dir=state_dir)
+            if coder == "acp":
+                coder_profile = registry.resolve_for_role(
+                    "coder", explicit_agent_id=configured_role_acp_agent("coder", state_dir=state_dir)
+                )
+                acp_coder = AcpCodingAdapter(SdkAcpClient(coder_profile), state_dir=state_dir)
+            if reviewer == "acp":
+                reviewer_profile = registry.resolve_for_role(
+                    "reviewer", explicit_agent_id=configured_role_acp_agent("reviewer", state_dir=state_dir)
+                )
+                acp_reviewer = AcpCodingAdapter(SdkAcpClient(reviewer_profile), state_dir=state_dir)
         return cls(
             state_dir,
             LinuxSandbox(bwrap=Path(os.getenv("FASTBOT_BWRAP_BIN", "/usr/bin/bwrap")),
@@ -150,25 +173,44 @@ class ToolRunner:
             coder_tool=coder, reviewer_tool=reviewer,
             claude=Path(os.getenv("FASTBOT_CLAUDE_BIN", "/usr/local/bin/claude")),
             agy=Path(os.getenv("FASTBOT_AGY_BIN", "/usr/local/bin/agy")),
+            acp_coder=acp_coder,
+            acp_reviewer=acp_reviewer,
         )
 
-    def preflight(self) -> None:
-        self.sandbox.preflight(model_capability=True)
-        routed = (self._model_router() is not None if self._model_router is not None
-                  else bool(os.getenv("FASTBOT_MODEL_ROUTER_CONFIG")))
-        for name, model in {(self.coder_tool, self.coder_model), (self.reviewer_tool, self.reviewer_model)}:
-            executable = self.sandbox._executable(self.executables[name])
-            variable = f"FASTBOT_{name.upper()}_BIN"
-            try:
-                with executable.open("rb") as binary:
-                    if binary.read(4) != b"\x7fELF":
-                        raise ToolBlockedError(f"{variable} must point to the native Linux {name} executable")
-            except OSError as exc:
-                raise ToolBlockedError(f"could not read {variable}") from exc
-            if not routed:
-                _check_wire_model(name, model)
-            _Endpoint.from_environment(name)
+    def _preflight_roles(self, roles: Sequence[Literal["coder", "reviewer"]]) -> None:
+        selected = [
+            (self.coder_tool, self.coder_model) if role == "coder" else (self.reviewer_tool, self.reviewer_model)
+            for role in roles
+        ]
+        native_roles = [(name, model) for name, model in selected if name != "acp"]
+        if native_roles:
+            self.sandbox.preflight(model_capability=True)
+            routed = (self._model_router() is not None if self._model_router is not None
+                      else bool(os.getenv("FASTBOT_MODEL_ROUTER_CONFIG")))
+            for name, model in set(native_roles):
+                executable = self.sandbox._executable(self.executables[name])
+                variable = f"FASTBOT_{name.upper()}_BIN"
+                try:
+                    with executable.open("rb") as binary:
+                        if binary.read(4) != b"\x7fELF":
+                            raise ToolBlockedError(f"{variable} must point to the native Linux {name} executable")
+                except OSError as exc:
+                    raise ToolBlockedError(f"could not read {variable}") from exc
+                if not routed:
+                    _check_wire_model(name, model)
+                _Endpoint.from_environment(name)
+        if "coder" in roles and self.coder_tool == "acp":
+            if self.acp_coder is None:
+                raise ToolBlockedError("coder tool is configured as acp without an ACP adapter")
+            self.acp_coder.preflight()
+        if "reviewer" in roles and self.reviewer_tool == "acp":
+            if self.acp_reviewer is None:
+                raise ToolBlockedError("reviewer tool is configured as acp without an ACP adapter")
+            self.acp_reviewer.preflight()
         self._prepare_state()
+
+    def preflight(self) -> None:
+        self._preflight_roles(("coder", "reviewer"))
 
     def set_cancel_event(self, event: threading.Event) -> None:
         self.sandbox.cancel_event = event
@@ -182,15 +224,53 @@ class ToolRunner:
             metadata = self.state_dir.lstat()
         except OSError as exc:
             raise ToolBlockedError("could not create private FastBot session directory") from exc
-        if self.state_dir.is_symlink() or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+        if self.state_dir.is_symlink() or (
+            hasattr(os, "getuid") and (metadata.st_uid != os.getuid() or metadata.st_mode & 0o077)
+        ):
             raise ToolBlockedError("FastBot session directory requires controller ownership and mode 0700")
         return self.state_dir.resolve()
+
+    def _resolve_acp_model(self, routing: ModelRequest | None, fallback_model: str) -> str | None:
+        fallback = fallback_model.strip() or None
+        if routing is None:
+            return fallback
+        try:
+            router = (self._model_router() if self._model_router is not None
+                      else ModelRouter.from_environment(self.state_dir.parent / "models.sqlite"))
+            if router is not None:
+                try:
+                    return router.prepare(routing, protocol="acp").spec.name
+                except ModelUnavailable:
+                    if routing.explicit_model is not None:
+                        raise
+                    return fallback
+            if routing.explicit_model is not None:
+                raise ModelUnavailable("The task's explicit model requires FASTBOT_MODEL_ROUTER_CONFIG")
+        except (ValueError, ModelUnavailable, BudgetLimit) as exc:
+            raise ToolBlockedError(str(exc)) from exc
+        return fallback
 
     def code(
         self, prompt: str, worktree: Path, inputs: Path | None = None, session_id: str | None = None,
         *, rules: Path | None = None, memory: tuple[MemoryStore, MemoryPrincipal] | None = None,
         routing: ModelRequest | None = None,
     ) -> CodeResult:
+        if self.coder_tool == "acp":
+            if self.acp_coder is None:
+                raise ToolBlockedError("coder tool is configured as acp without an ACP adapter")
+            self._preflight_roles(("coder",))
+            model = self._resolve_acp_model(routing, self.coder_model)
+            return self.acp_coder.code(
+                prompt,
+                worktree,
+                inputs=inputs,
+                session_id=session_id,
+                rules=rules,
+                memory=memory,
+                model=model,
+                cancel_event=self.sandbox.cancel_event,
+                event_handler=self.acp_event_handler,
+            )
         self.preflight()
         workspace_state = coder_session_root(self._prepare_state(), worktree, self.coder_tool)
         workspace_state.mkdir(mode=0o700, exist_ok=True)
@@ -229,6 +309,21 @@ class ToolRunner:
         *, rules: Path | None = None, memory: tuple[MemoryStore, MemoryPrincipal] | None = None,
         routing: ModelRequest | None = None,
     ) -> ReviewResult:
+        if self.reviewer_tool == "acp":
+            if self.acp_reviewer is None:
+                raise ToolBlockedError("reviewer tool is configured as acp without an ACP adapter")
+            self._preflight_roles(("reviewer",))
+            model = self._resolve_acp_model(routing, self.reviewer_model)
+            return self.acp_reviewer.review(
+                prompt,
+                worktree,
+                inputs=inputs,
+                rules=rules,
+                memory=memory,
+                model=model,
+                cancel_event=self.sandbox.cancel_event,
+                event_handler=self.acp_event_handler,
+            )
         self.preflight()
         prefix = ("Review the candidate in the read-only /workspace against the task and any patch in /inputs. "
                   "Inspect the actual changes and test evidence. Approve only if requirements are satisfied. "
@@ -271,7 +366,7 @@ class ToolRunner:
         if routing is not None:
             try:
                 router = (self._model_router() if self._model_router is not None
-                          else SQLiteRuntimeStores(self.state_dir.parent).model_router())
+                          else ModelRouter.from_environment(self.state_dir.parent / "models.sqlite"))
                 if router is not None:
                     spend = router.prepare(routing, protocol=name)
                     model = spend.spec.name
@@ -359,8 +454,39 @@ class ToolRunner:
         return command
 
 
-def configured_role_protocol(role: Literal["coder", "reviewer"]) -> _AgentName:
-    return _agent_name(os.getenv(f"FASTBOT_{role.upper()}_TOOL", "codex"))
+def _parse_role_tool(value: str) -> tuple[RoleToolName, str | None]:
+    engine, agent_id = parse_tool_spec(value, allowed_engines=("codex", "claude", "agy", "acp"))
+    return engine, agent_id  # type: ignore[return-value]
+
+
+def role_tool_overridden_by_env(role: Literal["coder", "reviewer"]) -> bool:
+    return resolve_bot_execution(role).overridden_by_env
+
+
+def configured_role_protocol(role: Literal["coder", "reviewer"], *, state_dir: Path | None = None) -> RoleToolName:
+    return resolve_bot_execution(role, state_dir=state_dir).engine  # type: ignore[return-value]
+
+
+def configured_role_acp_agent(role: Literal["coder", "reviewer"], *, state_dir: Path | None = None) -> str | None:
+    resolved = resolve_bot_execution(role, state_dir=state_dir)
+    if resolved.engine != "acp":
+        return None
+    if resolved.source == "env":
+        raw = os.getenv(f"FASTBOT_{role.upper()}_TOOL", "").strip()
+        if raw:
+            _, inline = _parse_role_tool(raw)
+            if inline is not None:
+                return inline
+        default_raw = os.getenv("FASTBOT_DEFAULT_TOOL", "").strip()
+        if not raw and default_raw:
+            _, default_inline = parse_tool_spec(default_raw, allowed_engines=("acp",))
+            if default_inline is not None:
+                return default_inline
+        env_agent = os.getenv(f"FASTBOT_ACP_{role.upper()}_AGENT", "").strip()
+        return parse_tool_spec(f"acp:{env_agent}", allowed_engines=("acp",))[1] if env_agent else None
+    if resolved.source == "bot":
+        return resolved.explicit_agent_id
+    return resolved.agent_id
 
 
 def _check_wire_model(name: _AgentName, model: str) -> None:
@@ -368,16 +494,8 @@ def _check_wire_model(name: _AgentName, model: str) -> None:
         raise ToolBlockedError(f"configure a valid {name} model name in the model catalog or role settings")
 
 
-def _agent_name(value: str) -> _AgentName:
-    match value:
-        case "codex":
-            return "codex"
-        case "claude":
-            return "claude"
-        case "agy":
-            return "agy"
-        case _:
-            raise ToolBlockedError("external tool must be codex, claude or agy")
+def _agent_name(value: str) -> RoleToolName:
+    return _parse_role_tool(value)[0]
 
 
 def _claude_command(

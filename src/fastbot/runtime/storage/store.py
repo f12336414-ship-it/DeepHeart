@@ -238,6 +238,17 @@ class ArtifactStore:
             raise KeyError(f"Artifact {artifact_id!r} does not exist in task {task_id!r}")
         return row[0]
 
+    def list_task_artifacts(self, task_id: str) -> list[dict[str, str | int]]:
+        """List stored artifact metadata for one task without loading raw bytes."""
+        with self._db.connect() as conn:
+            return [
+                {"artifact_id": row["artifact_id"], "filename": row["filename"], "size_bytes": row["size_bytes"]}
+                for row in conn.execute(
+                    "SELECT artifact_id, filename, length(content) AS size_bytes FROM artifacts WHERE task_id = ? ORDER BY rowid",
+                    (task_id,),
+                )
+            ]
+
     def collect_unreferenced(self, task_id: str, live_ids: Iterable[str], *, older_than: float) -> tuple[str, ...]:
         """Collect stamped, expired content for a controller-locked finalized task."""
         live = frozenset(live_ids)

@@ -6,10 +6,11 @@ from types import SimpleNamespace
 import pytest
 
 from fastbot.bots.lifecycle.optimization import OptimizationStore, ReplayCase
-from fastbot.bots.lifecycle.performance import PerformanceSample, PerformanceStore, observe_relay_result
+from fastbot.bots.lifecycle.performance import PerformanceSample, PerformanceStore
 from fastbot.bots.registry import BotCard, BotRegistry
-from fastbot.runtime.storage.runtime_stores import SQLiteRuntimeStores
 from fastbot.runtime.storage.store import _json
+from fastbot.workflows.reflection import observe_relay_result
+from fastbot.workflows.runtime_stores import SQLiteRuntimeStores
 
 
 def sample(task, version=1, success=True, reworks=0):
@@ -482,7 +483,7 @@ def test_canary_origin_null_sample_guard_reviewer_outcomes_replay_429_and_strict
             def invoke(self, *_args, **_kwargs):
                 raise exc_obj
 
-        monkeypatch.setattr("fastbot.capabilities.assistant.assistance.configured_model", lambda **_kw: FailingModel())
+        monkeypatch.setattr("fastbot.runtime.models.client.configured_model", lambda **_kw: FailingModel())
         with pytest.raises(EffectNotStarted):
             replay_opt.replay_with_budget(replay_reg, "coder", "space", cases, digest="dig")
 

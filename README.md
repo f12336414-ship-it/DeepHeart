@@ -4,6 +4,37 @@ FastBot 用独立角色接力完成编码和只读分析任务。编码任务只
 
 [源码目录与职责](docs/architecture.md#代码目录骨架python)
 
+## 新邮件主动通知
+
+FastBot 用 Bot 已授权的 IMAP 账号监听收件箱。订阅从扫码完成时的收件箱游标开始。QQ 收件人取自腾讯返回的扫码身份，提醒只含新邮件提示和核对用的编号。
+
+部署需要本机 Redis 8.0+。在 `~/.config/fastbot/notifications.env` 配置 `FASTBOT_NOTIFY_REDIS_URL` 和 `FASTBOT_NOTIFY_REDIS_PASSWORD`，将文件权限设为 `0600`。将 `deploy/systemd/fastbot-notification-*` 安装到 systemd 用户单元目录后执行：
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now fastbot-notification-scan.timer fastbot-notification-worker.service
+fastbot --state-dir ~/.local/state/fastbot notify pair-qq --bot BOT_ID --provider qq.com
+fastbot --state-dir ~/.local/state/fastbot notify status --bot BOT_ID
+```
+
+收件箱约每 30 秒检查一次。每个渠道分别领取投递，取走即出队，未领取最多保留 15 天。进程重启后可从已记录的游标和待发送记录恢复。渠道回执记为 `accepted`，请求发出后结果无法确定则记为 `unknown`，可用通知编号在手机核对。停订命令为 `notify stop --bot BOT_ID --subscription SUBSCRIPTION_ID`。
+
+## 通过 QQ 私聊派任务
+
+将 `deploy/systemd/fastbot-chat@.service` 及同目录的 `fastbot-chat@chat-worker.service.d/` 安装到 systemd 用户单元目录。已有 QQ 绑定可直接启用聊天。仅需私聊时，可运行 `notify pair-qq --bot BOT_ID --chat-only` 扫码绑定。
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now fastbot-chat@listen fastbot-chat@chat-worker fastbot-notification-worker
+fastbot --state-dir ~/.local/state/fastbot notify enable-chat --bot BOT_ID --allow-bot analyst
+```
+
+每条私聊独立进入 Redis 入站队列。入口 Bot 根据消息和同一 QQ 会话已送达的回复，调用自己的工具或转交给合适的业务 Bot。接单的 Bot 从已安装的工具中选择操作，控制器核验账号授权后执行。处理超过 5 秒时，发送服务通过回复队列发一条进度提示，完成后将结果发回原 QQ。关闭该绑定的任务入口可运行 `notify disable-chat --bot BOT_ID`。
+
+例如，发“查 11 月 10 到 18 号的邮件”，邮箱 Bot 用 IMAPClient 在已授权的收件箱里搜索，用 JMESPath 对实际邮件头和收件时间组合筛选。收件日期按控制器本地时区计算。列表保存每封邮件的账号、收件箱版本和 UID。接着问“内容呢”，Bot 会按已送达的列表定位原邮件，用只读方式取回正文。列表中有多封且指代不清时，会询问要读哪封。
+
+本机可用 `fastbot --state-dir ~/.local/state/fastbot notify simulate --bot BOT_ID --text '谁发的'` 模拟一条 QQ 私聊。命令输出入站记录 ID，从 QQ 事件解析开始运行，回复会真实发到绑定的 QQ。系统单独记录模拟来源。一个 Bot 有多个绑定时，通过 `--binding` 指定。
+
 ## 快速演示
 
 ```bash

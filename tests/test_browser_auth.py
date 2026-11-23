@@ -10,7 +10,7 @@ from fastbot.entrypoints.channels import LocalChannels
 from fastbot.entrypoints.cli import main
 from fastbot.runtime.sandbox import LinuxSandbox, SandboxLimits
 from fastbot.scheduling.scheduler import TaskConflict
-from fastbot.scheduling.worker import CodingWorker
+from fastbot.workflows.worker import CodingWorker
 from test_browser import _http, _native_tools
 
 _BODY = "private-verification-body-fixture"
@@ -154,8 +154,8 @@ def test_events_redact_all_on_auth_and_gc_and_cancel_cleanup_handoff(tmp_path):
 
     from fastbot.capabilities.browser.browser import BrowserService, _json, collect_browser_runtime
     from fastbot.entrypoints.channels import LocalChannels
-    from fastbot.workflows.engine import private_state_directory
     from fastbot.runtime.sandbox import LinuxSandbox
+    from fastbot.runtime.state import private_state_directory
 
     state = tmp_path / "state"
     private_state_directory(state)

@@ -1,0 +1,53 @@
+"""Read-only incremental IMAP source. Initial enrollment starts at the next arrival."""
+
+from cryptography.fernet import InvalidToken
+
+from fastbot.capabilities.connections import ConnectionPlan, ConnectionUnavailable, ImapConnector
+from fastbot.runtime.connection_grants import GrantCipher
+from fastbot.scheduling.scheduler import queue_for
+
+
+def _granted_inbox(root, bot, provider, key, plan):
+    grants = queue_for(root).connection_grants(bot, "imap", provider)
+    if key not in grants:
+        raise ConnectionUnavailable("这个 Bot 的邮箱授权已失效。")
+    try:
+        endpoint, account, secret = GrantCipher(root).open(bot, "imap", provider, key, grants[key])
+    except (InvalidToken, ValueError):
+        raise ConnectionUnavailable("所选邮箱的本地授权需要重新验证。") from None
+    if plan.endpoint != endpoint:
+        raise ConnectionUnavailable("邮箱服务地址已变化，需要重新授权。")
+    return ImapConnector()._inbox(plan, account, secret)
+
+
+def _value(folder, name):
+    value = folder.get(name)
+    if not isinstance(value, int) or value < 1:
+        raise ConnectionUnavailable("邮箱没有提供可持续跟踪的 UID 游标。")
+    return value
+
+
+def baseline(root, bot, provider):
+    grants = queue_for(root).connection_grants(bot, "imap", provider)
+    if len(grants) != 1:
+        raise ConnectionUnavailable("此订阅需要该 Bot 有一个明确的已授权邮箱。")
+    key = next(iter(grants))
+    plan = ImapConnector().discover(provider)
+    with _granted_inbox(root, bot, provider, key, plan) as (_, client, folder):
+        validity = _value(folder, b"UIDVALIDITY")
+        last = _value(folder, b"UIDNEXT") - 1
+        if folder.get(b"EXISTS"):
+            last = max([last, *client.search(["UID", f"{last + 1}:*"])])
+        return key, plan, (validity, last)
+
+
+def changes(root, sub):
+    plan = ConnectionPlan(sub["provider"], sub["endpoint"], "只读收件箱", username_format=sub["username_format"])
+    with _granted_inbox(root, sub["bot"], sub["provider"], sub["account"], plan) as (_, client, folder):
+        validity = _value(folder, b"UIDVALIDITY")
+        if validity != sub["validity"]:
+            return validity, []
+        start = sub["last_uid"] + 1
+        # Some IMAP servers expose a new UID before updating the SELECT UIDNEXT response.
+        uids = sorted({uid for uid in client.search(["UID", f"{start}:*"]) if uid >= start})
+        return validity, uids[:200]

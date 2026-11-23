@@ -14,34 +14,28 @@ from uuid import uuid4
 
 from filelock import Timeout
 
-from fastbot.capabilities.browser.browser import BrowserJobNotFound, BrowserService, authentication_needed
-from fastbot.workflows.engine import RelayCancelled, RelayEngine, RelayError, RelayReport, TaskNotFound, private_state_directory, task_lock
-from fastbot.workflows.engine import validate_submission_models
-from fastbot.memory.memory_harvest import harvest_finalized_coding
-from fastbot.runtime.models.model_router import CODING_MODEL_ROLES, model_selection
-from fastbot.bots.lifecycle.performance import enqueue_reflection, observe_relay_result, recover_reflection_submissions
+from fastbot.bots.lifecycle.performance import enqueue_reflection
+from fastbot.capabilities.browser.browser import BrowserJobNotFound, BrowserService
 from fastbot.capabilities.coding.publication import publication_destination
-from fastbot.runtime.risk_policy import ApprovalNeeded, PublicationApproval, RiskDenied, publication_approval
 from fastbot.capabilities.coding.runner import ToolBlockedError, ToolExecutionError, ToolRunner
-from fastbot.runtime.storage.runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
-from .scheduler import DeliveryCancelled, LeaseLost, Task, TaskConflict, TaskControl, TaskLease, TaskQueue, TaskSteered
+from fastbot.memory.memory_harvest import harvest_finalized_coding
+from fastbot.runtime.contracts import authentication_needed
+from fastbot.runtime.errors import LeaseLost, RelayCancelled, RelayError, TaskNotFound
+from fastbot.runtime.models.model_router import CODING_MODEL_ROLES, model_selection
+from fastbot.runtime.risk_policy import ApprovalNeeded, PublicationApproval, RiskDenied, publication_approval
+from fastbot.runtime.state import private_state_directory, relay_thread, task_lock
 from fastbot.runtime.storage.store import ArtifactLimit, EffectConflict, EffectNotStarted, IndeterminateEffect, _json, submission_digest
-from fastbot.capabilities.coding.workspace import WorkspaceError, repository_head, repository_root
+from fastbot.runtime.workspace import WorkspaceError, repository_head, repository_root
+from fastbot.scheduling.scheduler import DeliveryCancelled, Task, TaskConflict, TaskControl, TaskLease, TaskQueue, TaskSteered, queue_for
+from .engine import RelayEngine, RelayReport, validate_submission_models
+from .reflection import observe_relay_result, recover_reflection_submissions
+from .runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
 
 _LEASE_SECONDS = 30
 _HEARTBEAT_SECONDS = 5
 _CONTROL_SECONDS = 0.2
 _SHUTDOWN_GRACE_SECONDS = 15.0
 _WATCHDOG_SQL_RETRIES = 3
-
-
-def queue_for(state_dir: Path, *, stores: RuntimeStoreProvider | None = None) -> TaskQueue:
-    private_state_directory(state_dir)
-    return (stores if stores is not None else SQLiteRuntimeStores(state_dir)).queue()
-
-
-def relay_thread(task_id: str) -> str:
-    return f"queue:{task_id}"
 
 
 def submit_publication_approval(
@@ -262,6 +256,23 @@ class CodingWorker:
             return active
 
         task = lease.task
+        if (task.payload.get("choose_tool") or task.payload.get("kind") == "connection") and not task.payload.get("tool_call"):
+            from .connector_selection import select_tool
+            try:
+                call = select_tool(self.state_dir, self._stores, task, cancel, self.assistant_model_factory)
+                if task.payload.get("kind") == "connection" and call["tool"] == "conversation":
+                    raise ValueError("未选中连接器。")
+                lease = self.queue.pin_tool_call(lease, call)
+                task = lease.task
+            except LeaseLost:
+                raise
+            except Exception as exc:
+                return self.queue.fail(lease, f"未能选择可执行的工具（{type(exc).__name__}），请重试或补充查询目标。")
+            if task.cancel_requested:
+                return self.queue.fail(lease, "任务已取消。")
+        if task.payload.get("kind") == "connection":
+            from .connections import run_connection
+            return run_connection(self.queue, lease, self.state_dir)
         if task.payload.get("kind") == "git_publication":
             return self._publish_queued_request(lease)
         if task.payload.get("kind") == "reflection":
@@ -592,6 +603,7 @@ class CodingWorker:
                         if "browser_capture" in payload else ""
                     ),
                     document_manifest_id=payload.get("document_manifest_id"),
+                    bot_id=payload.get("bot_id", "analyst"),
                     **selection,
                 )
             return engine.start(

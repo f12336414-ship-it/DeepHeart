@@ -12,19 +12,21 @@ from pathlib import Path
 
 from filelock import FileLock, Timeout
 
-from fastbot.workflows.engine import RelayEngine, RelayError, private_state_directory, queued_task
-from fastbot.memory.memory import MemoryStore
-from fastbot.memory.memory_harvest import harvest_authorized_artifacts
-from fastbot.runtime.models.model_router import MODEL_TIERS
-from .optimization import corpus_cases
-from .performance import observe_relay_result
+from fastbot.bots.lifecycle.optimization import corpus_cases
 from fastbot.bots.recipes import approve_import, export_recipe, import_recipe, inspect_import
 from fastbot.bots.registry import BotRegistry
-from fastbot.runtime.storage.runtime_gc import collect_runtime
-from fastbot.runtime.storage.runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
+from fastbot.memory.memory import MemoryStore
+from fastbot.memory.memory_harvest import harvest_authorized_artifacts
+from fastbot.runtime.errors import RelayError
+from fastbot.runtime.models.model_router import MODEL_TIERS
+from fastbot.runtime.state import private_state_directory, relay_thread
 from fastbot.runtime.storage.store import EffectNotStarted, IndeterminateEffect, _json
-from fastbot.scheduling.worker import relay_thread
-from fastbot.capabilities.coding.workspace import WorkspaceError, repository_root
+from fastbot.runtime.workspace import WorkspaceError, repository_root
+from fastbot.scheduling.scheduler import queued_task
+from fastbot.workflows.engine import RelayEngine
+from fastbot.workflows.reflection import observe_relay_result
+from fastbot.workflows.runtime_gc import collect_runtime
+from fastbot.workflows.runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
 
 
 def configure(parser: argparse.ArgumentParser) -> None:

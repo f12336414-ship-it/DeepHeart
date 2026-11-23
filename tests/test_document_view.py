@@ -11,14 +11,13 @@ from threading import Event, Timer
 
 import pytest
 
+from fastbot.capabilities.browser.desktop_view import DesktopDisplay
 from fastbot.capabilities.documents import document_view, document_viewer
 from fastbot.entrypoints.channels import LocalChannels
-from fastbot.capabilities.browser.desktop_view import DesktopDisplay
-from fastbot.workflows.engine import task_lock
-from fastbot.runtime.storage.runtime_stores import SQLiteRuntimeStores
-from fastbot.runtime.storage.runtime_gc import collect_runtime
 from fastbot.runtime.sandbox import LinuxSandbox
-from fastbot.scheduling.worker import relay_thread
+from fastbot.runtime.state import relay_thread, task_lock
+from fastbot.workflows.runtime_gc import collect_runtime
+from fastbot.workflows.runtime_stores import SQLiteRuntimeStores
 from test_documents import _pdf_fixture
 
 

@@ -9,13 +9,14 @@ from pathlib import Path
 import pytest
 from langchain_core.messages import ToolMessage
 
-from fastbot.entrypoints.channels import LocalChannels
 from fastbot.capabilities.documents.documents import DocumentError, DocumentSearch, capture_documents
-from fastbot.workflows.engine import RelayEngine
+from fastbot.entrypoints.channels import LocalChannels
 from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-from fastbot.bots.lifecycle.performance import observe_relay_result
+from fastbot.runtime.state import relay_thread
 from fastbot.runtime.storage.store import ArtifactStore
-from fastbot.scheduling.worker import CodingWorker, relay_thread
+from fastbot.workflows.engine import RelayEngine
+from fastbot.workflows.reflection import observe_relay_result
+from fastbot.workflows.worker import CodingWorker
 from test_assistance import _Scripted, call
 
 

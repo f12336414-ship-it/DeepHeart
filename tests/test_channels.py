@@ -6,7 +6,7 @@ import pytest
 from fastbot.channels import LocalChannels
 from fastbot.entrypoints.cli import main
 from fastbot.scheduling.scheduler import TaskConflict
-from fastbot.scheduling.worker import CodingWorker
+from fastbot.workflows.worker import CodingWorker
 
 from test_assistance import _Scripted, call
 

@@ -6,10 +6,10 @@ from dataclasses import replace
 
 import pytest
 
-from fastbot.memory.memory import MemoryPrincipal, MemoryStore
 from fastbot.bots.lifecycle.optimization import OptimizationStore
 from fastbot.bots.registry import BotCard, BotRegistry, RegistryConflict
-from fastbot.runtime.storage.runtime_gc import collect_runtime
+from fastbot.memory.memory import MemoryPrincipal, MemoryStore
+from fastbot.workflows.runtime_gc import collect_runtime
 
 
 def test_dormant_recipe_is_compressed_restored_and_eventually_erased(tmp_path):

@@ -12,7 +12,10 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-from fastbot.capabilities.browser.browser import DEEPSEEK_RESEARCH_URL, authentication_needed, authentication_snapshot
+from fastbot.runtime.contracts import DEEPSEEK_RESEARCH_URL, authentication_needed, authentication_snapshot
+from fastbot.runtime.errors import LeaseLost
+from fastbot.runtime.state import private_state_directory
+from fastbot.runtime.storage.checkpoints import RuntimeStoreProvider
 from .scheduled_watch import SCHEMA as _WATCH_SCHEMA, ScheduleObservation, ScheduleOutcome, observe
 from fastbot.runtime.storage.store import _json, _SQLite
 
@@ -52,6 +55,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS leased_task_resources ON tasks (resource_key)
 CREATE TABLE IF NOT EXISTS task_deliveries (
     task_id TEXT PRIMARY KEY REFERENCES tasks (task_id),
     record TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS connection_grants (
+    bot_id TEXT NOT NULL, connector TEXT NOT NULL, provider TEXT NOT NULL,
+    account TEXT NOT NULL, ciphertext BLOB NOT NULL,
+    PRIMARY KEY (bot_id, connector, provider, account)
 );
 CREATE TABLE IF NOT EXISTS task_batches (
     batch_id TEXT PRIMARY KEY,
@@ -122,10 +130,6 @@ TaskStatus = Literal["queued", "running", "paused", "completed", "failed", "canc
 
 class TaskConflict(ValueError):
     """A task ID, event key, or decision has already been bound to another value."""
-
-
-class LeaseLost(RuntimeError):
-    """The worker's lease expired or was replaced."""
 
 
 class TaskSteered(TaskConflict):
@@ -601,6 +605,13 @@ class TaskQueue:
                 }
                 if approval != required:
                     raise TaskConflict("This pause requires an explicit approval for the displayed action and version")
+            elif isinstance(paused, dict) and paused.get("kind") == "connection_authorization":
+                raise TaskConflict("完成账号授权和连通验证后才能继续。")
+            elif isinstance(paused, dict) and paused.get("kind") == "connection_identification":
+                if (not isinstance(approval, dict) or approval.get("kind") != "connection_identification"
+                        or approval.get("connector") != paused.get("connector") or not approval.get("provider")
+                        or approval.get("pause_version") != pause_version):
+                    raise TaskConflict("请填写账号以发现连接方式。")
             elif isinstance(paused, dict) and paused.get("kind") == "browser_handoff":
                 if (
                     not isinstance(approval, dict)
@@ -759,6 +770,9 @@ class TaskQueue:
             if replay is not None:
                 return TaskControl(**replay)
             current = self._get(conn, task_id)
+            current_payload = _read_json(current["payload"])
+            if isinstance(current_payload, dict) and current_payload.get("kind") == "connection":
+                raise TaskConflict("更换连接目标需重新派单。")
             if expected_version is not None and current["steer_version"] != expected_version:
                 raise TaskConflict("The task changed after this control operation was planned")
             if conn.execute("SELECT 1 FROM task_deliveries WHERE task_id = ?", (task_id,)).fetchone():
@@ -947,6 +961,73 @@ class TaskQueue:
                 "SELECT 1 FROM tasks WHERE status IN ('queued', 'running', 'paused') LIMIT 1",
             ).fetchone() is not None
 
+    def active_readonly_recipients(self) -> set[str]:
+        with self._db.connect() as conn:
+            return {row[0] for row in conn.execute(
+                """SELECT DISTINCT json_extract(payload, '$.bot_id') FROM tasks
+                   WHERE status IN ('queued', 'running', 'paused') AND json_extract(payload, '$.kind') IN ('assistance','connection')
+                   AND json_type(payload, '$.bot_id') = 'text'"""
+            )}
+
+    def pin_tool_call(self, lease: TaskLease, call: dict) -> TaskLease:
+        """Fence selection against cancellation or a replaced lease before any external read."""
+        with self._db.write() as conn:
+            current = self._live_lease(conn, lease, self._clock())
+            payload = _read_json(current["payload"])
+            if current["cancel_requested"]:
+                return _lease(current)
+            if current["steer_version"] and call["tool"] != "conversation":
+                raise TaskConflict("任务指令已变更，请重新派发外部查询。")
+            if payload.get("tool_call") is not None:
+                return _lease(current)
+            payload["tool_call"] = call
+            if call["tool"] != "conversation":
+                payload.update(kind="connection", bot_id=payload.get("bot_id", "analyst"))
+            row = conn.execute("UPDATE tasks SET payload=? WHERE task_id=? RETURNING *",
+                               (_json(payload), lease.task.task_id)).fetchone()
+            conn.execute("INSERT INTO task_events(task_id, kind, body) VALUES (?, 'tool_selected', ?)",
+                         (lease.task.task_id, _json({"tool": call["tool"]})))
+            return _lease(row)
+
+    def connection_inventory(self, bot_id: str) -> list[dict]:
+        """Public metadata for this bot, without account identifiers or encrypted credentials."""
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """SELECT connector, provider, COUNT(*) AS accounts FROM connection_grants
+                   WHERE bot_id=? GROUP BY connector, provider ORDER BY connector, provider""", (bot_id,),
+            )
+            return [dict(row) for row in rows]
+
+    def connection_grants(self, bot_id: str, connector: str, provider: str) -> dict[str, bytes]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT account, ciphertext FROM connection_grants WHERE bot_id=? AND connector=? AND provider=?",
+                (bot_id, connector, provider),
+            )
+            return {row["account"]: row["ciphertext"] for row in rows}
+
+    def finish_connection(self, task_id: str, pause_version: int, *, connector: str, provider: str,
+                          account: str, ciphertext: bytes, result: dict) -> Task:
+        """Commit the verified binding and its completion receipt together."""
+        with self._db.write() as conn:
+            row = self._get(conn, task_id)
+            task = _task(row)
+            detail = task.pause_detail or {}
+            if (task.status != "paused" or task.cancel_requested or task.pause_version != pause_version
+                    or task.payload.get("kind") != "connection" or detail.get("kind") != "connection_authorization"
+                    or detail.get("connector") != connector or detail["plan"]["provider"] != provider):
+                raise TaskConflict("授权请求已失效，请刷新任务。")
+            conn.execute(
+                """INSERT INTO connection_grants VALUES (?,?,?,?,?) ON CONFLICT(bot_id,connector,provider,account)
+                   DO UPDATE SET ciphertext=excluded.ciphertext""",
+                (task.payload["bot_id"], connector, provider, account, ciphertext),
+            )
+            updated = conn.execute(
+                "UPDATE tasks SET status='completed', result=?, pause_detail=NULL WHERE task_id=? RETURNING *",
+                (_json(result), task_id),
+            ).fetchone()
+            return _task(updated)
+
     def has_pending_publication(self, source_thread: str) -> bool:
         with self._db.connect() as conn:
             return conn.execute(
@@ -1066,3 +1147,30 @@ class TaskQueue:
                     observe(conn, linked["source_id"], f"task:{lease.task.task_id}", outcome,
                             now=self._clock(), task_id=lease.task.task_id)
             return _task(row)
+
+
+def queue_for(state_dir: Path, *, stores: RuntimeStoreProvider | None = None) -> TaskQueue:
+    private_state_directory(state_dir)
+    if stores is not None:
+        return stores.queue()
+    return TaskQueue(state_dir.resolve() / "queue.sqlite")
+
+
+def queued_task(state_dir: Path, task_id: str, *, stores: RuntimeStoreProvider | None = None) -> Task | None:
+    if stores is not None:
+        if not stores.has_queue():
+            return None
+        private_state_directory(state_dir)
+        try:
+            return stores.queue().get(task_id)
+        except KeyError:
+            return None
+    root = state_dir.resolve()
+    queue_db = root / "queue.sqlite"
+    if not queue_db.is_file():
+        return None
+    private_state_directory(state_dir)
+    try:
+        return TaskQueue(queue_db).get(task_id)
+    except KeyError:
+        return None

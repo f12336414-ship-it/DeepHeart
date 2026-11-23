@@ -14,10 +14,11 @@ import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from fastbot.capabilities.assistant.assistance import choose_role, configured_model
+from fastbot.capabilities.assistant.assistance import choose_role
+from fastbot.runtime.models.client import configured_model
+from fastbot.runtime.models.gateway import _Endpoint, _MODEL_PATH, _model_capability
 from fastbot.runtime.models.model_router import BudgetLimit, BudgetStore, ModelBill, ModelRequest, ModelRouter, ModelSpec, ModelUnavailable, TokenUsage
 from fastbot.runtime.models.model_usage import ModelUsageObserver
-from fastbot.runtime.models.gateway import _Endpoint, _MODEL_PATH, _model_capability
 
 
 def spec(id, *, tier="workhorse", provider="a", protocol="codex", capabilities=("tools", "structured"), priority=1, rate="1"):

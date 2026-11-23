@@ -9,17 +9,18 @@ from time import monotonic, sleep
 import pytest
 from langchain_core.messages import HumanMessage, ToolMessage
 
-from fastbot.capabilities.assistant.assistance import AgentDecision, assistant_tools
-from fastbot.entrypoints.cli import main
-from fastbot.workflows.engine import RelayEngine
-from fastbot.memory.memory import MemoryPrincipal, MemoryStore
 from fastbot.bots.registry import BotCard, BotRegistry
 from fastbot.bots.skills._skill_probe import probe
-from fastbot.runtime.storage.runtime_gc import collect_runtime
-from fastbot.scheduling.scheduler import TaskQueue
 from fastbot.bots.skills.skill_catalog import SkillCatalog, _smoke
+from fastbot.capabilities.assistant.assistance import AgentDecision, assistant_tools
+from fastbot.entrypoints.cli import main
+from fastbot.memory.memory import MemoryPrincipal, MemoryStore
+from fastbot.runtime.state import relay_thread
 from fastbot.runtime.storage.store import ArtifactStore, EffectNotStarted, IndeterminateEffect
-from fastbot.scheduling.worker import CodingWorker, queue_for, relay_thread
+from fastbot.scheduling.scheduler import TaskQueue, queue_for
+from fastbot.workflows.engine import RelayEngine
+from fastbot.workflows.runtime_gc import collect_runtime
+from fastbot.workflows.worker import CodingWorker
 
 from test_assistance import _Scripted, call
 from test_workspace import git, repo

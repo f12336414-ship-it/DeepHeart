@@ -19,23 +19,24 @@ from filelock import Timeout
 
 from fastbot.capabilities.browser import attended, browser
 from fastbot.capabilities.documents import document_view
-from fastbot.bots.lifecycle import lifecycle_admin
 from fastbot.memory import memory_admin
-from fastbot.bots.skills import skillify
-from fastbot.capabilities.assistant.assistance import configured_model
-from .channels import LocalChannels
-from fastbot.workflows.engine import RelayEngine, RelayError, queued_task, validate_submission_models
-from fastbot.runtime.models.model_router import ASSISTANCE_MODEL_ROLES, CODING_MODEL_ROLES, BudgetLimit, ModelUnavailable, model_selection
-from fastbot.workflows.planning import BatchPlan, apply_control_request, enqueue_batch, resolve_request
 from fastbot.capabilities.coding.runner import ToolBlockedError, ToolExecutionError, ToolRunner
+from fastbot.runtime.errors import LeaseLost, RelayError
+from fastbot.runtime.models.client import configured_model
+from fastbot.runtime.models.model_router import ASSISTANCE_MODEL_ROLES, CODING_MODEL_ROLES, BudgetLimit, ModelUnavailable, model_selection
 from fastbot.runtime.risk_policy import ApprovalNeeded
 from fastbot.runtime.sandbox import LinuxSandbox
-from fastbot.scheduling.scheduler import LeaseLost, TaskConflict
+from fastbot.runtime.state import relay_thread
 from fastbot.runtime.storage.store import EffectNotStarted, IndeterminateEffect, submission_digest
-from fastbot.runtime.storage.runtime_stores import RuntimeStoreProvider, SQLiteRuntimeStores
+from fastbot.runtime.workspace import WorkspaceError
+from fastbot.scheduling.scheduler import TaskConflict, queue_for, queued_task
+from fastbot.workflows.engine import RelayEngine, validate_submission_models
+from fastbot.workflows.planning import BatchPlan, apply_control_request, enqueue_batch, resolve_request
+from fastbot.workflows.runtime_stores import RuntimeStoreProvider, SQLiteRuntimeStores
+from fastbot.workflows.worker import CodingWorker, submit_publication_approval
+from . import lifecycle_admin, skillify
+from .channels import LocalChannels
 from .triggers import ExternalEvent, IntervalEvent, record_idle_trigger, submit_triggered_coding
-from fastbot.scheduling.worker import CodingWorker, queue_for, relay_thread, submit_publication_approval
-from fastbot.capabilities.coding.workspace import WorkspaceError
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -162,6 +163,13 @@ def _parser() -> argparse.ArgumentParser:
     ))
     browser.configure(commands.add_parser("web", help="run scoped browser research and operator handoffs"))
     document_view.configure(commands.add_parser("document", help="open authorized document snapshots"))
+    from . import notify
+    notify.configure(commands.add_parser("notify", help="manage notification subscriptions and delivery"))
+    ui = commands.add_parser("ui", help="start the local Grok-Bot-style web control console")
+    ui.add_argument("--host", default="127.0.0.1", help="listen host (default: 127.0.0.1)")
+    ui.add_argument("--port", type=int, default=8765, help="listen port (default: 8765)")
+    ui.add_argument("--cors-dev", action="store_true", help="allow Vite dev origin (localhost:5173)")
+    ui.add_argument("--open", action="store_true", help="open the control console in the default browser")
     return parser
 
 
@@ -253,10 +261,25 @@ def main(
             return 0
 
         state_dir = args.state_dir.resolve()
+        if args.command == "notify":
+            from . import notify
+            return notify.run(args, state_dir)
         make_runner = lambda: runner_factory(state_dir / "runner")
         provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
         if args.command in {"skillify", "/skillify"}:
             _print(skillify.draft(args, state_dir, stores=provider))
+            return 0
+        if args.command == "ui":
+            from threading import Timer
+            import webbrowser
+            import uvicorn
+            from .web.app import create_app
+
+            app = create_app(state_dir, stores=provider, cors_dev=args.cors_dev)
+            if args.open:
+                open_host = "127.0.0.1" if args.host in {"0.0.0.0", "::", ""} else args.host
+                Timer(0.5, lambda: webbrowser.open(f"http://{open_host}:{args.port}")).start()
+            uvicorn.run(app, host=args.host, port=args.port)
             return 0
         engine = RelayEngine(state_dir, make_runner, assistant_model_factory=assistant_model_factory, stores=provider)
         channels = LocalChannels(state_dir, stores=provider)
@@ -306,6 +329,7 @@ def main(
                 raise RelayError("Coding authority requires both --repo and an explicit --test command")
             if args.batch_id and not args.enqueue:
                 raise RelayError("A batch ID requires --enqueue")
+            stable_id = f"request-{submission_digest(args.operation_id)[:32]}" if args.operation_id else None
             if models:
                 validate_submission_models(state_dir, models, stores=provider)
             authority = {
@@ -324,7 +348,6 @@ def main(
             if isinstance(decision, dict):
                 _print(decision)
                 return 0
-            stable_id = f"request-{submission_digest(args.operation_id)[:32]}" if args.operation_id else None
             if args.enqueue:
                 batch_id, jobs = enqueue_batch(
                     state_dir, decision.plan, batch_id=args.batch_id or stable_id, repo=args.repo,
@@ -337,7 +360,7 @@ def main(
                 if decision.role == "coder":
                     task = channels.submit_coding(args.repo, args.request, args.test, **options)
                 else:
-                    task = channels.submit_readonly(args.request, args.input, memory_repo=args.repo, **options)
+                    task = channels.submit_readonly(args.request, args.input, memory_repo=args.repo, choose_tool=True, **options)
                 _print(asdict(task))
             return 0
         if args.command == "events":

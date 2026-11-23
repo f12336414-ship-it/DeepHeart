@@ -9,11 +9,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from typing import TYPE_CHECKING, Protocol
+from typing import Any, Protocol
 from urllib.parse import parse_qs, urlencode
-
-if TYPE_CHECKING:
-    from .browser import BrowserService
 
 
 _ACTIONS = frozenset({"view", "fill", "continue", "cancel"})
@@ -47,6 +44,18 @@ class LiveSnapshot:
         return self.status == "awaiting_operator" and self.expires_at is not None and time.time() < self.expires_at
 
 
+class _BrowserArtifactsPort(Protocol):
+    def read(self, task_id: str, artifact_id: str, *, max_bytes: int | None = None) -> Any: ...
+
+
+class _BrowserServicePort(Protocol):
+    artifacts: _BrowserArtifactsPort
+
+    def status(self, task_id: str) -> dict: ...
+
+    def live_command(self, task_id: str, version: int, action: str, *, fields: dict[str, str] | None = None) -> dict: ...
+
+
 class LiveViewPort(Protocol):
     def snapshot(self, *, screenshot: bool = False) -> LiveSnapshot: ...
 
@@ -54,7 +63,7 @@ class LiveViewPort(Protocol):
 
 
 class BrowserLiveView:
-    def __init__(self, service: BrowserService, task_id: str):
+    def __init__(self, service: _BrowserServicePort, task_id: str):
         self.service = service
         self.task_id = task_id
 

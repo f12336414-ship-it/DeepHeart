@@ -18,11 +18,12 @@ from threading import Event, Thread
 
 import fastbot
 
-from .assistance import AgentDecision, _FORMAT_TOOLS, assistant_model_selection
+from .assistance import AgentDecision, _FORMAT_TOOLS
+from fastbot.runtime.errors import LeaseLost
+from fastbot.runtime.models.client import assistant_model_selection
 from fastbot.runtime.models.model_router import MAX_ASSISTANT_MODEL_CANDIDATES, ModelRequest, ModelRouter, ModelSpend, ModelUnavailable
 from fastbot.runtime.models.gateway import _Endpoint, _gateway_timeout, _model_capability
 from fastbot.runtime.sandbox import AssistantMounts, LinuxSandbox, ToolBlockedError, ToolExecutionError
-from fastbot.scheduling.scheduler import LeaseLost
 from fastbot.runtime.storage.store import ArtifactStore, EffectConflict, EffectStore, IndeterminateEffect, submission_digest
 
 _TOOL_SOCKET = "/run/fastbot-tools.sock"

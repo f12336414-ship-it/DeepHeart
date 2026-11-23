@@ -8,13 +8,12 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, TypedDict
 
-from filelock import FileLock, Timeout
-
-from fastbot.memory.memory import MemoryPrincipal
+from fastbot.memory.memory import MemoryPrincipal, MemoryStore
 from fastbot.runtime.models.model_router import ModelAccounting
-from fastbot.runtime.storage.runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
+from fastbot.runtime.storage.checkpoints import RuntimeStoreProvider, resolve_model_accounting
 from fastbot.bots.skills.skill_catalog import reusable_skill_id
-from fastbot.runtime.storage.store import IndeterminateEffect, _json, _SQLite
+from fastbot.runtime.storage.store import _json, _SQLite
+from fastbot.scheduling.scheduler import TaskQueue
 
 
 _SCHEMA = """
@@ -142,6 +141,14 @@ class PerformanceStore:
                 (role, space_id, version),
             )]
 
+    def recent_for_role(self, role: str, *, limit: int = 20) -> list[PerformanceSample]:
+        """Return the most recent reflection receipts recorded for a role."""
+        with self._db.connect() as conn:
+            return [PerformanceSample(**json.loads(row["sample"])) for row in conn.execute(
+                "SELECT sample FROM relay_performance WHERE role = ? ORDER BY rowid DESC LIMIT ?",
+                (role, max(1, min(int(limit), 100))),
+            )]
+
     def contains_tasks(self, role: str, space_id: str, task_ids: set[str]) -> bool:
         with self._db.connect() as conn:
             return all(conn.execute(
@@ -219,15 +226,14 @@ def record_relay_result(
         previous = number
     if not groups:
         return []
-    provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
-    extensions = RuntimeStoreExtensions(state_dir, provider)
-    store = extensions.performance()
-    memory = provider.memory()
+    root = state_dir.resolve()
+    store = stores.performance() if stores is not None and callable(getattr(stores, "performance", None)) else PerformanceStore(root / "reflection.sqlite")
+    memory = stores.memory() if stores is not None else MemoryStore(root / "memory.sqlite")
     output = []
     for (role, version), hops in groups.items():
         outcomes = [outcome for outcome, _, _ in hops]
         operations = [operation for _, operation, _ in hops if operation is not None]
-        accounting = extensions.model_accounting(operations)
+        accounting = resolve_model_accounting(state_dir, stores, operations)
         breakdown, unattributed_models = _model_breakdown(accounting, hops, role=role)
         unattributed_hops = unattributed.get((role, version), 0)
         complete_cost = _settled_cost_complete(accounting, hops, unattributed_hops)
@@ -341,64 +347,6 @@ def _model_breakdown(
     return breakdown, unattributed
 
 
-def observe_relay_result(
-    state_dir: Path,
-    report: Mapping[str, Any],
-    *,
-    stores: RuntimeStoreProvider | None = None,
-    strict: bool = False,
-    check: Callable[[], None] | None = None,
-) -> list[PerformanceSample]:
-    """Process final receipts independently of acknowledged task delivery."""
-    from fastbot.bots.registry import RegistryConflict
-
-    try:
-        provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
-        samples = record_relay_result(state_dir, report, stores=provider)
-        if not samples:
-            return samples
-        optimization = RuntimeStoreExtensions(state_dir, provider).optimization()
-        registry = provider.registry()
-        observe_and_stage = getattr(optimization, "observe_and_stage", None)
-        first_indeterminate: IndeterminateEffect | None = None
-        for sample in samples:
-            if reusable_skill_id(sample.role):
-                continue
-            if check is not None:
-                check()
-            try:
-                if not (callable(observe_and_stage) and observe_and_stage(registry, sample)):
-                    # Older injected stores own the separate observation and proposal steps.
-                    optimization.observe(sample)
-                    current_trial = optimization.trial(sample.role, sample.space_id)
-                    trigger = current_trial is None or (
-                        current_trial["phase"] == "promoted" and current_trial["candidate_version"] == sample.version
-                    )
-                    if (not sample.succeeded_for_role or sample.reworks) and trigger:
-                        try:
-                            if registry.get(sample.role).lifecycle == "persistent":
-                                optimization.stage(registry, sample.role, sample.space_id, signal=sample)
-                        except (KeyError, RegistryConflict):
-                            continue
-                if optimization.trial(sample.role, sample.space_id) is not None:
-                    optimization.evaluate_authorized(registry, sample.role, sample.space_id)
-            except IndeterminateEffect as exc:
-                if first_indeterminate is None:
-                    first_indeterminate = exc
-        if first_indeterminate is not None:
-            if strict:
-                raise first_indeterminate
-            logging.getLogger(__name__).error(
-                "Could not harvest finalized relay receipts. Replay with the reflection command."
-            )
-        return samples
-    except Exception:
-        if strict:
-            raise
-        logging.getLogger(__name__).error("Could not harvest finalized relay receipts. Replay with the reflection command.")
-        return []
-
-
 def _reflection_key(task: str) -> str:
     return "fastbot-reflection/" + hashlib.sha256(task.encode("utf-8")).hexdigest()
 
@@ -411,41 +359,11 @@ def enqueue_reflection(
     if report.get("status") not in _FINAL or not report.get("space_id") or not task or not report.get("trace"):
         return
     try:
-        provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
-        provider.queue().submit(
+        queue = stores.queue() if stores is not None else TaskQueue(state_dir.resolve() / "queue.sqlite")
+        queue.submit(
             {"kind": "reflection", "thread": task}, dedup_key=_reflection_key(task), priority=3, pool="light",
         )
     except Exception:
         if strict:
             raise
         logging.getLogger(__name__).error("Could not enqueue finalized relay receipts. Replay with the reflection command.")
-
-
-def recover_reflection_submissions(state_dir: Path, *, stores: RuntimeStoreProvider | None = None) -> None:
-    """Close the crash gap after delivery by inspecting a bounded native checkpoint page."""
-    from fastbot.workflows.engine import RelayEngine, queued_task
-
-    provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
-    if not provider.checkpoints.has_relay():
-        return
-    try:
-        with FileLock(state_dir / "reflection-sweep.lock", timeout=0):
-            store = RuntimeStoreExtensions(state_dir, provider).performance()
-            engine = RelayEngine(state_dir, stores=provider)
-            queue = provider.queue()
-            threads = engine.runtime_checkpoint_threads(after=store.sweep_cursor(), limit=24)
-
-            for thread in threads:
-                if not queue.known_submission(_reflection_key(thread)):
-                    owner = queued_task(state_dir, thread.removeprefix("queue:"), stores=provider) if thread.startswith("queue:") else None
-                    if not thread.startswith("queue:") or (owner is not None and owner.status in {"completed", "failed"}):
-                        snapshot = engine.runtime_task(thread)
-                        if snapshot is not None and not snapshot.resumable:
-                            enqueue_reflection(state_dir, engine.status(thread), stores=provider, strict=True)
-                store.advance_sweep(thread)
-            if len(threads) < 24:
-                store.advance_sweep("")
-    except Timeout:
-        return
-    except Exception:
-        logging.getLogger(__name__).error("Could not reconcile reflection submissions. A later sweep will retry.")

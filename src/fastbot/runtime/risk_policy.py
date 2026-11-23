@@ -9,9 +9,9 @@ from pathlib import Path
 from typing import Literal, Mapping
 from urllib.parse import urlsplit
 
-from fastbot.capabilities.coding.publication import canonical_https_remote_key, validate_branch_name
+from fastbot.runtime.contracts import canonical_https_remote_key, validate_branch_name
 from fastbot.runtime.storage.store import EffectNotStarted, _json
-from fastbot.capabilities.coding.workspace import WorkspaceError
+from fastbot.runtime.workspace import WorkspaceError
 
 
 Decision = Literal["allow", "require_approval", "deny"]

@@ -22,12 +22,16 @@ from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, StateSnapshot
 
+from fastbot.capabilities.assistant.acp_adapter import AcpAssistantAdapter, resolve_assistant_acp_adapter
 from fastbot.capabilities.assistant.assistance import (AgentDecision, AgentLane, assistant_tools, build_agent,
-                         configured_model, read_decision)
+                         read_decision)
 from fastbot.capabilities.assistant.assistant_runtime import AssistantJournal, read_assistant_receipt, run_assistant
 from fastbot.capabilities.documents.documents import DocumentError, DocumentSearch, capture_documents
 from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-from fastbot.runtime.models.model_router import (ASSISTANCE_MODEL_ROLES, CODING_MODEL_ROLES, BudgetLimit, ModelRequest, ModelRouter,
+from fastbot.runtime.acp import resolve_bot_execution
+from fastbot.runtime.errors import LeaseLost, RelayCancelled, RelayError, TaskNotFound
+from fastbot.runtime.models.client import configured_model
+from fastbot.runtime.models.model_router import (CODING_MODEL_ROLES, BudgetLimit, ModelRequest, ModelRouter,
                            ModelUnavailable, model_selection, role_model_requirements)
 from .parallel import ForkExecution, LaneResult, run_fork
 from fastbot.bots.lifecycle.performance import enqueue_reflection
@@ -35,11 +39,13 @@ from fastbot.capabilities.coding.publication import publication_destination, pub
 from fastbot.bots.registry import BotCard, BotRegistry, RegistryConflict
 from fastbot.runtime.risk_policy import ApprovalNeeded, publication_approval
 from fastbot.capabilities.coding.runner import ToolBlockedError, ToolRunner, configured_role_protocol
-from fastbot.runtime.storage.runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
-from fastbot.scheduling.scheduler import LeaseLost, Task, TaskControl, TaskLease
+from .runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
+from fastbot.runtime.state import (assistant_graph_thread, fork_graph_thread, private_state_directory, task_lock)
+from fastbot.runtime.storage.checkpoints import RuntimeTaskReferences, extract_relay_artifact_ids
+from fastbot.scheduling.scheduler import Task, TaskControl, TaskLease, queued_task
 from fastbot.bots.skills.skill_catalog import SkillCatalog, approved_skill_for, reusable_skill_id
 from fastbot.runtime.storage.store import ArtifactLimit, ArtifactStore, ArtifactWriter, EffectConflict, EffectNotStarted, EffectStore, IndeterminateEffect
-from fastbot.capabilities.coding.workspace import Workspace, WorkspaceError, WorkspaceLimitError, repository_root
+from fastbot.runtime.workspace import Workspace, WorkspaceError, WorkspaceLimitError, repository_root
 
 Role = str
 Outcome = Literal["running", "succeeded", "failed", "partial"]
@@ -47,20 +53,6 @@ _Route = Command[Literal["run_bot", "__end__"]]
 _MAX_HANDOFF_BYTES = 9 * 1024**2
 _MAX_RULE_BYTES = 256 * 1024
 
-
-@dataclass(frozen=True, slots=True)
-class RuntimeTaskReferences:
-    thread_id: str
-    workspace: Path | None
-    outcome: str | None
-    resumable: bool
-    roles: frozenset[str]
-    artifact_ids: frozenset[str]
-    checkpoint_at: float | None = None
-    checkpoint_id: str | None = None
-    fork_hops: tuple[int, ...] = ()
-    structured_agent_thread_ids: bool = False
-    task_kind: str | None = None
 
 _CODER = BotCard(
     bot_id="coder",
@@ -87,18 +79,6 @@ _ANALYST = BotCard(
     duty="Answer questions and analyze the user's authorized read-only material",
     system_prompt="Deliver the requested analysis based on the provided evidence and identify any unresolved gaps.",
 )
-
-
-class RelayError(RuntimeError):
-    pass
-
-
-class RelayCancelled(RelayError):
-    pass
-
-
-class TaskNotFound(RelayError):
-    pass
 
 
 class RelayBaton(TypedDict):
@@ -140,6 +120,8 @@ class RelayState(TypedDict):
     priority: int
     follow_up: str | None
     current_role: Role
+    bot_id: NotRequired[str]
+    saved_connections: NotRequired[list[dict]]
     baton: RelayBaton
     hop_count: int
     max_hops: int
@@ -182,6 +164,16 @@ def _limit(value: int | None, name: str) -> None:
         raise RelayError(f"{name} must be at least 1")
 
 
+def direct_task_mode(card: BotCard) -> Literal["readonly", "coding"] | None:
+    if card.status != "active" or card.lifecycle != "persistent":
+        return None
+    if card.bot_id == "coder":
+        return "coding"
+    if card.is_readonly_role and not reusable_skill_id(card.bot_id):
+        return "readonly"
+    return None
+
+
 def validate_submission_models(
     state_dir: Path, selection: dict[str, dict[str, str]], *, stores: RuntimeStoreProvider | None = None,
 ) -> None:
@@ -192,47 +184,9 @@ def validate_submission_models(
     if router is None:
         raise RelayError("Explicit models require FASTBOT_MODEL_ROUTER_CONFIG")
     for role, model_id in selection["model_overrides"].items():
-        protocol = configured_role_protocol(role) if role in CODING_MODEL_ROLES else "internal"
+        resolved = resolve_bot_execution(role, state_dir=state_dir)
+        protocol = resolved.engine if resolved.engine != "direct" else "internal"
         router.validate_selection(role, model_id, protocol)
-
-
-def private_state_directory(path: Path) -> None:
-    path.mkdir(parents=True, mode=0o700, exist_ok=True)
-    if os.name == "posix" and path.stat().st_mode & 0o077:
-        raise RelayError("The FastBot state directory must be private (mode 0700)")
-
-
-def task_lock(state_dir: Path, task_id: str) -> FileLock:
-    if not task_id or task_id != task_id.strip() or len(task_id) > 160 or any(ord(char) < 32 for char in task_id):
-        raise RelayError("Task ID must contain 1–160 characters without control characters or surrounding whitespace")
-    private_state_directory(state_dir)
-    locks = state_dir / "locks"
-    locks.mkdir(mode=0o700, exist_ok=True)
-    lock_name = hashlib.sha256(task_id.encode("utf-8")).hexdigest()
-    return FileLock(locks / f"{lock_name}.lock", timeout=0)
-
-
-def assistant_graph_thread(task_id: str, hop: int, lane: int, *, legacy: bool = False) -> str:
-    if legacy:
-        return f"{task_id}:{hop}:{lane}"
-    return json.dumps(["assistance", task_id, hop, lane], ensure_ascii=False)
-
-
-def fork_graph_thread(task_id: str, hop: int, *, legacy: bool = False) -> str:
-    if legacy:
-        return f"fork:{task_id}:{hop}"
-    return json.dumps(["fork", task_id, hop], ensure_ascii=False)
-
-
-def queued_task(state_dir: Path, task_id: str, *, stores: RuntimeStoreProvider | None = None) -> Task | None:
-    provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
-    if not provider.has_queue():
-        return None
-    private_state_directory(state_dir)
-    try:
-        return provider.queue().get(task_id)
-    except KeyError:
-        return None
 
 
 def capture_readonly_inputs(artifacts: ArtifactWriter, task_id: str, inputs: Sequence[Path]) -> list[str]:
@@ -262,6 +216,7 @@ class RelayEngine:
         *,
         stores: RuntimeStoreProvider | None = None,
         cancel_event: Event | None = None,
+        assistant_acp_factory: Callable[[BotCard], AcpAssistantAdapter | None] | None = None,
     ):
         self.state_dir = state_dir.resolve()
         self._workspaces = self.state_dir / "workspaces"
@@ -270,8 +225,9 @@ class RelayEngine:
         self._runner_factory = runner_factory
         self._control = control
         # Model injection exists for deterministic in-process tests. Normal CLI
-        # and worker roles use the isolated DeepAgents runtime.
+        # and worker roles use the isolated DeepAgents or ACP runtime.
         self._assistant_model_factory = None if assistant_model_factory is configured_model else assistant_model_factory
+        self._assistant_acp_factory = assistant_acp_factory
         self._cancel_event = cancel_event
 
     @cached_property
@@ -418,6 +374,7 @@ class RelayEngine:
         documents: Path | None = None,
         document_manifest_id: str | None = None,
         model_overrides: Mapping[str, str] | None = None,
+        bot_id: str = "analyst",
     ) -> RelayReport:
         _limit(max_hops, "Maximum hop count")
         _limit(hops, "Hop count")
@@ -428,7 +385,8 @@ class RelayEngine:
         if documents is not None and document_manifest_id is not None:
             raise RelayError("Provide the authorized document selection or its existing manifest")
         task_id = uuid4().hex if task_id is None else task_id
-        selection = model_selection(model_overrides, ASSISTANCE_MODEL_ROLES)
+        self.require_readonly_bot(bot_id)
+        selection = model_selection(model_overrides, {bot_id})
         config = {"configurable": {"thread_id": task_id}}
         with task_lock(self.state_dir, task_id), self._graph() as graph:
             self._ensure_new(graph, config, task_id)
@@ -458,7 +416,8 @@ class RelayEngine:
                 task_kind="assistance",
                 priority=priority,
                 follow_up=None,
-                current_role="analyst",
+                current_role=bot_id,
+                bot_id=bot_id,
                 baton={
                     "from_role": "intake", "goal": "Analyze the user's request.",
                     "summary": upstream_summary, "artifact_ids": artifact_ids, "remaining_hops": max_hops,
@@ -478,6 +437,10 @@ class RelayEngine:
             )
             if document_manifest_id is not None:
                 initial["document_manifest_id"] = document_manifest_id
+            if self._stores.has_queue():
+                inventory = getattr(self._stores.queue(), "connection_inventory", None)
+                if inventory and (connections := inventory(bot_id)):
+                    initial["saved_connections"] = connections
             report = self._drive(graph, config, initial, hops)
             if has_intake:
                 self._artifacts.resolve_intake(task_id, task_id, keep=True)
@@ -576,10 +539,7 @@ class RelayEngine:
         if isinstance(state.get("current_role"), str):
             roles.add(state["current_role"])
         roles.update(state.get("bot_versions", {}))
-        artifacts = set((state.get("baton") or {}).get("artifact_ids", ()))
-        artifacts.update(aid for hop in state.get("trace", ()) for aid in hop.get("artifact_ids", ()))
-        candidate = state.get("candidate") or {}
-        artifacts.update(candidate[key] for key in ("patch_id", "test_report_id") if candidate.get(key))
+        artifacts = extract_relay_artifact_ids(state)
         if state.get("document_manifest_id"):
             artifacts.update(DocumentSearch(
                 self._artifacts, task_id, state["document_manifest_id"], state_dir=self.state_dir,
@@ -712,7 +672,7 @@ class RelayEngine:
         failed = state["outcome"] == "failed"
         return {
             **state,
-            "current_role": "analyst" if assistance else "coder",
+            "current_role": state.get("bot_id", "analyst") if assistance else "coder",
             "outcome": "running",
             "final_summary": "",
             "baton": {
@@ -755,6 +715,12 @@ class RelayEngine:
         state = {**state, "bot_versions": {**state.get("bot_versions", {}), role: card.version}}
         baton = state["baton"]
         brief = {"user_request": state["user_request"], "handoff": baton}
+        if role == state.get("bot_id") and state.get("saved_connections"):
+            brief["bot_connections"] = {
+                "saved_authorizations": state["saved_connections"],
+                "scope": "Controller-managed account bindings for this bot. This inventory does not contain mailbox "
+                         "contents or establish current reachability. Live access checks run through the controller.",
+            }
         if state.get("steer_version"):
             brief["user_steering"] = state["steer_instruction"]
         prompt = json.dumps(brief, ensure_ascii=False)
@@ -811,7 +777,13 @@ class RelayEngine:
         card = self._registry.get_version(role, version, task_id=task_id, include_candidate=True)
         if card.status != "active":
             raise RelayError(f"Bot {role!r} is unavailable")
+        if state.get("bot_id") == role and direct_task_mode(card) != "readonly":
+            raise RelayError(f"Bot {role!r} cannot receive direct read-only tasks")
         return card
+
+    def require_readonly_bot(self, bot_id: str) -> None:
+        if direct_task_mode(self._registry.get(bot_id)) != "readonly":
+            raise RelayError(f"Bot {bot_id!r} cannot receive direct read-only tasks")
 
     def _assist(
         self, state: RelayState, card: BotCard, prompt: str, rules: Path | None,
@@ -888,6 +860,38 @@ class RelayEngine:
             "recursion_limit": 16,
         }
         if self._assistant_model_factory is None:
+            acp_adapter = self._resolve_assistant_acp(card)
+            if acp_adapter is not None:
+                peers = self._assistant_peers(task_id, current_bot_id=card.bot_id)
+
+                def invoke_acp(_operation_id):
+                    self._current_control()
+                    try:
+                        acp_model = self._resolve_assistant_acp_model(state, card, operation)
+                        return acp_adapter.assist(
+                            card=card,
+                            task_id=task_id,
+                            prompt=prompt,
+                            artifact_ids=state["baton"]["artifact_ids"],
+                            artifacts=self._artifacts,
+                            rules=rules,
+                            memory=memory,
+                            documents=documents,
+                            skill=skill,
+                            peers=peers,
+                            final_only=lane != 0,
+                            model=acp_model,
+                            cancel_event=self._cancel_event,
+                        ).model_dump()
+                    except (ToolBlockedError, BudgetLimit, ModelUnavailable) as exc:
+                        raise EffectNotStarted(str(exc)) from exc
+
+                return AgentDecision.model_validate(
+                    self._effects.execute(
+                        operation, request, invoke_acp, rollback_on=(RelayCancelled, LeaseLost),
+                    )
+                )
+
             journal = AssistantJournal(self._effects, self.state_dir, task_id, operation)
 
             def invoke(_operation_id, *, resume=False):
@@ -1064,6 +1068,45 @@ class RelayEngine:
         if operation not in pinned.tools or operation not in self._registry.effective_tools(role, task_id=task_id, permissions=pinned.permissions):
             raise RelayError(f"{role} cannot invoke {operation}")
         return self._effects.execute(self._operation_id(state, operation), request, action)
+
+    def _resolve_assistant_acp(self, card: BotCard) -> AcpAssistantAdapter | None:
+        if self._assistant_acp_factory is not None:
+            return self._assistant_acp_factory(card)
+        try:
+            return resolve_assistant_acp_adapter(self.state_dir, card.bot_id)
+        except ToolBlockedError as exc:
+            raise EffectNotStarted(str(exc)) from exc
+
+    def _resolve_assistant_acp_model(self, state: RelayState, card: BotCard, operation: str) -> str | None:
+        explicit = state.get("model_overrides", {}).get(card.bot_id)
+        router = self._model_router
+        if router is not None:
+            routing = self._route_assistant_model(state, card, operation)
+            try:
+                return router.prepare(routing, protocol="acp").spec.name
+            except ModelUnavailable:
+                if explicit is not None:
+                    raise
+                return None
+        if explicit is not None:
+            raise EffectNotStarted("The task's explicit model requires FASTBOT_MODEL_ROUTER_CONFIG")
+        return None
+
+    def _assistant_peers(self, task_id: str, *, current_bot_id: str) -> tuple[dict[str, str], ...]:
+        peers: list[dict[str, str]] = []
+        for candidate in self._registry.list_all(task_id=task_id):
+            if (
+                candidate.bot_id == current_bot_id
+                or candidate.status != "active"
+                or not candidate.is_readonly_role
+            ):
+                continue
+            try:
+                approved_skill_for(self._skill_catalog, self._registry, task_id, candidate)
+            except PermissionError:
+                continue
+            peers.append({"bot_id": candidate.bot_id, "name": candidate.name, "duty": candidate.duty})
+        return tuple(peers)
 
     def _route_assistant_model(self, state: RelayState, card: BotCard, operation: str) -> ModelRequest:
         explicit = state.get("model_overrides", {}).get(card.bot_id)

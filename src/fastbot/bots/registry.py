@@ -92,6 +92,10 @@ class BotCard:
         object.__setattr__(self, "permissions", frozenset(self.permissions))
 
     @property
+    def is_readonly_role(self) -> bool:
+        return self.bot_id not in {"coder", "reviewer"} and not self.tools and not self.permissions
+
+    @property
     def routing_tier(self) -> str:
         return self.model_tier or {"reviewer": "reasoning", "analyst": "fast"}.get(self.bot_id, "workhorse")
 

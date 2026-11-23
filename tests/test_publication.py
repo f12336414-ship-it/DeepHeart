@@ -4,11 +4,12 @@ import pytest
 
 from fastbot.capabilities.coding import publication
 from fastbot.entrypoints.cli import main
-from fastbot.workflows.engine import RelayEngine, RelayError
-from fastbot.scheduling.scheduler import TaskConflict
+from fastbot.runtime.errors import RelayError
 from fastbot.runtime.storage.store import EffectNotStarted, IndeterminateEffect
-from fastbot.scheduling.worker import CodingWorker, queue_for, submit_coding_task
-from fastbot.capabilities.coding.workspace import WorkspaceError
+from fastbot.runtime.workspace import WorkspaceError
+from fastbot.scheduling.scheduler import TaskConflict, queue_for
+from fastbot.workflows.engine import RelayEngine
+from fastbot.workflows.worker import CodingWorker, submit_coding_task
 
 from test_relay import _TEST, FixtureRunner
 from test_workspace import git, repo
@@ -307,11 +308,13 @@ def test_risk_policy_change_after_target_read_still_blocks_dispatch(tmp_path, re
 
 
 def test_canonical_remote_branch_validation_and_deterministic_push_retry(tmp_path, repo, remote, monkeypatch):
-    from fastbot.capabilities.coding.publication import canonical_https_remote_key, publish_tree, validate_branch_name
+    from fastbot.capabilities.coding.publication import publish_tree
+    from fastbot.runtime.contracts import canonical_https_remote_key, validate_branch_name
     from fastbot.runtime.risk_policy import RiskDenied, RiskPolicy, publication_approval
     from fastbot.runtime.storage.store import EffectNotStarted, EffectStore
-    from fastbot.scheduling.worker import queue_for, submit_publication_approval
-    from fastbot.capabilities.coding.workspace import Workspace, WorkspaceError
+    from fastbot.runtime.workspace import Workspace, WorkspaceError
+    from fastbot.scheduling.scheduler import queue_for
+    from fastbot.workflows.worker import submit_publication_approval
 
     base_url = "HTTPS://Example.COM.:443/Org/Repo/"
     assert canonical_https_remote_key(base_url) == canonical_https_remote_key("https://example.com/Org/Repo.git")

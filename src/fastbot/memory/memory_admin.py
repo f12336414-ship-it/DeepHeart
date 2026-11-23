@@ -6,11 +6,12 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from fastbot.workflows.engine import RelayError, private_state_directory
+from fastbot.runtime.errors import RelayError
+from fastbot.runtime.state import private_state_directory
 from .memory import MemoryPrincipal, MemoryStore
 from .memory_mcp import _read_grant, create_memory_server, write_grant_file
-from fastbot.runtime.storage.runtime_stores import RuntimeStoreProvider, SQLiteRuntimeStores
-from fastbot.capabilities.coding.workspace import WorkspaceError, repository_root
+from fastbot.runtime.storage.checkpoints import RuntimeStoreProvider
+from fastbot.runtime.workspace import WorkspaceError, repository_root
 
 
 def configure(parser: argparse.ArgumentParser) -> None:
@@ -58,7 +59,7 @@ def run(args: argparse.Namespace, state_dir: Path, *, stores: RuntimeStoreProvid
     try:
         root = state_dir.resolve()
         private_state_directory(root)
-        store = (stores if stores is not None else SQLiteRuntimeStores(root)).memory()
+        store = stores.memory() if stores is not None else MemoryStore(root / "memory.sqlite")
         if args.memory_action == "rule":
             if args.bot and not args.repo:
                 raise ValueError("Bot rules require a repository scope")

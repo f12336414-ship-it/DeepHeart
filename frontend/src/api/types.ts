@@ -1,0 +1,424 @@
+export type AvatarShape = "circle" | "squircle" | "hex" | "diamond" | "orbit" | "prism";
+export type AvatarColor = "cyan" | "emerald" | "amber" | "violet" | "rose" | "sky";
+export type ModelTier = "fast" | "workhorse" | "reasoning" | "vision";
+export type TaskStatus = "queued" | "running" | "paused" | "completed" | "failed" | "cancelled";
+export type PoolKind = "code" | "light" | "browser";
+
+export interface UiProfile {
+  shape: AvatarShape;
+  color: AvatarColor;
+  primary: boolean;
+}
+
+export interface BotUsage {
+  bot_id: string;
+  task_id: string | null;
+  last_used: number;
+  cooling: "active" | "idle" | "archived" | "cold" | "purged";
+  pinned: boolean;
+}
+
+export interface QuarantinedImport {
+  bot_id: string;
+  digest: string;
+  reviewer: string | null;
+  approval_reference: string | null;
+  recipe: Record<string, unknown>;
+}
+
+export interface BotVersionInfo {
+  version: number;
+  name: string;
+  duty: string;
+  system_prompt: string;
+  model_tier: ModelTier | null;
+  routing_tier: ModelTier;
+  based_on: number | null;
+  evidence: string | null;
+}
+
+export interface PerformanceSample {
+  task_id: string;
+  space_id: string;
+  role: string;
+  version: number;
+  task_succeeded: boolean;
+  hops: number;
+  reworks: number;
+  test_returncode: number | null;
+  review_approved: boolean;
+  settled_cost: number | null;
+  currency: string | null;
+  unresolved_bills: number;
+}
+
+export interface OptimizationTrial {
+  id: number;
+  role: string;
+  space_id: string;
+  authority_version: number;
+  baseline_version: number;
+  candidate_version: number;
+  phase: "draft" | "canary" | "promoted" | "rolled_back";
+  hold_reason: string | null;
+}
+
+export interface SkillBinding {
+  task_id: string;
+  bot_id: string;
+  name: string;
+  description: string;
+  sha256: string;
+  source: string;
+  reviewer: string;
+  approval_ref: string;
+}
+
+export interface BotSummary {
+  bot_id: string;
+  direct_task_mode: "readonly" | "coding" | null;
+  name: string;
+  duty: string;
+  system_prompt: string;
+  tools: string[];
+  effective_tools: string[];
+  permissions: string[];
+  lifecycle: "persistent" | "ephemeral";
+  status: "active" | "archived";
+  version: number;
+  model_tier: ModelTier | null;
+  routing_tier: ModelTier;
+  usage: BotUsage;
+  ui_profile: UiProfile;
+  active_tasks_count: number;
+  quarantined_import: QuarantinedImport | null;
+}
+
+export interface BotDetail extends BotSummary {
+  versions: BotVersionInfo[];
+  performance: PerformanceSample[];
+  optimization_trials: OptimizationTrial[];
+  skills: SkillBinding[];
+}
+
+export interface PendingApproval {
+  task_id: string;
+  pause_version: number;
+  action_sha256: string;
+  action: Record<string, unknown>;
+}
+
+export interface TaskControl {
+  cancel_requested: boolean;
+  steer_version: number;
+  steer_payload: Record<string, unknown> | null;
+}
+
+export interface RelayHop {
+  number: number;
+  role: string;
+  outcome: string;
+  summary: string;
+  artifact_ids: string[];
+  bot_version: number;
+  steer_version?: number;
+}
+
+export interface RelayReport {
+  task_id: string;
+  status: "paused" | "blocked" | "succeeded" | "failed" | "partial";
+  next_role: string | null;
+  trace: RelayHop[];
+  summary: string;
+  base_commit: string;
+  space_id: string | null;
+  last_test_returncode: number | null;
+  approved_tree: string | null;
+  approved_patch_id: string | null;
+  steer_version: number;
+}
+
+export interface TaskEvent {
+  cursor: number;
+  task_id: string;
+  kind: string;
+  body: Record<string, unknown>;
+  recorded_at: string;
+}
+
+export interface TaskArtifactMeta {
+  artifact_id: string;
+  filename: string;
+  size_bytes: number;
+  scope: string;
+}
+
+export interface TaskSummary {
+  task_id: string;
+  payload: Record<string, unknown>;
+  priority: number;
+  pool: PoolKind;
+  resource_key: string | null;
+  status: TaskStatus;
+  result: Record<string, unknown> | null;
+  error: string | null;
+  pause_version: number;
+  pause_detail: Record<string, unknown> | null;
+  approval: Record<string, unknown> | null;
+  cancel_requested: boolean;
+  control: TaskControl;
+  pending_approval: PendingApproval | null;
+  relay: RelayReport | null;
+}
+
+export interface TaskDetail extends TaskSummary {
+  artifacts: TaskArtifactMeta[];
+  reserved_publication: Record<string, unknown> | null;
+  events: TaskEvent[];
+}
+
+export interface ModelSpecInfo {
+  id: string;
+  name: string;
+  provider: string;
+  protocol: string;
+  tier: ModelTier;
+  capabilities: string[];
+  context_tokens: number;
+  max_output_tokens: number;
+}
+
+export interface HealthInfo {
+  status: string;
+  state_dir: string;
+  platform: string;
+  preflight: {
+    ok: boolean;
+    bubblewrap: string;
+    cgroup: string | null;
+    detail: string | null;
+  };
+  models_configured: boolean;
+  models: ModelSpecInfo[];
+  queue_summary: {
+    total: number;
+    by_status: Record<string, number>;
+    by_pool: Record<string, number>;
+    latest_cursor: number;
+  };
+  known_spaces: string[];
+  avatar_options: {
+    shapes: AvatarShape[];
+    colors: AvatarColor[];
+  };
+  acp?: AcpStatusInfo;
+}
+
+export type AcpPermissionPolicy = "deny_all" | "allow_read" | "allow_all";
+export type RoleToolName = "codex" | "claude" | "agy" | "acp";
+export type BotBindingMode = "inherit" | "acp" | "codex" | "claude" | "agy" | "direct";
+export type ExecutionEngine = "acp" | "codex" | "claude" | "agy" | "direct";
+export type BindingSource = "env" | "bot" | "global" | "default";
+
+export interface GlobalAcpBindingInfo {
+  enabled: boolean;
+  agent_id: string | null;
+  effective_agent_id: string | null;
+  overridden_by_env: boolean;
+}
+
+export interface BotBindingInfo {
+  mode: BotBindingMode;
+  agent_id: string | null;
+  effective_engine: ExecutionEngine;
+  effective_agent_id: string | null;
+  source: BindingSource;
+  overridden_by_env: boolean;
+}
+
+export interface AcpAuthMethodSpec {
+  id: string;
+  name: string;
+  description: string | null;
+  kind: "agent" | "terminal";
+  args: string[];
+  has_env: boolean;
+  is_api_key: boolean;
+  recommended: boolean;
+}
+
+export interface AcpAuthorizationGrant {
+  credential_id: string;
+  auth_method_id: string;
+  auth_method_name: string;
+  agent_name: string | null;
+  agent_version: string | null;
+  authorized_at: string;
+  verified_at: string;
+  fingerprint: string;
+  status: "authorized" | "revoked";
+}
+
+export interface AcpAgentSummary {
+  agent_id: string;
+  name: string;
+  executable: string;
+  auth_method: string | null;
+  mode: string | null;
+  model: string | null;
+  permission_policy: AcpPermissionPolicy;
+  timeout_seconds: number;
+  available: boolean | null;
+  source: "ui" | "env";
+  editable: boolean;
+  command_argv: string[];
+  env_keys: string[];
+  passthrough_env: string[];
+  authorization?: AcpAuthorizationGrant | null;
+  authorized?: boolean;
+  has_broken_env?: boolean;
+}
+
+export interface AcpStatusInfo {
+  configured: boolean;
+  default_agent: string | null;
+  coder_tool: RoleToolName | null;
+  coder_acp_agent: string | null;
+  coder_overridden_by_env: boolean;
+  reviewer_tool: RoleToolName | null;
+  reviewer_acp_agent: string | null;
+  reviewer_overridden_by_env: boolean;
+  global_binding?: GlobalAcpBindingInfo;
+  bot_bindings?: Record<string, BotBindingInfo>;
+  agents: AcpAgentSummary[];
+  error: string | null;
+}
+
+export type DetectionMode = "native" | "wsl_interop" | "npx" | "missing";
+
+export interface DiscoveredAcpProvider {
+  provider_id: string;
+  agent_id: string;
+  name: string;
+  description: string;
+  detected: boolean;
+  detection_mode: DetectionMode;
+  recommended_command: string[];
+  api_key_env: string | null;
+  auth_hint: string;
+  recommended_policy: AcpPermissionPolicy;
+  install_hint: string;
+}
+
+export interface AcpProbeResult {
+  agent_id: string;
+  ok: boolean;
+  executable: string;
+  detail: string | null;
+  handshake_checked?: boolean;
+  agent_name?: string | null;
+  agent_version?: string | null;
+  reason_code?: "ok" | "missing_env" | "missing_executable" | "auth_required" | "handshake_failed";
+  missing_env_var?: string | null;
+  authenticated?: boolean;
+  auth_required?: boolean;
+  auth_methods?: AcpAuthMethodSpec[];
+}
+
+export interface AcpInspectResult {
+  agent_id: string;
+  resolved_command: string[];
+  executable_ok: boolean;
+  handshake_ok: boolean;
+  authenticated: boolean;
+  auth_required: boolean;
+  agent_name: string | null;
+  agent_version: string | null;
+  load_session: boolean;
+  supports_logout: boolean;
+  auth_methods: AcpAuthMethodSpec[];
+  recommended_method_id: string | null;
+  detail: string | null;
+}
+
+export type AcpAuthSessionState =
+  | "starting"
+  | "running"
+  | "awaiting_input"
+  | "verifying"
+  | "completed"
+  | "failed"
+  | "canceled";
+
+export interface AcpAuthSessionSnapshot {
+  session_id: string;
+  agent_id: string;
+  agent_name: string;
+  method_id: string;
+  method_name: string;
+  method_kind: "agent" | "terminal" | "local";
+  state: AcpAuthSessionState;
+  auth_url: string | null;
+  awaiting_input: boolean;
+  input_prompt: string | null;
+  logs: string[];
+  error: string | null;
+  grant: AcpAuthorizationGrant | null;
+  bind_scope: "all" | "selected" | "none";
+  created_at: string;
+  updated_at: string;
+  status?: AcpStatusInfo;
+}
+
+export interface MemoryEntry {
+  id: number | string;
+  scope: "global" | "space" | "bot";
+  space_id?: string;
+  bot_id?: string;
+  key: string;
+  kind: string;
+  text: string;
+  revision?: number;
+  supersedes?: number | null;
+  verified: boolean;
+  source: {
+    origin: string;
+    reference: string;
+    task_id: string | null;
+    bot_id: string | null;
+  };
+  verification?: {
+    by: string;
+    reference: string;
+  };
+}
+
+export interface MemoryCandidate {
+  id: string;
+  scope: "space" | "bot";
+  space_id: string;
+  bot_id: string;
+  key: string;
+  kind: "fact" | "lesson" | "decision";
+  value: string;
+  source_task: string;
+  source_bot: string;
+  origin: "tool" | "harvest";
+  source_ref: string;
+  created_at: number | null;
+}
+
+export interface GcReport {
+  workspaces_removed: number;
+  staged_intakes_removed: number;
+  assistant_checkpoints_removed: number;
+  assistant_model_bodies_compacted: number;
+  agent_checkpoint_threads_removed: number;
+  runner_sessions_removed: number;
+  browser_jobs_removed: number;
+  document_views_removed: number;
+  attended_sessions_removed: number;
+  memories_cooled: number;
+  candidates_expired: number;
+  grants_expired: number;
+}

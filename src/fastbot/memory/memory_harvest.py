@@ -12,32 +12,18 @@ from typing import Any
 from langchain_core.language_models import BaseChatModel
 from pydantic import BaseModel, ConfigDict, Field
 
-from fastbot.capabilities.assistant.assistance import configured_model
+from fastbot.runtime.models.client import configured_model
 from .memory import MemoryPrincipal, MemoryStore
 from fastbot.runtime.models.model_router import BudgetLimit, ModelRequest, ModelRouter, ModelUnavailable
+from fastbot.runtime.redaction import redact
 from fastbot.runtime.sandbox import ToolBlockedError
-from fastbot.runtime.storage.runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
-from fastbot.runtime.storage.store import EffectNotStarted, EffectStore, _json
+from fastbot.runtime.storage.checkpoints import RuntimeStoreProvider, resolve_model_router
+from fastbot.runtime.storage.store import ArtifactStore, EffectNotStarted, EffectStore, _json
 
 
 _MAX_SOURCE = 24 * 1024
 _MAX_EXCERPT = 10_000
 _MAX_POLICY_BYTES = 32 * 1024
-_SECRET_PATTERNS = (
-    re.compile(r"-----BEGIN [^-\r\n]{1,60}(?:PRIVATE KEY|CERTIFICATE)-----[\s\S]*?(?:-----END [^-\r\n]{1,60}-----|\Z)"),
-    re.compile(r"\b(?:sk-(?:proj-|ant-)?|gh[opusr]_|github_pat_|glpat-|hf_|xox[baprs]-|AIza)[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"\b[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
-    re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9_~+/.=-]{6,}"),
-    re.compile(
-        r"(?i)\b(?:[a-z][a-z0-9_]*_)?(?:api[_-]?key|api[_-]?secret|secret[_-]?access[_-]?key|secret[_-]?key|private[_-]?key|"
-        r"access[_-]?token|client[_-]?secret|db[_-]?pass(?:word)?|token|password|secret|credential)\b"
-        r"[\"']?\s*[:=]\s*(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;]+)"
-    ),
-    re.compile(r"\b(?:https?|postgres(?:ql)?|mongodb(?:\+srv)?|rediss?|mysql|amqps?|s3|ftps?|ssh|mssql)://[^\s<>\"']+", re.IGNORECASE),
-    re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@[^\s<>\"']+", re.IGNORECASE),
-    re.compile(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b"),
-)
 
 
 class ReusableLesson(BaseModel):
@@ -65,12 +51,6 @@ class _HarvestPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     projects: list[_ProjectGrant] = Field(max_length=100)
-
-
-def redact(text: str) -> str:
-    for pattern in _SECRET_PATTERNS:
-        text = pattern.sub("[REDACTED]", text)
-    return text
 
 
 def extract_reusable_lessons(model: BaseChatModel, data: str, *, max_attempts: int | None = None) -> list[str]:
@@ -103,14 +83,13 @@ def harvest_authorized_artifacts(
     if not 1 <= len(ids) <= 3 or not set(ids) <= allowed:
         raise PermissionError("Choose up to three artifacts recorded by this task")
     source = "artifacts:" + ",".join(ids)
-    provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
-    artifacts = provider.artifacts()
+    artifacts = stores.artifacts() if stores is not None else ArtifactStore(state_dir.resolve() / "relay.sqlite")
     clauses = []
     for aid in ids:
         item = artifacts.read(task_id, aid, max_bytes=_MAX_SOURCE)
         clauses.append(redact(item.content.decode("utf-8", errors="replace")))
     excerpt = "\n\n".join(clauses)[:_MAX_EXCERPT]
-    return _harvest(provider, task_id, space, ids, source, excerpt, router, model=model)
+    return _harvest(state_dir, stores, task_id, space, ids, source, excerpt, router, model=model)
 
 
 def harvest_finalized_coding(
@@ -126,7 +105,7 @@ def harvest_finalized_coding(
     evidence = _coding_evidence(report, stores.effects())
     if evidence is None:
         return {"status": "no_confirmed_evidence"}
-    router = RuntimeStoreExtensions(state_dir, stores).model_router()
+    router = resolve_model_router(state_dir, stores)
     if router is None or (router.budget.daily is None and router.budget.monthly is None):
         return {"status": "budget_unconfigured"}
     ids, excerpt = evidence
@@ -144,7 +123,7 @@ def harvest_finalized_coding(
             raise EffectNotStarted("Automatic memory reflection is no longer authorized for this project")
 
     try:
-        candidates = _harvest(stores, task_id, space, ids, source, excerpt, router, automatic=True, check=authorized)
+        candidates = _harvest(state_dir, stores, task_id, space, ids, source, excerpt, router, automatic=True, check=authorized)
     except EffectNotStarted:
         return {"status": "not_dispatched"}
     return {"status": "completed", "candidates": candidates}
@@ -220,10 +199,11 @@ def _coding_evidence(report: Mapping[str, Any], effects: EffectStore) -> tuple[t
 
 
 def _harvest(
-    provider: RuntimeStoreProvider, task_id: str, space: str, ids: tuple[str, ...], source: str,
+    state_dir: Path, provider: RuntimeStoreProvider | None, task_id: str, space: str, ids: tuple[str, ...], source: str,
     excerpt: str, router: ModelRouter, *, model: BaseChatModel | None = None,
     automatic: bool = False, check: Callable[[], None] | None = None,
 ) -> list[str]:
+    root = state_dir.resolve()
     operation = "auto-extract-project-lessons" if automatic else "extract-project-lessons"
     operation_id = _json([task_id, operation, source] if automatic else [task_id, operation, ids])
 
@@ -246,11 +226,11 @@ def _harvest(
 
     if check is not None:
         check()
-    receipts = provider.effects()
+    receipts = provider.effects() if provider is not None else EffectStore(root / "relay.sqlite")
     lessons = receipts.execute(operation_id, {"artifact_ids": ids, "excerpt_sha256": hashlib.sha256(excerpt.encode()).hexdigest()}, extract)
     if check is not None:
         check()
-    memory = provider.memory()
+    memory = provider.memory() if provider is not None else MemoryStore(root / "memory.sqlite")
     principal = MemoryPrincipal(task_id, "reflection", space, can_write=True)
     return [
         memory.save_candidate(

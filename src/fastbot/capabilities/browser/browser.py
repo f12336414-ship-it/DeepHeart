@@ -30,7 +30,16 @@ from urllib.parse import urlsplit, urlunsplit
 from filelock import FileLock, Timeout
 
 from .desktop_view import DesktopDisplay
+from fastbot.runtime.contracts import (
+    AUTHENTICATION_REQUIRED,
+    DEEPSEEK_RESEARCH_URL,
+    _AUTHENTICATION_NOTICE,
+    _LEGACY_AUTHENTICATION,
+    authentication_needed,
+    authentication_snapshot,
+)
 from fastbot.runtime.sandbox import BrowserMounts, LinuxSandbox, SandboxLimits, ToolBlockedError, ToolExecutionError
+from fastbot.runtime.state import private_state_directory
 from fastbot.runtime.storage.store import Artifact, ArtifactStore, _json, _SQLite
 
 _SCHEMA = """
@@ -58,14 +67,7 @@ _MAX_WORKER_PAUSE_BODY = 256 * 1024
 _MAX_WORKER_TEXT_BYTES = 128 * 1024
 _RESPONSE_HEADERS = {"content-type", "content-encoding", "content-security-policy", "location", "set-cookie"}
 _TERMINAL_BROWSER_STATES = frozenset({"complete", "failed", "canceled", "expired"})
-DEEPSEEK_RESEARCH_URL = "https://chat.deepseek.com/"
 _CSDN_RUN_SECONDS = 40
-AUTHENTICATION_REQUIRED = "authentication_required"
-_LEGACY_AUTHENTICATION = "authentication or verification"
-_AUTHENTICATION_NOTICE = (
-    "The site requires you to handle authentication or verification. "
-    "This session has closed. The task can be cancelled while waiting for you."
-)
 
 
 def playwright_package(directory: Path) -> Path:
@@ -137,20 +139,6 @@ def search_csdn(state_dir: Path, query: str, executable: Path | None) -> dict:
     if pending:
         result["cleanup_pending"] = str(pending[0])
     return result
-
-
-def authentication_needed(snapshot: dict) -> bool:
-    return (snapshot.get("operator_action") == AUTHENTICATION_REQUIRED
-            or snapshot.get("reason") == _LEGACY_AUTHENTICATION)
-
-
-def authentication_snapshot(snapshot: dict) -> dict:
-    return {
-        **{name: snapshot[name] for name in ("task_id", "status", "version", "timestamp") if name in snapshot},
-        "operator_action": AUTHENTICATION_REQUIRED,
-        "summary": ("The authentication handoff was cancelled." if snapshot.get("status") == "canceled"
-                    else _AUTHENTICATION_NOTICE),
-    }
 
 
 @dataclass(frozen=True)
@@ -439,8 +427,6 @@ class BrowserService:
 
     @classmethod
     def from_environment(cls, state_dir: Path) -> BrowserService:
-        from fastbot.workflows.engine import private_state_directory
-
         state_dir = state_dir.resolve()
         private_state_directory(state_dir)
         return cls(

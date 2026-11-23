@@ -196,6 +196,10 @@ class DocumentSearch:
             ids.extend((self._prepared_id, *(entry["artifact_id"] for entry in prepared["files"])))
         return tuple(dict.fromkeys(ids))
 
+    def describe_corpus(self) -> list[dict[str, str]]:
+        """Return authorized source filenames and artifact IDs in read-only order."""
+        return [{"file": source.file, "artifact_id": source.artifact_id} for source in self._sources]
+
     def _load_prepared(self) -> dict | None:
         try:
             receipt = self._store.read(self._task_id, self._prepared_id)

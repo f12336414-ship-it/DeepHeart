@@ -17,13 +17,14 @@ from fastbot.capabilities.browser.attended_runtime import collect_attended_runti
 from fastbot.capabilities.browser.browser import collect_browser_runtime
 from fastbot.capabilities.browser.desktop_view import collect_desktop_runtime
 from fastbot.capabilities.documents.document_view import collect_document_views
-from fastbot.workflows.engine import RelayEngine, RuntimeTaskReferences, assistant_graph_thread, fork_graph_thread, private_state_directory, task_lock
 from fastbot.bots.registry import BotUsage
-from .runtime_stores import CheckpointProvider, RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
 from fastbot.capabilities.coding.runner import coder_session_root, review_session_root
+from fastbot.runtime.state import assistant_graph_thread, fork_graph_thread, private_state_directory, task_lock, relay_thread
+from fastbot.runtime.storage.checkpoints import CheckpointProvider, RuntimeStoreProvider, RuntimeTaskReferences
+from fastbot.runtime.storage.store import EffectStore
 from fastbot.scheduling.scheduler import TaskEvent, TaskQueue, TaskStatus
-from .store import EffectStore
-from fastbot.scheduling.worker import relay_thread
+from .engine import RelayEngine
+from .runtime_stores import RuntimeStoreExtensions, SQLiteRuntimeStores
 
 
 _FINAL = {"completed", "failed", "cancelled"}
@@ -435,6 +436,15 @@ def collect_runtime(
     if registry is not None:
         if not {"coder", "reviewer"} <= reserved and _has_active_tasks(current_queue()):
             reserved.update(("coder", "reviewer"))
+        active_queue = current_queue()
+        if active_queue is not None:
+            lookup = getattr(active_queue, "active_readonly_recipients", None)
+            if callable(lookup):
+                reserved.update(lookup())
+            else:
+                reserved.update(task.payload["bot_id"] for task in active_queue.list_tasks()
+                                if task.status not in _FINAL and task.payload.get("kind") == "assistance"
+                                and isinstance(task.payload.get("bot_id"), str))
         cooled = registry.cool_unreserved(now=now, reserved_bot_ids=reserved)
 
     def browser_owner_terminal(task_id: str) -> bool:
