@@ -1,4 +1,4 @@
-# FastBot 完整架构与实施总方案（最终定稿版）
+# DeepHeart 完整架构与实施总方案（最终定稿版）
 
 > **一句话说清这是什么**：装在你自己一台 Linux 虚拟服务器上的个人自主智能体平台。底层基于 **Python + LangChain 家族（LangGraph + DeepAgents + LangMem + MCP）**，**70% 复用成熟开源组件，只写 30% 极薄核心控制面**。你只管向唯一入口提需求（可一次甩多条）和收结果，底层自动排班、接力交接、查通讯录找对口 Bot、缺岗自动找安全开源 Skill 生新 Bot、所有内部 Bot 与外部 Codex / Claude / AGY 共用同一个统一记忆中枢、干完还会自我复盘优化与闲置自动降温。
 
@@ -170,7 +170,7 @@ flowchart TD
 
 ### 模块 6：专属 Linux 虚拟服务器内 Bot 间强隔离与外部工具闭环（无 Docker）
 - **整机即外层沙箱**：选用 KVM 完整内核 Linux（如 Debian 12/13），启动自检 `bwrap + cgroup v2`。
-- **控制面独占**：跑在独立系统账号 `fastbot-ctrl` 下，核心数据与密钥目录 `0700` 锁死，底下所有 Bot 与外部代码工具物理不可见。
+- **控制面独占**：跑在独立系统账号 `deepheart-ctrl` 下，核心数据与密钥目录 `0700` 锁死，底下所有 Bot 与外部代码工具物理不可见。
 - **单 Bot 强隔离小黑屋**：
   - `bwrap` 隔离文件系统、PID、IPC 与**网络（`--unshare-net`）** + `--clearenv` + `--die-with-parent`，彻底断绝 Bot 经 `127.0.0.1` 横向攻击控制面或其他 Bot 端口；
   - 内部通信一律走按 Bot 单独绑定的 Unix Domain Socket（UDS）；需上网的 Bot 在自身网络命名空间内挂极薄本地转发（私有 `127.0.0.1 -> 宿主机 UDS 出口代理`），对 `pip`/浏览器 100% 透明兼容；
@@ -209,10 +209,10 @@ flowchart TD
 > 顶层依赖仅允许严格向下（由 `tests/test_architecture.py` 通过 AST 自动拦截）：`L5 entrypoints` → `L4 workflows` → `L3 capabilities` → `L2 bots` → `L1 scheduling / L1 memory` → `L0 runtime`（`scheduling` 与 `memory` 互不依赖，包级与模块级零循环依赖）。
 
 ```text
-fastbot/
+deepheart/
 ├── pyproject.toml
 ├── docs/architecture.md
-├── src/fastbot/
+├── src/deepheart/
 │   ├── entrypoints/       # [L5] CLI、任务与审批接口、事件触发、生命周期与技能编排入口
 │   ├── workflows/         # [L4] 任务规划、接力引擎、队列 Worker、并行分支、复盘与运行时 GC/Stores
 │   ├── capabilities/      # [L3] 执行任务所需的工具能力

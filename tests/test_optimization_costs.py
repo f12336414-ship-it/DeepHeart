@@ -3,12 +3,12 @@ import sqlite3
 
 import pytest
 
-from fastbot.bots.lifecycle.optimization import OptimizationStore, ReplayCase
-from fastbot.bots.lifecycle.performance import PerformanceSample, PerformanceStore
-from fastbot.bots.registry import BotCard, BotRegistry
-from fastbot.runtime.models.model_router import BudgetStore, ModelSpec, TokenUsage
-from fastbot.runtime.storage.store import _json
-from fastbot.workflows.reflection import observe_relay_result
+from deepheart.bots.lifecycle.optimization import OptimizationStore, ReplayCase
+from deepheart.bots.lifecycle.performance import PerformanceSample, PerformanceStore
+from deepheart.bots.registry import BotCard, BotRegistry
+from deepheart.runtime.models.model_router import BudgetStore, ModelSpec, TokenUsage
+from deepheart.runtime.storage.store import _json
+from deepheart.workflows.reflection import observe_relay_result
 
 
 def _canary(state):

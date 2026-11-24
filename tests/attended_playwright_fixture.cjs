@@ -1,6 +1,6 @@
 // Exercise the normal handoff with real Playwright and Chromium using local responses for a synthetic site.
-const { chromium } = require(process.env.FASTBOT_TEST_PLAYWRIGHT_DIR);
-const scenario = process.env.FASTBOT_TEST_CHAT_SCENARIO;
+const { chromium } = require(process.env.DEEPHEART_TEST_PLAYWRIGHT_DIR);
+const scenario = process.env.DEEPHEART_TEST_CHAT_SCENARIO;
 const composerAttributes = {
   'localized-placeholder': 'placeholder="给 DeepSeek 发送消息 "',
   'english-placeholder': 'placeholder="  Message DeepSeek  "',

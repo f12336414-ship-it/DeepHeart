@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-from fastbot.capabilities.coding.runner import (
+from deepheart.memory.memory import MemoryPrincipal, MemoryStore
+from deepheart.capabilities.coding.runner import (
     ToolBlockedError,
     ToolExecutionError,
     ToolRunner,
@@ -22,13 +22,13 @@ from fastbot.capabilities.coding.runner import (
     _claude_command,
     coder_session_root,
 )
-from fastbot.runtime.models.gateway import (
+from deepheart.runtime.models.gateway import (
     _claude_request,
     _Endpoint,
     _gemini_request,
     _model_capability,
 )
-from fastbot.runtime.sandbox import LinuxSandbox, ProcessResult, SandboxLimits
+from deepheart.runtime.sandbox import LinuxSandbox, ProcessResult, SandboxLimits
 
 
 def test_codex_events_require_an_explicit_successful_turn():
@@ -47,7 +47,7 @@ def test_codex_events_require_an_explicit_successful_turn():
 
 
 def test_restricted_claude_file_tools_and_session_binding(tmp_path, monkeypatch):
-    monkeypatch.setenv("FASTBOT_CLAUDE_RESTRICTED", "1")
+    monkeypatch.setenv("DEEPHEART_CLAUDE_RESTRICTED", "1")
     sandbox = LinuxSandbox()
     state = tmp_path / "state"
     state.mkdir()
@@ -62,14 +62,14 @@ def test_restricted_claude_file_tools_and_session_binding(tmp_path, monkeypatch)
     monkeypatch.setattr(runner, "preflight", lambda: None)
     monkeypatch.setattr(runner, "_prepare_state", lambda: state)
     monkeypatch.setattr(_Endpoint, "from_environment", lambda _: None)
-    monkeypatch.setattr("fastbot.capabilities.coding.runner._model_capability",
+    monkeypatch.setattr("deepheart.capabilities.coding.runner._model_capability",
                         lambda *_: nullcontext((tmp_path / "model.sock", tmp_path)))
     session_id = "019dd34a-7d50-7a71-ac49-2de2871a88a1"
     calls = []
 
     def sandbox_run(command, worktree, **mounts):
         assert worktree == workspace
-        calls.append((command[command.index("/opt/fastbot/claude"):], mounts))
+        calls.append((command[command.index("/opt/deepheart/claude"):], mounts))
         summary = "Fixed." if mounts["writable"] else '{"decision":"approve","summary":"Reviewed."}'
         return ProcessResult(0, json.dumps({
             "type": "result", "subtype": "success", "is_error": False, "result": summary, "session_id": session_id,
@@ -91,7 +91,7 @@ def test_restricted_claude_file_tools_and_session_binding(tmp_path, monkeypatch)
     review, review_mounts = calls[2]
     assert "--resume" not in review
     assert "--no-session-persistence" in review
-    assert review[review.index("--append-system-prompt-file") + 1] == "/run/fastbot-rules.md"
+    assert review[review.index("--append-system-prompt-file") + 1] == "/run/deepheart-rules.md"
     assert review_mounts["rules"] == rules
     for (command, mounts), writable in zip(calls, (True, True, False), strict=True):
         assert "--restricted" in command
@@ -107,13 +107,13 @@ def test_restricted_claude_file_tools_and_session_binding(tmp_path, monkeypatch)
 
 @pytest.mark.parametrize("flag", [None, "0", "", "true"])
 def test_claude_restricted_setting_defaults_and_rejects_invalid_values(tmp_path, monkeypatch, flag):
-    monkeypatch.setenv("FASTBOT_REVIEWER_TOOL", "claude")
+    monkeypatch.setenv("DEEPHEART_REVIEWER_TOOL", "claude")
     if flag is None:
-        monkeypatch.delenv("FASTBOT_CLAUDE_RESTRICTED", raising=False)
+        monkeypatch.delenv("DEEPHEART_CLAUDE_RESTRICTED", raising=False)
     else:
-        monkeypatch.setenv("FASTBOT_CLAUDE_RESTRICTED", flag)
+        monkeypatch.setenv("DEEPHEART_CLAUDE_RESTRICTED", flag)
     if flag not in {None, "0"}:
-        with pytest.raises(ToolBlockedError, match="FASTBOT_CLAUDE_RESTRICTED must be 0 or 1"):
+        with pytest.raises(ToolBlockedError, match="DEEPHEART_CLAUDE_RESTRICTED must be 0 or 1"):
             ToolRunner.from_environment(tmp_path)
         return
     runner = ToolRunner.from_environment(tmp_path)
@@ -121,7 +121,7 @@ def test_claude_restricted_setting_defaults_and_rejects_invalid_values(tmp_path,
     assert "--restricted" not in command
     assert command[command.index("--tools") + 1] == "Bash,Edit,Write,Read,Glob,Grep"
     assert command[command.index("--permission-mode") + 1] == "bypassPermissions"
-    assert "fastbot_memory" in command[command.index("--mcp-config") + 1]
+    assert "deepheart_memory" in command[command.index("--mcp-config") + 1]
 
 
 def test_additional_model_protocols_deny_hosted_tool_and_file_capabilities():
@@ -150,7 +150,7 @@ def test_production_test_entry_rejects_workload_when_native_prerequisites_are_ab
                    or not Path("/usr/bin/bwrap").is_file())
     if not unavailable:
         pytest.skip("requires an environment without one of the default native sandbox prerequisites")
-    monkeypatch.delenv("FASTBOT_BWRAP_BIN", raising=False)
+    monkeypatch.delenv("DEEPHEART_BWRAP_BIN", raising=False)
     runner = ToolRunner.from_environment(tmp_path / "runner")
     marker = tmp_path / "escaped"
     with pytest.raises(ToolBlockedError):
@@ -159,7 +159,7 @@ def test_production_test_entry_rejects_workload_when_native_prerequisites_are_ab
 
 
 def _test_sandbox(*, output_bytes=2 * 1024**2):
-    explicit = os.getenv("FASTBOT_TEST_BWRAP_BIN")
+    explicit = os.getenv("DEEPHEART_TEST_BWRAP_BIN")
     bwrap = explicit or shutil.which("bwrap")
     if sys.platform != "linux" or not bwrap or not Path("/usr/bin/systemctl").is_file():
         pytest.skip("requires native Linux, cgroup v2 user manager and bubblewrap")
@@ -184,7 +184,7 @@ def test_linux_role_mounts_and_network_are_isolated(tmp_path, monkeypatch):
     controller.write_text("secret")
     other = tmp_path / "other-job" / "private"
     other.write_text("private")
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "must-stay-in-controller")
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "must-stay-in-controller")
     with socket.socket() as host_socket:
         host_socket.bind(("127.0.0.1", 0))
         host_socket.listen()
@@ -192,7 +192,7 @@ def test_linux_role_mounts_and_network_are_isolated(tmp_path, monkeypatch):
         code = f"""
 import errno, os, socket
 from pathlib import Path
-assert 'FASTBOT_MODEL_API_KEY' not in os.environ
+assert 'DEEPHEART_MODEL_API_KEY' not in os.environ
 assert not Path({str(controller)!r}).exists()
 assert not Path({str(other)!r}).exists()
 assert Path('/workspace/.git').read_text() == ''
@@ -268,7 +268,7 @@ def test_systemd_reclaims_scope_after_controller_is_killed(tmp_path):
     sandbox.preflight()
     launch = """
 from pathlib import Path
-from fastbot.runtime.sandbox import LinuxSandbox
+from deepheart.runtime.sandbox import LinuxSandbox
 
 hostile = "import signal, time; from pathlib import Path; " \\
           "signal.signal(signal.SIGTERM, signal.SIG_IGN); Path('started').touch(); " \\
@@ -289,7 +289,7 @@ LinuxSandbox(bwrap=Path(__import__('sys').argv[1])).run(
         units = []
         for child in descendants:
             for line in Path(f"/proc/{child}/cgroup").read_text().splitlines():
-                if line.startswith("0::/") and "/fastbot-" in line and line.endswith(".scope"):
+                if line.startswith("0::/") and "/deepheart-" in line and line.endswith(".scope"):
                     units.append(Path("/sys/fs/cgroup" + line[3:]))
         assert len(units) == 1 and units[0].exists()
         controller.kill()
@@ -324,8 +324,8 @@ def test_model_capability_has_one_model_one_path_and_controller_only_auth(monkey
     with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as gateway:
         serving = threading.Thread(target=gateway.serve_forever, daemon=True)
         serving.start()
-        monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", f"http://127.0.0.1:{gateway.server_port}/gateway/v1")
-        monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "controller-test-key")
+        monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", f"http://127.0.0.1:{gateway.server_port}/gateway/v1")
+        monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "controller-test-key")
 
         class LocalCapability(http.client.HTTPConnection):
             def connect(self):
@@ -361,10 +361,10 @@ def test_model_capability_has_one_model_one_path_and_controller_only_auth(monkey
 
 
 def test_native_codex_reviewer_and_coder_resume_over_scoped_model_socket(tmp_path, monkeypatch):
-    codex = os.getenv("FASTBOT_TEST_CODEX_BIN")
-    socat = os.getenv("FASTBOT_TEST_SOCAT_BIN")
+    codex = os.getenv("DEEPHEART_TEST_CODEX_BIN")
+    socat = os.getenv("DEEPHEART_TEST_SOCAT_BIN")
     if not codex or not socat:
-        pytest.skip("set FASTBOT_TEST_CODEX_BIN and FASTBOT_TEST_SOCAT_BIN for the native adapter protocol test")
+        pytest.skip("set DEEPHEART_TEST_CODEX_BIN and DEEPHEART_TEST_SOCAT_BIN for the native adapter protocol test")
     sandbox = _test_sandbox()
     sandbox.socat = Path(socat)
     calls = []
@@ -434,8 +434,8 @@ def test_native_codex_reviewer_and_coder_resume_over_scoped_model_socket(tmp_pat
     with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as gateway:
         worker = threading.Thread(target=gateway.serve_forever, daemon=True)
         worker.start()
-        monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", f"http://127.0.0.1:{gateway.server_port}/v1")
-        monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "controller-fixture-key")
+        monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", f"http://127.0.0.1:{gateway.server_port}/v1")
+        monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "controller-fixture-key")
         try:
             initial = runner.code("initial-code-fixture", workspace, rules=coder_rules)
             assert (workspace / "marker.txt").read_text() == "fixture initial\n"
@@ -465,10 +465,10 @@ def test_native_codex_reviewer_and_coder_resume_over_scoped_model_socket(tmp_pat
     ("agy", "gemini-3.8-flash", "x-goog-api-key"),
 ])
 def test_alternative_native_agents_use_only_their_scoped_model_gateway(tmp_path, monkeypatch, agent, model, header):
-    native = os.getenv(f"FASTBOT_TEST_{agent.upper()}_BIN")
-    socat = os.getenv("FASTBOT_TEST_SOCAT_BIN")
+    native = os.getenv(f"DEEPHEART_TEST_{agent.upper()}_BIN")
+    socat = os.getenv("DEEPHEART_TEST_SOCAT_BIN")
     if not native or not socat:
-        pytest.skip(f"set FASTBOT_TEST_{agent.upper()}_BIN and FASTBOT_TEST_SOCAT_BIN for the native protocol test")
+        pytest.skip(f"set DEEPHEART_TEST_{agent.upper()}_BIN and DEEPHEART_TEST_SOCAT_BIN for the native protocol test")
     sandbox = _test_sandbox()
     sandbox.socat = Path(socat)
     requests = []
@@ -524,7 +524,7 @@ def test_alternative_native_agents_use_only_their_scoped_model_gateway(tmp_path,
                 memory_replies.extend(mcp_returns)
                 if is_review and mcp_tool and not mcp_returns:
                     part = {"functionCall": {"name": "call_mcp_tool", "args": {
-                        "ServerName": "fastbot_memory", "ToolName": "memory_get_rules", "Arguments": {},
+                        "ServerName": "deepheart_memory", "ToolName": "memory_get_rules", "Arguments": {},
                     }}}
                 elif finished:
                     part = {"functionCall": {"name": "finish", "args": json.loads(reply)}}
@@ -564,8 +564,8 @@ def test_alternative_native_agents_use_only_their_scoped_model_gateway(tmp_path,
     with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as gateway:
         worker = threading.Thread(target=gateway.serve_forever, daemon=True)
         worker.start()
-        monkeypatch.setenv(f"FASTBOT_{agent.upper()}_BASE_URL", f"http://127.0.0.1:{gateway.server_port}")
-        monkeypatch.setenv(f"FASTBOT_{agent.upper()}_API_KEY", "controller-only-fixture-key")
+        monkeypatch.setenv(f"DEEPHEART_{agent.upper()}_BASE_URL", f"http://127.0.0.1:{gateway.server_port}")
+        monkeypatch.setenv(f"DEEPHEART_{agent.upper()}_API_KEY", "controller-only-fixture-key")
         try:
             initial = runner.code("initial-code-fixture", workspace)
             review = runner.review("independent-review-fixture", workspace, rules=rules, memory=(store, reviewer))
@@ -589,11 +589,11 @@ def test_model_gateway_request_hardening_and_zero_success_cli_error(tmp_path, mo
     from types import SimpleNamespace
     from urllib.parse import urlsplit
 
-    from fastbot.capabilities.coding.runner import (
+    from deepheart.capabilities.coding.runner import (
         ToolBlockedError,
         ToolRunner,
     )
-    from fastbot.runtime.models.gateway import (
+    from deepheart.runtime.models.gateway import (
         _LAST_CAPABILITY_DIAGNOSTICS,
         _Endpoint,
         _claude_request,
@@ -666,9 +666,9 @@ def test_model_gateway_request_hardening_and_zero_success_cli_error(tmp_path, mo
         def run(self, *_args, **_kwargs):
             return SimpleNamespace(returncode=1, output="")
 
-    monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", "https://api.example.invalid/v1")
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "secret-key")
-    monkeypatch.setattr("fastbot.capabilities.coding.runner._model_capability", fake_capability)
+    monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", "https://api.example.invalid/v1")
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "secret-key")
+    monkeypatch.setattr("deepheart.capabilities.coding.runner._model_capability", fake_capability)
     runner = ToolRunner(tmp_path / "state", FakeSandbox(), tmp_path / "codex", "m", "m")
     with pytest.raises(ToolBlockedError, match="before completing an admitted model request"):
         runner._invoke("hi", tmp_path, None, tmp_path / "home", "m")

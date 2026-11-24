@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "DeepHeart DeepSeek Handoff",
+  "version": "1.0.0",
+  "description": "Confirm the selected text you want to share with one local DeepHeart task.",
+  "permissions": ["contextMenus", "storage", "activeTab", "scripting"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": {"service_worker": "worker.js"},
+  "action": {"default_title": "DeepHeart 网页交回"},
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'self' http://127.0.0.1:*"
+  }
+}

@@ -34,7 +34,7 @@ export function TaskCard({ task, selected, onSelect, onUpdated, onError }: TaskC
 
   const active = task.status === "queued" || task.status === "running" || task.status === "paused";
   const needsAccount = task.pause_detail?.kind === "connection_authorization" || task.pause_detail?.kind === "connection_identification";
-  const canResume = task.status === "paused" && !task.pending_approval && !needsAccount;
+  const canResume = task.status === "paused" && !task.pending_approval && !needsAccount && task.pause_detail?.kind !== "clarification";
 
   const submitSteer = async () => {
     if (!steerText.trim()) return;
@@ -89,6 +89,9 @@ export function TaskCard({ task, selected, onSelect, onUpdated, onError }: TaskC
           <span className={`badge ${task.status}`}>{task.status}</span>
           <span className="badge mono">pool:{task.pool}</span>
           <span className="badge mono">P{task.priority}</span>
+          {typeof payload.routed_from === "string" && typeof payload.bot_id === "string" ? (
+            <span className="badge mono" title="接单 Bot">@{payload.bot_id}</span>
+          ) : null}
           {task.control.steer_version > 0 ? (
             <span className="badge mono">steer_v{task.control.steer_version}</span>
           ) : null}

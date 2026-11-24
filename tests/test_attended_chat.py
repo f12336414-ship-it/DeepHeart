@@ -11,14 +11,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from fastbot.capabilities.browser import attended
-from fastbot.entrypoints.channels import LocalChannels
-from fastbot.entrypoints.cli import main
-from fastbot.runtime.contracts import DEEPSEEK_RESEARCH_URL
-from fastbot.runtime.state import relay_thread
-from fastbot.scheduling.scheduler import TaskConflict
-from fastbot.workflows.runtime_gc import collect_runtime
-from fastbot.workflows.worker import CodingWorker
+from deepheart.capabilities.browser import attended
+from deepheart.entrypoints.channels import LocalChannels
+from deepheart.entrypoints.cli import main
+from deepheart.runtime.contracts import DEEPSEEK_RESEARCH_URL
+from deepheart.runtime.state import relay_thread
+from deepheart.scheduling.scheduler import TaskConflict
+from deepheart.workflows.runtime_gc import collect_runtime
+from deepheart.workflows.worker import CodingWorker
 
 from test_attended_browser import _unexpected_service
 
@@ -28,7 +28,7 @@ def _pause(state):
     options = {"task_id": "chat-check", "attended": True, "chat_check": True}
     submitted = channels.submit_browser(DEEPSEEK_RESEARCH_URL, "Label only", **options)
     assert channels.submit_browser(DEEPSEEK_RESEARCH_URL, "Label only", **options) == submitted
-    assert re.fullmatch(r"FASTBOT-[0-9a-f]{16}", submitted.payload["chat_marker"])
+    assert re.fullmatch(r"DEEPHEART-[0-9a-f]{16}", submitted.payload["chat_marker"])
     worker = CodingWorker(state, "browser", _unexpected_service, _unexpected_service,
                           pool="browser", browser_factory=_unexpected_service)
     paused = worker.run_once()
@@ -56,7 +56,7 @@ def _post(control, operation, body=None, *, token=None, origin=None):
         headers["Origin"] = origin
     conn = HTTPConnection("127.0.0.1", control["port"], timeout=3)
     try:
-        conn.request("POST", f"/fastbot-handoff/v1/{operation}",
+        conn.request("POST", f"/deepheart-handoff/v1/{operation}",
                      json.dumps({"pause_version": control["pause_version"], **(body or {})}), headers)
         response = conn.getresponse()
         return response.status, json.loads(response.read())
@@ -175,16 +175,16 @@ def test_chat_check_can_reopen_before_claim_but_rejects_unknown_send_outcome_aft
     "official-search", "historical-editor", "existing-draft", "visible-history", "ambiguous", "missing",
 ])
 def test_playwright_chat_check_via_cli(tmp_path, monkeypatch, capsys, scenario):
-    driver = os.getenv("FASTBOT_TEST_PLAYWRIGHT_DIR")
-    chrome = os.getenv("FASTBOT_TEST_CHROMIUM_BIN")
+    driver = os.getenv("DEEPHEART_TEST_PLAYWRIGHT_DIR")
+    chrome = os.getenv("DEEPHEART_TEST_CHROMIUM_BIN")
     if not driver or not chrome or not shutil.which("node"):
-        pytest.skip("Set FASTBOT_TEST_PLAYWRIGHT_DIR and FASTBOT_TEST_CHROMIUM_BIN for the native Playwright fixture")
+        pytest.skip("Set DEEPHEART_TEST_PLAYWRIGHT_DIR and DEEPHEART_TEST_CHROMIUM_BIN for the native Playwright fixture")
     fixture = tmp_path / "driver"
     fixture.mkdir()
     (fixture / "package.json").write_text('{"name":"playwright-core"}', encoding="utf-8")
     (fixture / "index.js").write_bytes(Path(__file__).with_name("attended_playwright_fixture.cjs").read_bytes())
-    monkeypatch.setenv("FASTBOT_PLAYWRIGHT_DIR", str(fixture))
-    monkeypatch.setenv("FASTBOT_TEST_CHAT_SCENARIO", scenario)
+    monkeypatch.setenv("DEEPHEART_PLAYWRIGHT_DIR", str(fixture))
+    monkeypatch.setenv("DEEPHEART_TEST_CHAT_SCENARIO", scenario)
     state = tmp_path / "state"
     channels, worker, paused = _pause(state)
     result = main(["--state-dir", str(state), "web", "handoff", paused.task_id, "--pause-version", "1", "--open",

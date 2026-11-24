@@ -1,0 +1,16 @@
+[Unit]
+Description=DeepHeart notification delivery worker
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/deepheart
+EnvironmentFile=-%h/.config/deepheart/notifications.env
+StateDirectory=deepheart
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=%h/deepheart/.venv/bin/deepheart --state-dir ${STATE_DIRECTORY} notify worker
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

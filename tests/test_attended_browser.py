@@ -10,15 +10,15 @@ from queue import Queue
 import pytest
 from langchain_core.messages import ToolMessage
 
-from fastbot.capabilities.browser import attended
-from fastbot.capabilities.browser.attended import serve_handoff
-from fastbot.entrypoints.channels import LocalChannels
-from fastbot.entrypoints.cli import main
-from fastbot.runtime.contracts import DEEPSEEK_RESEARCH_URL
-from fastbot.runtime.state import relay_thread
-from fastbot.scheduling.scheduler import TaskConflict
-from fastbot.workflows.runtime_gc import collect_runtime
-from fastbot.workflows.worker import CodingWorker
+from deepheart.capabilities.browser import attended
+from deepheart.capabilities.browser.attended import serve_handoff
+from deepheart.entrypoints.channels import LocalChannels
+from deepheart.entrypoints.cli import main
+from deepheart.runtime.contracts import DEEPSEEK_RESEARCH_URL
+from deepheart.runtime.state import relay_thread
+from deepheart.scheduling.scheduler import TaskConflict
+from deepheart.workflows.runtime_gc import collect_runtime
+from deepheart.workflows.worker import CodingWorker
 
 from test_assistance import _Scripted, call
 
@@ -41,7 +41,7 @@ def _post(code, operation, body, *, token=None, origin="chrome-extension://" + "
     _, port, pairing = code.split(":")
     connection = HTTPConnection("127.0.0.1", int(port), timeout=3)
     try:
-        connection.request("POST", f"/fastbot-handoff/v1/{operation}", json.dumps(body), headers={
+        connection.request("POST", f"/deepheart-handoff/v1/{operation}", json.dumps(body), headers={
             "Content-Type": "application/json", "Authorization": f"Bearer {token or pairing}", "Origin": origin,
         })
         response = connection.getresponse()
@@ -68,7 +68,7 @@ def test_cross_process_extension_selection_reaches_light_worker(tmp_path, capsys
     assert not (state / "web").exists()
     assert main(["--state-dir", str(state), "resume", "research", "--pause-version", "1"]) == 1
     with subprocess.Popen([
-        sys.executable, "-m", "fastbot", "--state-dir", str(state), "web", "handoff", "research",
+        sys.executable, "-m", "deepheart", "--state-dir", str(state), "web", "handoff", "research",
         "--pause-version", str(paused.pause_version), "--timeout", "20",
     ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8") as server:
         try:
@@ -161,7 +161,7 @@ def test_cli_open_bootstraps_and_reports_bound_sign_in(tmp_path, monkeypatch, ca
     launches = []
 
     def start_fixture(argv, **kwargs):
-        assert argv[1:4] == ["-I", "-m", "fastbot.capabilities.browser.attended_runtime"]
+        assert argv[1:4] == ["-I", "-m", "deepheart.capabilities.browser.attended_runtime"]
         assert Path(argv[6]) == executable
         profile = Path(next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--user-data-dir=")))
         extension = Path(next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--load-extension=")))
@@ -169,7 +169,7 @@ def test_cli_open_bootstraps_and_reports_bound_sign_in(tmp_path, monkeypatch, ca
         assert extension.parent.parent == state
         assert not profile.exists()
         assert (extension / "launch.json").is_file()
-        assert "fastbot-v1:" not in " ".join(argv)
+        assert "deepheart-v1:" not in " ".join(argv)
         assert not any("debugging" in arg for arg in argv)
         fixture = Path(__file__).with_name("attended_extension_fixture.cjs")
         launches.append(extension.parent)
@@ -186,7 +186,7 @@ def test_cli_open_bootstraps_and_reports_bound_sign_in(tmp_path, monkeypatch, ca
     events = [json.loads(line) for line in output.out.splitlines()[:3]]
     assert [event["status"] for event in events] == ["starting", "paired", "opened"]
     assert events[-1]["url"] == "https://chat.deepseek.com/sign_in"
-    assert "pairing_code" not in output.out and "fastbot-v1" not in output.out
+    assert "pairing_code" not in output.out and "deepheart-v1" not in output.out
     assert len(launches) == 1 and not launches[0].exists()
     assert main(base + ["events", "--task-id", "research"]) == 0
     durable = {event["kind"]: event for event in json.loads(capsys.readouterr().out)["events"]}

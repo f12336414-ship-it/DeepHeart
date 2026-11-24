@@ -12,6 +12,7 @@ interface ApprovalCardProps {
 export function ApprovalCard({ task, onUpdated, onError }: ApprovalCardProps) {
   const [busy, setBusy] = useState(false);
   const [fieldsJson, setFieldsJson] = useState("{}");
+  const [answer, setAnswer] = useState("");
 
   if (task.status !== "paused") {
     return null;
@@ -20,6 +21,30 @@ export function ApprovalCard({ task, onUpdated, onError }: ApprovalCardProps) {
   const detail = task.pause_detail || {};
   const kind = typeof detail.kind === "string" ? detail.kind : "";
   const pending = task.pending_approval;
+
+  if (kind === "clarification") {
+    return (
+      <form className="approval-card" onSubmit={async (event) => {
+        event.preventDefault();
+        if (!answer.trim() || busy) return;
+        setBusy(true);
+        try {
+          await api.resumeTask(task.task_id, task.pause_version, answer.trim());
+          setAnswer("");
+          await onUpdated();
+        } catch (err) {
+          onError(err instanceof Error ? err.message : String(err));
+        } finally {
+          setBusy(false);
+        }
+      }}>
+        <label className="field-label" htmlFor={`answer-${task.task_id}`}>{String(detail.summary)}</label>
+        <input id={`answer-${task.task_id}`} className="input" maxLength={2000}
+          value={answer} onChange={(event) => setAnswer(event.target.value)} />
+        <button className="btn btn-primary" type="submit" disabled={busy || !answer.trim()}>补充并继续</button>
+      </form>
+    );
+  }
 
   if (kind === "connection_authorization" || kind === "connection_identification") {
     return (

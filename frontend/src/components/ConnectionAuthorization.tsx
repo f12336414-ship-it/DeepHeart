@@ -42,7 +42,7 @@ export function ConnectionAuthorization({ taskId }: { taskId: string }) {
     }
   };
   return <main className="connection-page">
-    <h1>{task?.status === "completed" ? "账号已连接" : "授权 FastBot 连接账号"}</h1>
+    <h1>{task?.status === "completed" ? "账号已连接" : "授权 DeepHeart 连接账号"}</h1>
     {task && <p>任务交给 @{String(task.payload.bot_id)} · {task.task_id}</p>}
     {task?.status === "completed" ? <p role="status">{String(task.result?.summary)}</p>
       : task?.status === "paused" && task.pause_detail?.kind === "connection_identification" ?
@@ -62,7 +62,7 @@ export function ConnectionAuthorization({ taskId }: { taskId: string }) {
               onChange={e => setAccount(e.target.value)} required maxLength={320} /></label>}
           <label>{plan.secret_label}
             <input className="input" name="secret" type="password" autoComplete="off" required maxLength={2048} /></label>
-          <p>验证通过后，FastBot 会为当前 Bot 加密保存授权。</p>
+          <p>验证通过后，DeepHeart 会为当前 Bot 加密保存授权。</p>
           <button className="btn btn-primary" type="submit" disabled={busy}>{busy ? "正在验证…" : "授权并验证连接"}</button>
         </form>
       </> : <p>{!task ? "正在加载授权任务…" : task.status === "queued" || task.status === "running"

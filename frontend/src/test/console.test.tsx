@@ -10,6 +10,31 @@ import { TaskComposer } from "../components/TaskComposer";
 import { ConnectionAuthorization } from "../components/ConnectionAuthorization";
 import { applyThemePreference, readStoredTheme } from "../state/theme";
 
+it("answers the assigned specialist on the same task and pause version", async () => {
+  const task: TaskSummary = {
+    task_id: "site-task", payload: { kind: "connection", request: "帮我操作网站", bot_id: "auto-site", routed_from: "analyst" },
+    priority: 1, pool: "light", resource_key: null, status: "paused", result: null, error: null,
+    pause_version: 2, pause_detail: { kind: "clarification", summary: "想在网站上做什么？" }, approval: null,
+    cancel_requested: false, control: { cancel_requested: false, steer_version: 0, steer_payload: null },
+    pending_approval: null, relay: null,
+  };
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({}));
+  try {
+    const updated = vi.fn().mockResolvedValue(undefined);
+    render(<TaskCard task={task} selected={false} onSelect={vi.fn()} onUpdated={updated} onError={vi.fn()} />);
+    expect(screen.getByText("@auto-site")).toBeInTheDocument();
+    const send = screen.getByRole("button", { name: "补充并继续" });
+    expect(send).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("想在网站上做什么？"), { target: { value: "搜索文章" } });
+    fireEvent.click(send);
+    await waitFor(() => expect(updated).toHaveBeenCalled());
+    expect(fetch.mock.calls[0][0]).toBe("/api/v1/tasks/site-task/resume");
+    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toEqual({ pause_version: 2, clarification: "搜索文章" });
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
 it("sends a scoped request to the selected bot and keeps team modes in the team composer", async () => {
   const request = vi.spyOn(api, "submitReadonly").mockRejectedValue(new Error("fixture"));
   try {
@@ -20,8 +45,12 @@ it("sends a scoped request to the selected bot and keeps team modes in the team 
     fireEvent.change(screen.getByPlaceholderText(/给「邮箱通知」/), { target: { value: "摘要" } });
     fireEvent.click(screen.getByRole("button", { name: "发给邮箱通知" }));
     await waitFor(() => expect(request).toHaveBeenCalledWith(expect.objectContaining({ bot_id: "mail", request: "摘要" }), true));
-    rerender(<TaskComposer {...props} key="team" />);
+    rerender(<TaskComposer {...props} key="team" defaultBotId="desk" />);
     expect(screen.getByRole("button", { name: "编码接力" })).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText(/默认 Bot @desk/), { target: { value: "你好" } });
+    fireEvent.click(screen.getByRole("button", { name: "派发任务" }));
+    await waitFor(() => expect(request).toHaveBeenLastCalledWith(
+      expect.objectContaining({ bot_id: undefined, request: "你好" }), true));
   } finally {
     request.mockRestore();
   }

@@ -8,8 +8,8 @@ import pytest
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-from fastbot.memory.memory_mcp import memory_stdio_socket, write_grant_file
+from deepheart.memory.memory import MemoryPrincipal, MemoryStore
+from deepheart.memory.memory_mcp import memory_stdio_socket, write_grant_file
 
 
 def test_stdio_tool_grants_cannot_change_identity_or_upgrade_write_scope(tmp_path):
@@ -24,7 +24,7 @@ def test_stdio_tool_grants_cannot_change_identity_or_upgrade_write_scope(tmp_pat
     def launch(path):
         return stdio_client(StdioServerParameters(
             command=sys.executable,
-            args=["-m", "fastbot.memory_mcp", "--db", str(db), "--grant-file", str(path)],
+            args=["-m", "deepheart.memory_mcp", "--db", str(db), "--grant-file", str(path)],
         ))
 
     async def exercise():
@@ -91,7 +91,7 @@ def test_unix_capability_carries_real_stdio_and_closes_at_end(tmp_path):
                 "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "socket-test", "version": "1"},
             }})
             initialized = json.loads(read.readline())
-            assert initialized["result"]["serverInfo"]["name"] == "FastBot memory"
+            assert initialized["result"]["serverInfo"]["name"] == "DeepHeart memory"
             send({"method": "notifications/initialized"})
             send({"id": 2, "method": "tools/list", "params": {}})
             tools = json.loads(read.readline())["result"]["tools"]
@@ -102,7 +102,7 @@ def test_unix_capability_carries_real_stdio_and_closes_at_end(tmp_path):
 
 
 def test_memory_tool_functions_enforce_call_and_save_caps(tmp_path):
-    from fastbot.memory.memory_mcp import memory_tool_functions
+    from deepheart.memory.memory_mcp import memory_tool_functions
 
     store = MemoryStore(tmp_path / "memory.sqlite")
     principal = MemoryPrincipal("task-cap", "coder", "repo-cap", True)

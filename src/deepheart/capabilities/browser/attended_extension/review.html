@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>预览交给 DeepHeart 的选区</title>
+<link rel="stylesheet" href="style.css">
+<main>
+  <h1 id="heading">预览交给任务的文字</h1>
+  <p id="task"></p>
+  <p id="instructions">请确认这段文字可以交给任务分析。如有账号信息、验证码或私密聊天内容，请放弃并重新选择。</p>
+  <pre id="selection" tabindex="0"></pre>
+  <button id="confirm" disabled>确认交回</button>
+  <button id="discard">放弃这次选区</button>
+  <p id="status" role="status"></p>
+</main>
+<script src="panel.js"></script>
+</html>

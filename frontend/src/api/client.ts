@@ -35,9 +35,14 @@ export class ApiError extends Error {
 }
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const formTask = new URLSearchParams(window.location.search).get("authorize");
+  const formToken = new URLSearchParams(window.location.hash.slice(1)).get("grant");
+  const formUrl = formTask && "/api/v1/tasks/" + encodeURIComponent(formTask);
+  const isForm = formUrl && [formUrl, formUrl + "/connection/identify", formUrl + "/connection/authorize"].includes(url);
   const response = await fetch(url, {
     ...init,
     headers: {
+      ...(isForm && formToken ? { "X-DeepHeart-Form": formToken } : {}),
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
       ...init?.headers,
     },
@@ -145,6 +150,7 @@ export const api = {
 
   submitReadonly: (body: {
     request: string;
+    conversation_id?: string;
     bot_id?: string;
     inputs?: string[];
     documents?: string | null;
@@ -200,10 +206,10 @@ export const api = {
   cancelTask: (taskId: string) =>
     requestJson<TaskDetail>(`/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST", body: "{}" }),
 
-  resumeTask: (taskId: string, pauseVersion?: number | null) =>
+  resumeTask: (taskId: string, pauseVersion?: number | null, clarification?: string) =>
     requestJson<TaskDetail>(`/api/v1/tasks/${encodeURIComponent(taskId)}/resume`, {
       method: "POST",
-      body: JSON.stringify(pauseVersion != null ? { pause_version: pauseVersion } : {}),
+      body: JSON.stringify({ pause_version: pauseVersion ?? undefined, clarification }),
     }),
 
   approveTask: (taskId: string, body: { pause_version: number; action_sha256: string }) =>

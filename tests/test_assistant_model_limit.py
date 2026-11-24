@@ -9,21 +9,21 @@ from threading import Thread
 
 import pytest
 
-from fastbot.capabilities.assistant import assistant_runtime
-from fastbot.capabilities.assistant.assistant_runtime import AssistantJournal, _model_identity
-from fastbot.workflows.engine import RelayEngine
-from fastbot.runtime.models.model_router import ModelSpec
-from fastbot.runtime.storage.store import EffectStore
+from deepheart.capabilities.assistant import assistant_runtime
+from deepheart.capabilities.assistant.assistant_runtime import AssistantJournal, _model_identity
+from deepheart.workflows.engine import RelayEngine
+from deepheart.runtime.models.model_router import ModelSpec
+from deepheart.runtime.storage.store import EffectStore
 
 
 @pytest.fixture
 def four_models(tmp_path, monkeypatch):
-    bwrap = os.getenv("FASTBOT_TEST_BWRAP_BIN") or shutil.which("bwrap")
+    bwrap = os.getenv("DEEPHEART_TEST_BWRAP_BIN") or shutil.which("bwrap")
     if sys.platform != "linux" or os.getuid() == 0 or not bwrap or not Path("/usr/bin/systemctl").exists():
         pytest.skip("requires Linux bubblewrap and the user cgroup manager")
-    monkeypatch.setenv("FASTBOT_BWRAP_BIN", bwrap)
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "local-fixture")
-    monkeypatch.setenv("FASTBOT_ASSISTANT_TIMEOUT", "40")
+    monkeypatch.setenv("DEEPHEART_BWRAP_BIN", bwrap)
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "local-fixture")
+    monkeypatch.setenv("DEEPHEART_ASSISTANT_TIMEOUT", "40")
     config = tmp_path / "models.json"
     models = [
         {"id": f"model-{i}", "name": f"model-{i}", "provider": "fixture", "protocol": "internal",
@@ -36,7 +36,7 @@ def four_models(tmp_path, monkeypatch):
         config.write_text(json.dumps({"models": selected, "billing": {"currency": "USD"}}), encoding="utf-8")
 
     write_models(models)
-    monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(config))
+    monkeypatch.setenv("DEEPHEART_MODEL_ROUTER_CONFIG", str(config))
     calls = []
 
     class Provider(BaseHTTPRequestHandler):
@@ -63,7 +63,7 @@ def four_models(tmp_path, monkeypatch):
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         endpoint = f"http://127.0.0.1:{server.server_port}/v1"
-        monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", endpoint)
+        monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", endpoint)
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
         worker.start()
         try:
@@ -128,7 +128,7 @@ async def stop_after_model(self, *args, **kwargs):
     os._exit(38)
 ChatOpenAI._agenerate = stop_after_model
 """
-    bootstrap = assistant_runtime._BOOTSTRAP.replace("from fastbot.capabilities.assistant.assistant_runtime", fault + "\nfrom fastbot.capabilities.assistant.assistant_runtime")
+    bootstrap = assistant_runtime._BOOTSTRAP.replace("from deepheart.capabilities.assistant.assistant_runtime", fault + "\nfrom deepheart.capabilities.assistant.assistant_runtime")
     with monkeypatch.context() as patch:
         patch.setattr(assistant_runtime, "_BOOTSTRAP", bootstrap)
         interrupted = RelayEngine(state).start_assistance("Check a fictional report", task_id="legacy")

@@ -3,9 +3,9 @@ import json
 
 import pytest
 
-from fastbot.entrypoints.cli import main
-from fastbot.bots.recipes import approve_import, import_recipe, inspect_import
-from fastbot.bots.registry import BotCard, BotRegistry
+from deepheart.entrypoints.cli import main
+from deepheart.bots.recipes import approve_import, import_recipe, inspect_import
+from deepheart.bots.registry import BotCard, BotRegistry
 
 
 def test_reviewed_roundtrip_excludes_private_payload_and_imports_without_grants(tmp_path, monkeypatch, capsys):
@@ -19,14 +19,14 @@ def test_reviewed_roundtrip_excludes_private_payload_and_imports_without_grants(
     prompt_file = tmp_path / "public-prompt.md"
     prompt_file.write_text("Public prompt for release notes", encoding="utf-8")
     prompt_hash = hashlib.sha256(prompt_file.read_bytes()).hexdigest()
-    monkeypatch.setenv("FASTBOT_PROVIDER_TOKEN", "credential-never-exported")
+    monkeypatch.setenv("DEEPHEART_PROVIDER_TOKEN", "credential-never-exported")
     card = BotCard("docs", "Docs", "Write release notes", "private-prompt-with-memory", tools=("write",),
                    permissions={"edit"}, model_tier="long_context")
     sender = tmp_path / "sender-state"
     receiver = tmp_path / "receiver-state"
     BotRegistry(sender / "relay.sqlite").register(card)
     assert main(["--state-dir", str(sender), "bot", "export", "docs", "--skill-root", str(root),
-                 "--approved-skills", str(approved_file), "--skill", "release-notes", "--env-name", "FASTBOT_PROVIDER_TOKEN",
+                 "--approved-skills", str(approved_file), "--skill", "release-notes", "--env-name", "DEEPHEART_PROVIDER_TOKEN",
                  "--public-prompt", str(prompt_file), "--prompt-sha256", prompt_hash]) == 0
     exported = capsys.readouterr().out
     recipe = json.loads(exported)
@@ -71,9 +71,9 @@ def test_import_recipe_atomic_rollback_no_double_approve_and_cold_archive(tmp_pa
     import hashlib
     import sqlite3
 
-    from fastbot.bots.lifecycle.cold_storage import pack_bot
-    from fastbot.bots.recipes import approve_import, import_recipe, inspect_import
-    from fastbot.bots.registry import BotRegistry
+    from deepheart.bots.lifecycle.cold_storage import pack_bot
+    from deepheart.bots.recipes import approve_import, import_recipe, inspect_import
+    from deepheart.bots.registry import BotRegistry
 
     prompt_text = "Public cold-restorable recipe prompt"
     prompt_sha = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()

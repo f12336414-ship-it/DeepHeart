@@ -6,7 +6,7 @@
       "name": "Codex ACP",
       "command": ["codex-acp"],
       "env": {
-        "OPENAI_API_KEY": "${FASTBOT_MODEL_API_KEY}"
+        "OPENAI_API_KEY": "${DEEPHEART_MODEL_API_KEY}"
       },
       "permission_policy": "allow_all",
       "timeout_seconds": 600
@@ -16,7 +16,7 @@
       "name": "Antigravity / Gemini CLI ACP",
       "command": ["agy", "acp"],
       "env": {
-        "GEMINI_API_KEY": "${FASTBOT_AGY_API_KEY}"
+        "GEMINI_API_KEY": "${DEEPHEART_AGY_API_KEY}"
       },
       "permission_policy": "allow_read",
       "timeout_seconds": 600
@@ -26,7 +26,7 @@
       "name": "Claude Agent ACP",
       "command": ["claude-agent-acp"],
       "env": {
-        "ANTHROPIC_API_KEY": "${FASTBOT_CLAUDE_API_KEY}"
+        "ANTHROPIC_API_KEY": "${DEEPHEART_CLAUDE_API_KEY}"
       },
       "permission_policy": "allow_read",
       "timeout_seconds": 600

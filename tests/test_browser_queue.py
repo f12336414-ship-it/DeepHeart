@@ -9,14 +9,14 @@ from threading import Event
 import pytest
 from langchain_core.messages import ToolMessage
 
-from fastbot.capabilities.browser.browser import BrowserService
-from fastbot.entrypoints.channels import LocalChannels
-from fastbot.entrypoints.cli import main
-from fastbot.runtime.errors import RelayError
-from fastbot.runtime.sandbox import LinuxSandbox, SandboxLimits
-from fastbot.scheduling.scheduler import TaskConflict
-from fastbot.workflows.runtime_gc import collect_runtime
-from fastbot.workflows.worker import CodingWorker
+from deepheart.capabilities.browser.browser import BrowserService
+from deepheart.entrypoints.channels import LocalChannels
+from deepheart.entrypoints.cli import main
+from deepheart.runtime.errors import RelayError
+from deepheart.runtime.sandbox import LinuxSandbox, SandboxLimits
+from deepheart.scheduling.scheduler import TaskConflict
+from deepheart.workflows.runtime_gc import collect_runtime
+from deepheart.workflows.worker import CodingWorker
 
 from test_assistance import _Scripted, call
 from test_browser import _http, _native_tools
@@ -26,7 +26,7 @@ def test_browser_submission_only_authorizes_an_explicit_source(tmp_path, monkeyp
     def unexpected_dns(*args, **kwargs):
         pytest.fail("The front door must enqueue before doing DNS or loading a browser")
 
-    monkeypatch.setattr("fastbot.capabilities.browser.browser.socket.getaddrinfo", unexpected_dns)
+    monkeypatch.setattr("deepheart.capabilities.browser.browser.socket.getaddrinfo", unexpected_dns)
     state = tmp_path / "state"
     args = [
         "--state-dir", str(state), "request", "--task-id", "web", "--url", "https://docs.example.invalid/example",

@@ -5,17 +5,17 @@ from pathlib import Path
 
 import pytest
 
-from fastbot.entrypoints import cli
-from fastbot.runtime.sandbox import ToolBlockedError
+from deepheart.entrypoints import cli
+from deepheart.runtime.sandbox import ToolBlockedError
 
 
 @pytest.mark.parametrize("failure", [False, True])
 def test_preflight_reports_shared_isolation_without_loading_task_or_model_state(tmp_path, monkeypatch, capsys, failure):
     bwrap = tmp_path / "configured-bwrap"
-    state = tmp_path / "fastbot-state"
-    monkeypatch.setenv("FASTBOT_BWRAP_BIN", str(bwrap))
-    monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(tmp_path / "unavailable-model-config.json"))
-    monkeypatch.delenv("FASTBOT_MODEL_API_KEY", raising=False)
+    state = tmp_path / "deepheart-state"
+    monkeypatch.setenv("DEEPHEART_BWRAP_BIN", str(bwrap))
+    monkeypatch.setenv("DEEPHEART_MODEL_ROUTER_CONFIG", str(tmp_path / "unavailable-model-config.json"))
+    monkeypatch.delenv("DEEPHEART_MODEL_API_KEY", raising=False)
 
     def unexpected(*args, **kwargs):
         pytest.fail("Deployment preflight does not initialize task state or model clients")
@@ -35,7 +35,7 @@ def test_preflight_reports_shared_isolation_without_loading_task_or_model_state(
     assert not state.exists()
     if failure:
         assert not output.out
-        assert output.err == "fastbot: required Linux executable is unavailable: /usr/bin/systemd-run\n"
+        assert output.err == "deepheart: required Linux executable is unavailable: /usr/bin/systemd-run\n"
     else:
         assert not output.err
         assert json.loads(output.out) == {"status": "ok", "bubblewrap": str(bwrap), "cgroup": "v2"}
@@ -43,7 +43,7 @@ def test_preflight_reports_shared_isolation_without_loading_task_or_model_state(
 
 def test_deployed_worker_only_starts_after_the_shared_preflight():
     parser = ConfigParser(interpolation=None)
-    unit = Path(__file__).resolve().parents[1] / "deploy" / "systemd" / "fastbot-worker@.service"
+    unit = Path(__file__).resolve().parents[1] / "deploy" / "systemd" / "deepheart-worker@.service"
     with unit.open(encoding="utf-8") as file:
         parser.read_file(file)
     service = parser["Service"]

@@ -1,5 +1,5 @@
 [project]
-name = "fastbot"
+name = "deepheart"
 version = "0.1.0"
 description = "Durable, isolated coding-task relays"
 requires-python = ">=3.12"
@@ -22,10 +22,11 @@ dependencies = [
     "redis>=6,<9",
     "segno>=1.6,<2",
     "tzdata>=2025.2; sys_platform == 'win32'",
+    "weixin-channel-sdk==0.2.0",
 ]
 
 [project.scripts]
-fastbot = "fastbot.entrypoints.cli:main"
+deepheart = "deepheart.entrypoints.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8.4,<10"]
@@ -37,6 +38,11 @@ build-backend = "setuptools.build_meta"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["deepheart", "deepheart.*"]
+namespaces = false
+
 [tool.setuptools.package-data]
-"fastbot.capabilities.browser" = ["browser_worker.cjs", "attended_chat.cjs", "csdn_search.cjs", "attended_extension/*"]
-"fastbot.entrypoints.web" = ["static/*", "static/assets/*"]
+"deepheart.capabilities.browser" = ["browser_worker.cjs", "attended_chat.cjs", "csdn_search.cjs", "attended_extension/*"]
+"deepheart.entrypoints.web" = ["static/*", "static/assets/*"]

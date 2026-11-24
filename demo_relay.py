@@ -1,5 +1,5 @@
 """
-FastBot 独立接棒逻辑最小可运行 Demo（真实 LangGraph + DeepAgents + Command(goto)）
+DeepHeart 独立接棒逻辑最小可运行 Demo（真实 LangGraph + DeepAgents + Command(goto)）
 
 演示 5 件事（不套娃、不写死节点、上下文彻底隔离）：
 1. 注册中心只是“纯通讯录”：开机默认只有 coder（配 Claude）和 reviewer（配 Codex）

@@ -6,15 +6,15 @@ from uuid import uuid4
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
 
-from fastbot.bots.lifecycle.optimization import OptimizationStore
-from fastbot.bots.skills.skill_catalog import SkillCatalog
-from fastbot.capabilities.coding.runner import ToolRunner
-from fastbot.entrypoints.cli import main
-from fastbot.runtime.models.model_router import BudgetStore, ModelRouter, ModelSpec, TokenUsage
-from fastbot.runtime.sandbox import ProcessResult
-from fastbot.workflows.engine import RelayEngine
-from fastbot.workflows.runtime_gc import collect_runtime
-from fastbot.workflows.runtime_stores import RuntimeStoreExtensions, SQLiteRuntimeStores
+from deepheart.bots.lifecycle.optimization import OptimizationStore
+from deepheart.bots.skills.skill_catalog import SkillCatalog
+from deepheart.capabilities.coding.runner import ToolRunner
+from deepheart.entrypoints.cli import main
+from deepheart.runtime.models.model_router import BudgetStore, ModelRouter, ModelSpec, TokenUsage
+from deepheart.runtime.sandbox import ProcessResult
+from deepheart.workflows.engine import RelayEngine
+from deepheart.workflows.runtime_gc import collect_runtime
+from deepheart.workflows.runtime_stores import RuntimeStoreExtensions, SQLiteRuntimeStores
 from test_assistance import _Scripted, call
 from test_relay import FixtureRunner, _TEST
 from test_skill_catalog import _local_smoke, _location, _manifest, _skill
@@ -99,11 +99,11 @@ def test_cli_coding_and_reflection_use_external_runtime_ledgers(tmp_path, repo, 
 
     stores = ExternalStores(ledger)
     stores.optimization()  # Enable assignment using the external ledger's presence.
-    monkeypatch.delenv("FASTBOT_MODEL_ROUTER_CONFIG", raising=False)
-    monkeypatch.setenv("FASTBOT_CODER_TOOL", "codex")
-    monkeypatch.setenv("FASTBOT_REVIEWER_TOOL", "codex")
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "synthetic")
-    monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", "http://127.0.0.1:1/v1")
+    monkeypatch.delenv("DEEPHEART_MODEL_ROUTER_CONFIG", raising=False)
+    monkeypatch.setenv("DEEPHEART_CODER_TOOL", "codex")
+    monkeypatch.setenv("DEEPHEART_REVIEWER_TOOL", "codex")
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "synthetic")
+    monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", "http://127.0.0.1:1/v1")
 
     @contextmanager
     def fixture_gateway(_endpoint, model, _timeout, *, spend):
@@ -113,8 +113,8 @@ def test_cli_coding_and_reflection_use_external_runtime_ledgers(tmp_path, repo, 
         budget.settle(reservation.id, TokenUsage(2, 3))
         yield tmp_path / "fixture.sock", tmp_path
 
-    monkeypatch.setattr("fastbot.capabilities.coding.runner._model_capability", fixture_gateway)
-    monkeypatch.setattr("fastbot.memory.memory_mcp.memory_stdio_socket", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr("deepheart.capabilities.coding.runner._model_capability", fixture_gateway)
+    monkeypatch.setattr("deepheart.memory.memory_mcp.memory_stdio_socket", lambda *args, **kwargs: nullcontext())
     executable = tmp_path / "codex"
     executable.write_bytes(b"\x7fELF")
 

@@ -9,18 +9,18 @@ from time import monotonic, sleep
 import pytest
 from langchain_core.messages import HumanMessage, ToolMessage
 
-from fastbot.bots.registry import BotCard, BotRegistry
-from fastbot.bots.skills._skill_probe import probe
-from fastbot.bots.skills.skill_catalog import SkillCatalog, _smoke
-from fastbot.capabilities.assistant.assistance import AgentDecision, assistant_tools
-from fastbot.entrypoints.cli import main
-from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-from fastbot.runtime.state import relay_thread
-from fastbot.runtime.storage.store import ArtifactStore, EffectNotStarted, IndeterminateEffect
-from fastbot.scheduling.scheduler import TaskQueue, queue_for
-from fastbot.workflows.engine import RelayEngine
-from fastbot.workflows.runtime_gc import collect_runtime
-from fastbot.workflows.worker import CodingWorker
+from deepheart.bots.registry import BotCard, BotRegistry
+from deepheart.bots.skills._skill_probe import probe
+from deepheart.bots.skills.skill_catalog import SkillCatalog, _smoke
+from deepheart.capabilities.assistant.assistance import AgentDecision, assistant_tools
+from deepheart.entrypoints.cli import main
+from deepheart.memory.memory import MemoryPrincipal, MemoryStore
+from deepheart.runtime.state import relay_thread
+from deepheart.runtime.storage.store import ArtifactStore, EffectNotStarted, IndeterminateEffect
+from deepheart.scheduling.scheduler import TaskQueue, queue_for
+from deepheart.workflows.engine import RelayEngine
+from deepheart.workflows.runtime_gc import collect_runtime
+from deepheart.workflows.worker import CodingWorker
 
 from test_assistance import _Scripted, call
 from test_workspace import git, repo
@@ -326,8 +326,8 @@ def test_reviewed_skill_is_pinned_on_a_real_specialist_hop(tmp_path, monkeypatch
     local = tmp_path / "local"
     approved = _skill(local, "release-summary", "Use approved release headings.")
     manifest = _manifest(tmp_path, local=[_location(local, "local", {"release-summary": approved})])
-    monkeypatch.setenv("FASTBOT_SKILL_CATALOG", str(manifest))
-    monkeypatch.setattr("fastbot.bots.skills.skill_catalog._smoke", _local_smoke)
+    monkeypatch.setenv("DEEPHEART_SKILL_CATALOG", str(manifest))
+    monkeypatch.setattr("deepheart.bots.skills.skill_catalog._smoke", _local_smoke)
     specialist = f"aux-skill-{approved['sha256'][:20]}"
 
     class LookupModel(_Scripted):
@@ -365,14 +365,14 @@ def test_reviewed_skill_is_pinned_on_a_real_specialist_hop(tmp_path, monkeypatch
 
 
 @pytest.mark.skipif(
-    sys.platform == "linux" and not os.getenv("FASTBOT_TEST_SKILL_NO_ISOLATION"),
+    sys.platform == "linux" and not os.getenv("DEEPHEART_TEST_SKILL_NO_ISOLATION"),
     reason="verifies native isolation is genuinely unavailable",
 )
 def test_unavailable_isolation_falls_back_to_current_readonly_role(tmp_path, monkeypatch):
     local = tmp_path / "local"
     approved = _skill(local, "release-summary", "Use approved release headings.")
     manifest = _manifest(tmp_path, local=[_location(local, "local", {"release-summary": approved})])
-    monkeypatch.setenv("FASTBOT_SKILL_CATALOG", str(manifest))
+    monkeypatch.setenv("DEEPHEART_SKILL_CATALOG", str(manifest))
     state = tmp_path / "state"
     registry = BotRegistry(state / "relay.sqlite")
     analyst = BotCard("analyst", "Analyst", "General read-only work", "Read evidence")
@@ -401,10 +401,10 @@ def test_unavailable_isolation_falls_back_to_current_readonly_role(tmp_path, mon
 
 
 def test_native_isolation_loads_only_reviewed_skill_and_keeps_pinned_bytes(tmp_path, monkeypatch):
-    bwrap = os.getenv("FASTBOT_TEST_BWRAP_BIN")
+    bwrap = os.getenv("DEEPHEART_TEST_BWRAP_BIN")
     if sys.platform != "linux" or not bwrap or not Path(bwrap).is_file():
         pytest.skip("requires an explicit native Linux bubblewrap fixture")
-    monkeypatch.setenv("FASTBOT_BWRAP_BIN", bwrap)
+    monkeypatch.setenv("DEEPHEART_BWRAP_BIN", bwrap)
     local = tmp_path / "local"
     body = "Use approved release headings.\r\nKeep example data synthetic."
     approved = _skill(local, "release-summary", body)
@@ -439,18 +439,18 @@ def test_background_recovery_survives_worker_exit_and_reuses_only_operator_docum
     manifest = _manifest(tmp_path, local=[_location(local, "local", {
         "release-summary": accepted, "no-write": rejected, "private-guide": ephemeral,
     })])
-    monkeypatch.setenv("FASTBOT_SKILL_CATALOG", str(manifest))
+    monkeypatch.setenv("DEEPHEART_SKILL_CATALOG", str(manifest))
     probes = []
-    native_bwrap = os.getenv("FASTBOT_TEST_BWRAP_BIN") if sys.platform == "linux" else None
+    native_bwrap = os.getenv("DEEPHEART_TEST_BWRAP_BIN") if sys.platform == "linux" else None
     if native_bwrap:
-        monkeypatch.setenv("FASTBOT_BWRAP_BIN", native_bwrap)
+        monkeypatch.setenv("DEEPHEART_BWRAP_BIN", native_bwrap)
 
     def fixture_smoke(skill, *, cancel, timeout):
         probes.append(skill.sha256)
         check = _smoke if native_bwrap else _local_smoke
         check(skill, cancel=cancel, timeout=timeout)
 
-    monkeypatch.setattr("fastbot.bots.skills.skill_catalog._smoke", fixture_smoke)
+    monkeypatch.setattr("deepheart.bots.skills.skill_catalog._smoke", fixture_smoke)
     args = ["--state-dir", str(state)]
 
     def timeout(*args, **kwargs):
@@ -545,7 +545,7 @@ def test_cancelled_skill_recovery_cannot_register_a_role(tmp_path, monkeypatch, 
     approved = _skill(local, "release-summary", "Use the fixed headings.")
     approved["reuse"] = True
     manifest = _manifest(tmp_path, local=[_location(local, "local", {"release-summary": approved})])
-    monkeypatch.setenv("FASTBOT_SKILL_CATALOG", str(manifest))
+    monkeypatch.setenv("DEEPHEART_SKILL_CATALOG", str(manifest))
     args = ["--state-dir", str(state)]
     model = _Scripted(responses=[
         call("lookup_registry", "lookup", keyword="unfilled position"),
@@ -559,7 +559,7 @@ def test_cancelled_skill_recovery_cannot_register_a_role(tmp_path, monkeypatch, 
     def interrupt(*args, **kwargs):
         assert queue.cancel(job.task_id).cancel_requested
 
-    monkeypatch.setattr("fastbot.bots.skills.skill_catalog._smoke", interrupt)
+    monkeypatch.setattr("deepheart.bots.skills.skill_catalog._smoke", interrupt)
     assert main([*args, "worker", "--pool", "light", "--once"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "cancelled"
     bot_id = f"doc-skill-{approved['sha256'][:40]}"
@@ -600,10 +600,10 @@ def test_spawn_bot_blocks_aux_skill_prefix_and_catalog_revokes_and_cli_archives(
     import hashlib
     from threading import Event
 
-    from fastbot.entrypoints.cli import main
-    from fastbot.workflows.engine import RelayEngine
-    from fastbot.bots.registry import BotCard, BotRegistry
-    from fastbot.bots.skills.skill_catalog import SkillCatalog
+    from deepheart.entrypoints.cli import main
+    from deepheart.workflows.engine import RelayEngine
+    from deepheart.bots.registry import BotCard, BotRegistry
+    from deepheart.bots.skills.skill_catalog import SkillCatalog
 
     state = tmp_path / "state"
     messages_seen = []

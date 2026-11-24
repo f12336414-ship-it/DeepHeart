@@ -10,12 +10,12 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from fastbot.entrypoints.channels import LocalChannels
-from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-from fastbot.memory.memory_harvest import harvest_authorized_artifacts
-from fastbot.runtime.models.model_router import BudgetStore, ModelRouter, ModelSpec
-from fastbot.runtime.storage.store import ArtifactStore
-from fastbot.workflows.worker import CodingWorker, submit_coding_task
+from deepheart.entrypoints.channels import LocalChannels
+from deepheart.memory.memory import MemoryPrincipal, MemoryStore
+from deepheart.memory.memory_harvest import harvest_authorized_artifacts
+from deepheart.runtime.models.model_router import BudgetStore, ModelRouter, ModelSpec
+from deepheart.runtime.storage.store import ArtifactStore
+from deepheart.workflows.worker import CodingWorker, submit_coding_task
 
 from test_assistance import _Scripted, call
 from test_relay import FixtureRunner, _TEST
@@ -71,7 +71,7 @@ def test_p3_harvest_requires_project_authority_and_replays_a_budgeted_receipt(tm
     state = tmp_path / "state"
     foreign = tmp_path / "foreign"
     git(tmp_path, "clone", "--local", str(repo), str(foreign))
-    monkeypatch.delenv("FASTBOT_MODEL_ROUTER_CONFIG", raising=False)
+    monkeypatch.delenv("DEEPHEART_MODEL_ROUTER_CONFIG", raising=False)
     calls = []
     note = "The approved warehouse pickup cutoff is sixteen thirty. password=DO_NOT_TRANSMIT_NOTE_SECRET"
 
@@ -97,7 +97,7 @@ def test_p3_harvest_requires_project_authority_and_replays_a_budgeted_receipt(tm
 
     policy = tmp_path / "allow.json"
     policy.write_text(json.dumps({"projects": [{"root": str(repo)}]}), encoding="utf-8")
-    monkeypatch.setenv("FASTBOT_AUTO_HARVEST_CONFIG", str(policy))
+    monkeypatch.setenv("DEEPHEART_AUTO_HARVEST_CONFIG", str(policy))
     deliver("no-budget", repo)
     worker = light_worker()
     skipped = worker.run_once()
@@ -148,9 +148,9 @@ def test_p3_harvest_requires_project_authority_and_replays_a_budgeted_receipt(tm
         "input_per_million": "1", "output_per_million": "1",
     }]}), encoding="utf-8")
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
-        monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(models))
-        monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "synthetic-controller-key")
-        monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+        monkeypatch.setenv("DEEPHEART_MODEL_ROUTER_CONFIG", str(models))
+        monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "synthetic-controller-key")
+        monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
         model_service = Thread(target=server.serve_forever, daemon=True)
         model_service.start()
         try:

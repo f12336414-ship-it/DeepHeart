@@ -22,7 +22,9 @@ function matchesBot(botId: string, task: { payload: Record<string, unknown>; rel
   }
   const kind = task.payload?.kind;
   if (kind === "coding") return botId === "coder" || botId === "reviewer";
-  if (kind === "assistance" || kind === "browser" || kind === "connection") return botId === (task.payload.bot_id ?? "analyst");
+  if (kind === "assistance" || kind === "browser" || kind === "connection") {
+    return botId === (task.payload.bot_id ?? "analyst") || botId === task.payload.routed_from;
+  }
   return false;
 }
 
@@ -98,10 +100,14 @@ export function App() {
     }
   };
 
+  const scope = centerView.kind === "bot" ? "bot." + centerView.botId : "team";
+  const [focusedDialogs, setFocusedDialogs] = useState<Record<string, string | null>>({});
+  const focused = scope in focusedDialogs ? focusedDialogs[scope] : sessionStorage.getItem("deepheart.dialog." + scope);
   const visibleTasks = tasks.filter((task) => {
     if (centerView.kind === "approvals") {
       return task.status === "paused" && (task.pending_approval !== null || Boolean(task.pause_detail));
     }
+    if (focused) return (task.payload.web_dialog as {id?: string} | undefined)?.id === focused;
     if (centerView.kind === "bot") {
       return matchesBot(centerView.botId, task);
     }
@@ -232,7 +238,7 @@ export function App() {
           ) : (
             <div className="stream-column">
               {loading ? (
-                <div className="empty-state">正在连接本地 FastBot 控制面...</div>
+                <div className="empty-state">正在连接本地 DeepHeart 控制面...</div>
               ) : visibleTasks.length === 0 ? (
                 <div className="empty-state">
                   {centerView.kind === "approvals"
@@ -267,8 +273,11 @@ export function App() {
           <TaskComposer
             key={activeBotSummary ? `bot:${activeBotSummary.bot_id}:${activeBotSummary.direct_task_mode}` : "team"}
             recipient={activeBotSummary}
+            defaultBotId={bots.find(bot => bot.ui_profile.primary)?.bot_id}
             health={health}
             onError={setError}
+            focused={Boolean(focused)}
+            onConversation={(id) => setFocusedDialogs(prev => ({...prev, [scope]: id}))}
             onSubmitted={async (createdTaskId) => {
               await refreshCore();
               await selectTask(createdTaskId);
@@ -282,9 +291,9 @@ export function App() {
         tab={inspectorTab}
         onChangeTab={setInspectorTab}
         onClose={() => setInspectorOpen(false)}
-        events={events}
+        events={focused ? events.filter(event => visibleTasks.some(task => task.task_id === event.task_id)) : events}
         liveState={liveState}
-        task={selectedTaskDetail}
+        task={focused && !visibleTasks.some(task => task.task_id === selectedTaskDetail?.task_id) ? null : selectedTaskDetail}
         bot={botDetail}
         acp={health?.acp ?? null}
         onOpenAcpWorkspace={() => setCenterView({ kind: "acp" })}

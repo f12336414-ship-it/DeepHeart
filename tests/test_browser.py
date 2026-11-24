@@ -13,8 +13,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from fastbot.capabilities.browser.browser import AuthorizedOrigin, BrowserService
-from fastbot.runtime.sandbox import LinuxSandbox, SandboxLimits, ToolBlockedError
+from deepheart.capabilities.browser.browser import AuthorizedOrigin, BrowserService
+from deepheart.runtime.sandbox import LinuxSandbox, SandboxLimits, ToolBlockedError
 
 
 def test_authorized_origin_is_pinned_and_private_destinations_are_rejected(monkeypatch):
@@ -70,7 +70,7 @@ def _http(handler):
 
 
 def _native_tools():
-    names = ("FASTBOT_TEST_BWRAP_BIN", "FASTBOT_TEST_PLAYWRIGHT_DIR", "FASTBOT_TEST_CHROMIUM_BIN")
+    names = ("DEEPHEART_TEST_BWRAP_BIN", "DEEPHEART_TEST_PLAYWRIGHT_DIR", "DEEPHEART_TEST_CHROMIUM_BIN")
     configured = [os.getenv(name) for name in names]
     if sys.platform != "linux" or not all(configured):
         pytest.skip(f"native Playwright fixture needs {', '.join(names)}")
@@ -160,14 +160,14 @@ def test_native_playwright_handoff_and_read_only_egress(tmp_path):
 import os
 import sys
 from pathlib import Path
-from fastbot.capabilities.browser.browser import BrowserService
-from fastbot.runtime.sandbox import LinuxSandbox, SandboxLimits
+from deepheart.capabilities.browser.browser import BrowserService
+from deepheart.runtime.sandbox import LinuxSandbox, SandboxLimits
 
 state, task, version = sys.argv[1:]
 service = BrowserService(
-    Path(state), LinuxSandbox(bwrap=Path(os.environ['FASTBOT_TEST_BWRAP_BIN']),
+    Path(state), LinuxSandbox(bwrap=Path(os.environ['DEEPHEART_TEST_BWRAP_BIN']),
                              limits=SandboxLimits(memory_bytes=1536 * 1024**2, tasks=192)),
-    Path(os.environ['FASTBOT_TEST_PLAYWRIGHT_DIR']), Path(os.environ['FASTBOT_TEST_CHROMIUM_BIN']),
+    Path(os.environ['DEEPHEART_TEST_PLAYWRIGHT_DIR']), Path(os.environ['DEEPHEART_TEST_CHROMIUM_BIN']),
 )
 service.resume(task, int(version), fields={'q': 'interrupted-query'})
 """
@@ -195,9 +195,9 @@ service.resume(task, int(version), fields={'q': 'interrupted-query'})
 
 def test_native_live_handoff_keeps_the_in_memory_page_and_releases_it_afterward(tmp_path, monkeypatch):
     bwrap, driver, chromium = _native_tools()
-    monkeypatch.setenv("FASTBOT_BWRAP_BIN", str(bwrap))
-    monkeypatch.setenv("FASTBOT_PLAYWRIGHT_DIR", str(driver))
-    monkeypatch.setenv("FASTBOT_CHROMIUM_BIN", str(chromium))
+    monkeypatch.setenv("DEEPHEART_BWRAP_BIN", str(bwrap))
+    monkeypatch.setenv("DEEPHEART_PLAYWRIGHT_DIR", str(driver))
+    monkeypatch.setenv("DEEPHEART_CHROMIUM_BIN", str(chromium))
     visits = []
 
     class Fixture(BaseHTTPRequestHandler):
@@ -235,7 +235,7 @@ document.querySelector('input').addEventListener('input', (e) => {
         return service, pauses, terminal, operator
 
     def cli_action(snapshot, flag, *values):
-        action = subprocess.run([sys.executable, "-m", "fastbot", "--state-dir", str(tmp_path), "web", "live",
+        action = subprocess.run([sys.executable, "-m", "deepheart", "--state-dir", str(tmp_path), "web", "live",
                                  snapshot["task_id"], "--version", str(snapshot["version"]), flag, *values],
                                 capture_output=True, text=True, check=True, timeout=12)
         return json.loads(action.stdout)
@@ -286,7 +286,7 @@ document.querySelector('input').addEventListener('input', (e) => {
 def test_validate_worker_payload_and_egress_closed_gateway(tmp_path):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-    from fastbot.capabilities.browser.browser import AuthorizedOrigin, _MAX_WORKER_TEXT_BYTES, _OriginGateway, _socket_gateway, _validate_worker_payload
+    from deepheart.capabilities.browser.browser import AuthorizedOrigin, _MAX_WORKER_TEXT_BYTES, _OriginGateway, _socket_gateway, _validate_worker_payload
 
     with pytest.raises(ValueError, match="unsupported fields"):
         _validate_worker_payload({"status": "complete", "url": "https://a.invalid", "title": "t", "text": "x", "extra": 1}, allow_terminal=True)

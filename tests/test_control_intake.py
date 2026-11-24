@@ -5,9 +5,9 @@ from threading import Thread
 
 import pytest
 
-from fastbot.entrypoints.channels import LocalChannels
-from fastbot.entrypoints.cli import main
-from fastbot.workflows.planning import ControlDecision, RequestDecision
+from deepheart.entrypoints.channels import LocalChannels
+from deepheart.entrypoints.cli import main
+from deepheart.workflows.planning import ControlDecision, RequestDecision
 
 
 class _Planner:
@@ -272,14 +272,14 @@ def test_structured_intake_replays_control_and_clarification(tmp_path, monkeypat
     command = ["--state-dir", str(state), "request", "--request", wording, "--operation-id", "fixture-op"]
     if control:
         command += ["--control-task", "alpha", "--control-task", "beta"]
-    monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(config))
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "fixture-only")
+    monkeypatch.setenv("DEEPHEART_MODEL_ROUTER_CONFIG", str(config))
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "fixture-only")
     expected_exit = 1 if reply is None else 0
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+            monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
             assert main(command) == expected_exit
             initial = capsys.readouterr()
         finally:
@@ -323,8 +323,8 @@ def test_resolve_request_passes_live_visible_tasks_to_apply_control(tmp_path, mo
     import subprocess
     import sys
 
-    from fastbot.entrypoints.channels import LocalChannels
-    from fastbot.workflows.planning import resolve_request
+    from deepheart.entrypoints.channels import LocalChannels
+    from deepheart.workflows.planning import resolve_request
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -343,7 +343,7 @@ def test_resolve_request_passes_live_visible_tasks_to_apply_control(tmp_path, mo
     channels.submit_coding(repo, "Second coding job", test_cmd, task_id="beta")
 
     monkeypatch.setattr(
-        "fastbot.workflows.planning._intake",
+        "deepheart.workflows.planning._intake",
         lambda *_a, **_kw: {
             "action": "cancel",
             "task_id": "alpha",

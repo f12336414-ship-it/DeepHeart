@@ -14,9 +14,9 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import pytest
 
-from fastbot.capabilities.browser import live_view
-from fastbot.capabilities.browser.browser import BrowserService
-from fastbot.capabilities.browser.live_view import BrowserLiveView, LiveSnapshot, serve_local_view
+from deepheart.capabilities.browser import live_view
+from deepheart.capabilities.browser.browser import BrowserService
+from deepheart.capabilities.browser.live_view import BrowserLiveView, LiveSnapshot, serve_local_view
 
 from test_browser import _http, _native_tools
 
@@ -153,9 +153,9 @@ def test_operator_listener_expires_without_an_action(monkeypatch, lifetime, wall
 
 def test_native_operator_panel_renders_and_controls_only_the_synthetic_browser(tmp_path, monkeypatch):
     bwrap, driver, chromium = _native_tools()
-    monkeypatch.setenv("FASTBOT_BWRAP_BIN", str(bwrap))
-    monkeypatch.setenv("FASTBOT_PLAYWRIGHT_DIR", str(driver))
-    monkeypatch.setenv("FASTBOT_CHROMIUM_BIN", str(chromium))
+    monkeypatch.setenv("DEEPHEART_BWRAP_BIN", str(bwrap))
+    monkeypatch.setenv("DEEPHEART_PLAYWRIGHT_DIR", str(driver))
+    monkeypatch.setenv("DEEPHEART_CHROMIUM_BIN", str(chromium))
     visits = []
 
     class Fixture(BaseHTTPRequestHandler):
@@ -185,7 +185,7 @@ def test_native_operator_panel_renders_and_controls_only_the_synthetic_browser(t
         initial = pauses.get(timeout=12)
         assert initial["live"] and initial["status"] == "awaiting_operator"
         viewer = subprocess.Popen(
-            [sys.executable, "-m", "fastbot", "--state-dir", str(tmp_path), "web", "view", initial["task_id"]],
+            [sys.executable, "-m", "deepheart", "--state-dir", str(tmp_path), "web", "view", initial["task_id"]],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:

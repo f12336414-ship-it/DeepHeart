@@ -2,14 +2,14 @@ import json
 
 import pytest
 
-from fastbot.capabilities.coding import publication
-from fastbot.entrypoints.cli import main
-from fastbot.runtime.errors import RelayError
-from fastbot.runtime.storage.store import EffectNotStarted, IndeterminateEffect
-from fastbot.runtime.workspace import WorkspaceError
-from fastbot.scheduling.scheduler import TaskConflict, queue_for
-from fastbot.workflows.engine import RelayEngine
-from fastbot.workflows.worker import CodingWorker, submit_coding_task
+from deepheart.capabilities.coding import publication
+from deepheart.entrypoints.cli import main
+from deepheart.runtime.errors import RelayError
+from deepheart.runtime.storage.store import EffectNotStarted, IndeterminateEffect
+from deepheart.runtime.workspace import WorkspaceError
+from deepheart.scheduling.scheduler import TaskConflict, queue_for
+from deepheart.workflows.engine import RelayEngine
+from deepheart.workflows.worker import CodingWorker, submit_coding_task
 
 from test_relay import _TEST, FixtureRunner
 from test_workspace import git, repo
@@ -125,10 +125,10 @@ def test_custom_local_receive_policy_is_rejected_without_running_or_bypassing_it
 
 
 def test_https_credential_applies_only_to_authorized_repository(monkeypatch):
-    monkeypatch.setenv("FASTBOT_GIT_AUTHORIZATION", "Bearer synthetic-canary")
+    monkeypatch.setenv("DEEPHEART_GIT_AUTHORIZATION", "Bearer synthetic-canary")
     exact = publication._Target.parse("https://git.example.invalid/owner/repo.git", "main")
     assert not any("synthetic-canary" in value for value in exact.config().values())
-    monkeypatch.setenv("FASTBOT_GIT_AUTH_REMOTE", "https://GIT.example.invalid:443/owner/repo.git/")
+    monkeypatch.setenv("DEEPHEART_GIT_AUTH_REMOTE", "https://GIT.example.invalid:443/owner/repo.git/")
     assert "Authorization: Bearer synthetic-canary" in exact.config().values()
     for unrelated in (
         "https://other.example.invalid/owner/repo.git",
@@ -221,11 +221,11 @@ def _policy(path, remote, *, default="allow", decision="require_approval"):
 
 @pytest.mark.parametrize("changed", ["policy", "destination"])
 def test_risk_policy_reprompts_when_former_approval_no_longer_describes_action(tmp_path, repo, remote, monkeypatch, changed):
-    from fastbot.entrypoints.channels import LocalChannels
+    from deepheart.entrypoints.channels import LocalChannels
 
     rules = tmp_path / "risk.json"
     _policy(rules, remote)
-    monkeypatch.setenv("FASTBOT_RISK_POLICY", str(rules))
+    monkeypatch.setenv("DEEPHEART_RISK_POLICY", str(rules))
     state = tmp_path / "state"
     original = submit_coding_task(state, repo, "Set the answer", _TEST, task_id="policy-case", priority=1, max_hops=4,
                                   publish_remote=str(remote), publish_branch="main")
@@ -256,12 +256,12 @@ def test_risk_policy_reprompts_when_former_approval_no_longer_describes_action(t
 
 
 def test_manual_publish_uses_same_approval_channel_and_refuses_unimplemented_actions(tmp_path, repo, remote, monkeypatch, capsys):
-    from fastbot.entrypoints.channels import LocalChannels
-    from fastbot.runtime.risk_policy import RiskDenied, RiskPolicy
+    from deepheart.entrypoints.channels import LocalChannels
+    from deepheart.runtime.risk_policy import RiskDenied, RiskPolicy
 
     rules = tmp_path / "risk.json"
     _policy(rules, remote)
-    monkeypatch.setenv("FASTBOT_RISK_POLICY", str(rules))
+    monkeypatch.setenv("DEEPHEART_RISK_POLICY", str(rules))
     with pytest.raises(RiskDenied, match="No authorized execution adapter"):
         RiskPolicy.load().decide("send_email", str(remote), "main")
     state = tmp_path / "state"
@@ -285,7 +285,7 @@ def test_manual_publish_uses_same_approval_channel_and_refuses_unimplemented_act
 def test_risk_policy_change_after_target_read_still_blocks_dispatch(tmp_path, repo, remote, monkeypatch):
     rules = tmp_path / "risk.json"
     _policy(rules, remote, decision="allow")
-    monkeypatch.setenv("FASTBOT_RISK_POLICY", str(rules))
+    monkeypatch.setenv("DEEPHEART_RISK_POLICY", str(rules))
     state = tmp_path / "state"
     task = submit_coding_task(state, repo, "Set the answer", _TEST, task_id="race", priority=1, max_hops=4,
                               publish_remote=str(remote), publish_branch="main")
@@ -308,13 +308,13 @@ def test_risk_policy_change_after_target_read_still_blocks_dispatch(tmp_path, re
 
 
 def test_canonical_remote_branch_validation_and_deterministic_push_retry(tmp_path, repo, remote, monkeypatch):
-    from fastbot.capabilities.coding.publication import publish_tree
-    from fastbot.runtime.contracts import canonical_https_remote_key, validate_branch_name
-    from fastbot.runtime.risk_policy import RiskDenied, RiskPolicy, publication_approval
-    from fastbot.runtime.storage.store import EffectNotStarted, EffectStore
-    from fastbot.runtime.workspace import Workspace, WorkspaceError
-    from fastbot.scheduling.scheduler import queue_for
-    from fastbot.workflows.worker import submit_publication_approval
+    from deepheart.capabilities.coding.publication import publish_tree
+    from deepheart.runtime.contracts import canonical_https_remote_key, validate_branch_name
+    from deepheart.runtime.risk_policy import RiskDenied, RiskPolicy, publication_approval
+    from deepheart.runtime.storage.store import EffectNotStarted, EffectStore
+    from deepheart.runtime.workspace import Workspace, WorkspaceError
+    from deepheart.scheduling.scheduler import queue_for
+    from deepheart.workflows.worker import submit_publication_approval
 
     base_url = "HTTPS://Example.COM.:443/Org/Repo/"
     assert canonical_https_remote_key(base_url) == canonical_https_remote_key("https://example.com/Org/Repo.git")
@@ -332,7 +332,7 @@ def test_canonical_remote_branch_validation_and_deterministic_push_retry(tmp_pat
             "rules": [{"remote": "https://Example.COM./Org/Repo.git", "branch": "main", "decision": "allow"}],
         },
     }), encoding="utf-8")
-    monkeypatch.setenv("FASTBOT_RISK_POLICY", str(policy_file))
+    monkeypatch.setenv("DEEPHEART_RISK_POLICY", str(policy_file))
     assert RiskPolicy.load().decide("git_publication", "https://example.com:443/Org/Repo", "main") == "allow"
 
     policy_file.write_text(json.dumps({
@@ -340,7 +340,7 @@ def test_canonical_remote_branch_validation_and_deterministic_push_retry(tmp_pat
     }), encoding="utf-8")
     with pytest.raises(RiskDenied):
         RiskPolicy.load()
-    monkeypatch.delenv("FASTBOT_RISK_POLICY", raising=False)
+    monkeypatch.delenv("DEEPHEART_RISK_POLICY", raising=False)
 
     workspace = Workspace.create(tmp_path / "ws", repo)
     (workspace.coder / "change.txt").write_text("hi\n", encoding="utf-8")

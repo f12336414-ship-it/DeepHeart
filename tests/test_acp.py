@@ -12,17 +12,17 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
-from fastbot.bots.registry import BotCard, BotRegistry
-from fastbot.capabilities.coding.acp_adapter import AcpCodingAdapter
-from fastbot.capabilities.coding.runner import (
+from deepheart.bots.registry import BotCard, BotRegistry
+from deepheart.capabilities.coding.acp_adapter import AcpCodingAdapter
+from deepheart.capabilities.coding.runner import (
     ToolBlockedError,
     ToolRunner,
     configured_role_acp_agent,
     configured_role_protocol,
 )
-from fastbot.entrypoints.web.app import create_app
-from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-from fastbot.runtime.acp import (
+from deepheart.entrypoints.web.app import create_app
+from deepheart.memory.memory import MemoryPrincipal, MemoryStore
+from deepheart.runtime.acp import (
     AcpAgentProfile,
     AcpAgentRegistry,
     AcpAuthMethodSpec,
@@ -45,8 +45,8 @@ from fastbot.runtime.acp import (
     resolve_bot_execution,
     validate_acp_session_id,
 )
-from fastbot.runtime.acp.sdk_client import _acp_wire_path, _parse_sdk_auth_methods
-from fastbot.workflows.engine import RelayEngine
+from deepheart.runtime.acp.sdk_client import _acp_wire_path, _parse_sdk_auth_methods
+from deepheart.workflows.engine import RelayEngine
 
 
 _FIXTURE_AGENT_SCRIPT = textwrap.dedent(
@@ -345,11 +345,11 @@ def test_acp_registry_loading_and_role_resolution(tmp_path):
         ),
         encoding="utf-8",
     )
-    registry = AcpAgentRegistry.from_environment({"FASTBOT_ACP_AGENTS_CONFIG": str(cfg), "TEST_CODEX_KEY": "k123456"})
+    registry = AcpAgentRegistry.from_environment({"DEEPHEART_ACP_AGENTS_CONFIG": str(cfg), "TEST_CODEX_KEY": "k123456"})
     assert registry.get().agent_id == "codex"
     assert registry.resolve_for_role("coder").agent_id == "codex"
     assert registry.resolve_for_role("reviewer", explicit_agent_id="agy").agent_id == "agy"
-    assert registry.resolve_for_role("reviewer", environ={"FASTBOT_ACP_REVIEWER_AGENT": "agy"}).agent_id == "agy"
+    assert registry.resolve_for_role("reviewer", environ={"DEEPHEART_ACP_REVIEWER_AGENT": "agy"}).agent_id == "agy"
 
     summaries = registry.public_summaries({"TEST_CODEX_KEY": "k123456"})
     assert len(summaries) == 2
@@ -361,7 +361,7 @@ def test_acp_registry_loading_and_role_resolution(tmp_path):
     with pytest.raises(AcpBlockedError, match="Unsupported ACP agent fields"):
         AcpAgentRegistry.from_file(bad_cfg)
 
-    quick = AcpAgentRegistry.from_environment({"FASTBOT_ACP_CMD": f'"{sys.executable}" -V'})
+    quick = AcpAgentRegistry.from_environment({"DEEPHEART_ACP_CMD": f'"{sys.executable}" -V'})
     assert quick.get().command[0] == sys.executable
 
     example_cfg = Path(__file__).resolve().parents[1] / "deploy" / "systemd" / "acp_agents.example.json"
@@ -490,10 +490,10 @@ def test_tool_runner_acp_from_environment_code_memory_and_review(tmp_path, monke
         encoding="utf-8",
     )
 
-    monkeypatch.setenv("FASTBOT_ACP_AGENTS_CONFIG", str(cfg))
-    monkeypatch.setenv("FASTBOT_CODER_TOOL", "acp:fixture-coder")
-    monkeypatch.setenv("FASTBOT_REVIEWER_TOOL", "acp:fixture-reviewer")
-    monkeypatch.setenv("FASTBOT_CODER_MODEL", "model-from-env")
+    monkeypatch.setenv("DEEPHEART_ACP_AGENTS_CONFIG", str(cfg))
+    monkeypatch.setenv("DEEPHEART_CODER_TOOL", "acp:fixture-coder")
+    monkeypatch.setenv("DEEPHEART_REVIEWER_TOOL", "acp:fixture-reviewer")
+    monkeypatch.setenv("DEEPHEART_CODER_MODEL", "model-from-env")
 
     assert configured_role_protocol("coder") == "acp"
     assert configured_role_acp_agent("coder") == "fixture-coder"
@@ -556,9 +556,9 @@ def test_web_api_exposes_acp_status_without_secrets(tmp_path, monkeypatch):
         encoding="utf-8",
     )
     monkeypatch.setenv("WEB_ACP_SECRET", "super-secret-web-token-999")
-    monkeypatch.setenv("FASTBOT_ACP_AGENTS_CONFIG", str(cfg))
-    monkeypatch.setenv("FASTBOT_CODER_TOOL", "acp:codex")
-    monkeypatch.delenv("FASTBOT_REVIEWER_TOOL", raising=False)
+    monkeypatch.setenv("DEEPHEART_ACP_AGENTS_CONFIG", str(cfg))
+    monkeypatch.setenv("DEEPHEART_CODER_TOOL", "acp:codex")
+    monkeypatch.delenv("DEEPHEART_REVIEWER_TOOL", raising=False)
 
     app = create_app(tmp_path / "state")
     with TestClient(app) as client:
@@ -602,7 +602,7 @@ def test_acp_config_store_runner_precedence_and_web_crud(tmp_path, monkeypatch):
     store.set_role_bindings(coder=RoleToolBinding(tool="acp", agent_id="ui-codex"))
 
     # Without env overrides, ToolRunner.from_environment(state / "runner") picks up UI binding.
-    for var in ("FASTBOT_CODER_TOOL", "FASTBOT_REVIEWER_TOOL", "FASTBOT_ACP_AGENTS_CONFIG", "FASTBOT_ACP_CMD"):
+    for var in ("DEEPHEART_CODER_TOOL", "DEEPHEART_REVIEWER_TOOL", "DEEPHEART_ACP_AGENTS_CONFIG", "DEEPHEART_ACP_CMD"):
         monkeypatch.delenv(var, raising=False)
 
     assert configured_role_protocol("coder", state_dir=runner_state) == "acp"
@@ -615,9 +615,9 @@ def test_acp_config_store_runner_precedence_and_web_crud(tmp_path, monkeypatch):
     assert json.loads(res.summary)["token"] == "top-secret-ui-123"
 
     # Explicit environment variable still overrides UI binding cleanly.
-    monkeypatch.setenv("FASTBOT_CODER_TOOL", "claude")
+    monkeypatch.setenv("DEEPHEART_CODER_TOOL", "claude")
     assert configured_role_protocol("coder", state_dir=runner_state) == "claude"
-    monkeypatch.delenv("FASTBOT_CODER_TOOL")
+    monkeypatch.delenv("DEEPHEART_CODER_TOOL")
 
     # Deletion blocked while role references the agent.
     with pytest.raises(ValueError, match="currently bound"):
@@ -676,15 +676,15 @@ def test_global_acp_one_agent_powers_all_bots_and_assistant_relay(tmp_path, monk
     state.mkdir()
 
     for var in (
-        "FASTBOT_CODER_TOOL",
-        "FASTBOT_REVIEWER_TOOL",
-        "FASTBOT_ASSISTANT_TOOL",
-        "FASTBOT_DEFAULT_TOOL",
-        "FASTBOT_ACP_AGENTS_CONFIG",
-        "FASTBOT_ACP_CMD",
-        "FASTBOT_MODEL_API_KEY",
-        "FASTBOT_MODEL_BASE_URL",
-        "FASTBOT_ASSISTANT_MODEL",
+        "DEEPHEART_CODER_TOOL",
+        "DEEPHEART_REVIEWER_TOOL",
+        "DEEPHEART_ASSISTANT_TOOL",
+        "DEEPHEART_DEFAULT_TOOL",
+        "DEEPHEART_ACP_AGENTS_CONFIG",
+        "DEEPHEART_ACP_CMD",
+        "DEEPHEART_MODEL_API_KEY",
+        "DEEPHEART_MODEL_BASE_URL",
+        "DEEPHEART_ASSISTANT_MODEL",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -730,7 +730,7 @@ def test_global_acp_one_agent_powers_all_bots_and_assistant_relay(tmp_path, monk
         )
     )
 
-    # Run real RelayEngine assistance WITHOUT assistant_model_factory or FASTBOT_MODEL_API_KEY!
+    # Run real RelayEngine assistance WITHOUT assistant_model_factory or DEEPHEART_MODEL_API_KEY!
     report_handoff = engine.start_assistance("Please examine [ASSIST_HANDOFF]")
     assert report_handoff["status"] == "succeeded"
     assert [hop["role"] for hop in report_handoff["trace"]] == ["analyst", "researcher"]
@@ -773,8 +773,8 @@ def test_global_acp_one_agent_powers_all_bots_and_assistant_relay(tmp_path, monk
         assert upd.json()["bot_bindings"]["analyst"]["effective_engine"] == "direct"
         assert upd.json()["bot_bindings"]["researcher"]["effective_engine"] == "acp"
 
-    # FASTBOT_DEFAULT_TOOL env fallback applies to all bots cleanly.
-    monkeypatch.setenv("FASTBOT_DEFAULT_TOOL", "acp:shared-acp")
+    # DEEPHEART_DEFAULT_TOOL env fallback applies to all bots cleanly.
+    monkeypatch.setenv("DEEPHEART_DEFAULT_TOOL", "acp:shared-acp")
     assert resolve_bot_execution("analyst", state_dir=state).engine == "acp"
     assert resolve_bot_execution("analyst", state_dir=state).overridden_by_env is True
 
@@ -809,7 +809,7 @@ def test_acp_discovery_handshake_and_quick_setup_api(tmp_path, monkeypatch):
     #    POST /api/v1/acp/agents/{id}/probe (handshake + structured missing_env), and selected bind.
     state = tmp_path / "state"
     state.mkdir()
-    for var in ("FASTBOT_CODER_TOOL", "FASTBOT_REVIEWER_TOOL", "FASTBOT_ASSISTANT_TOOL", "FASTBOT_DEFAULT_TOOL"):
+    for var in ("DEEPHEART_CODER_TOOL", "DEEPHEART_REVIEWER_TOOL", "DEEPHEART_ASSISTANT_TOOL", "DEEPHEART_DEFAULT_TOOL"):
         monkeypatch.delenv(var, raising=False)
     app = create_app(state)
     with TestClient(app) as client:
@@ -885,7 +885,7 @@ _OAUTH_AGENT_SCRIPT = textwrap.dedent(
     if "--login" in sys.argv:
         sys.stdout.write(
             "Open this link in a browser to log in with Google:\\n\\n"
-            "  https://accounts.example.test/o/oauth2/auth?state=fastbot-test-123\\n\\n"
+            "  https://accounts.example.test/o/oauth2/auth?state=deepheart-test-123\\n\\n"
             "Then paste the authorization code, or the full URL of the page you land on, and press Enter:\\n"
         )
         sys.stdout.flush()
@@ -1015,13 +1015,13 @@ def test_acp_auth_method_parsing_grant_store_and_wsl_path_translation(tmp_path, 
     assert loaded_grant.status == "authorized"
 
     # 3. WSL interop path translation via wslpath.
-    monkeypatch.setattr("fastbot.runtime.acp.sdk_client._is_wsl", lambda: True)
+    monkeypatch.setattr("deepheart.runtime.acp.sdk_client._is_wsl", lambda: True)
 
     class _FakeCompleted:
         returncode = 0
         stdout = "C:\\Windows\\Temp\n"
 
-    monkeypatch.setattr("fastbot.runtime.acp.sdk_client.subprocess.run", lambda *a, **kw: _FakeCompleted())
+    monkeypatch.setattr("deepheart.runtime.acp.sdk_client.subprocess.run", lambda *a, **kw: _FakeCompleted())
     assert _acp_wire_path(tmp_path, "/mnt/c/Users/fdl/AppData/Local/agy/bin/agy.exe") == "C:\\Windows\\Temp"
     assert _acp_wire_path(tmp_path, "/usr/bin/codex-acp") == str(tmp_path.resolve())
 
@@ -1031,7 +1031,7 @@ def test_acp_oauth_terminal_auth_manager_and_web_api_flow(tmp_path, monkeypatch)
     oauth_script.write_text(_OAUTH_AGENT_SCRIPT, encoding="utf-8")
     marker = tmp_path / "oauth.authorized"
     monkeypatch.setenv("OAUTH_MARKER_FILE", str(marker))
-    for var in ("FASTBOT_CODER_TOOL", "FASTBOT_REVIEWER_TOOL", "FASTBOT_ASSISTANT_TOOL", "FASTBOT_DEFAULT_TOOL"):
+    for var in ("DEEPHEART_CODER_TOOL", "DEEPHEART_REVIEWER_TOOL", "DEEPHEART_ASSISTANT_TOOL", "DEEPHEART_DEFAULT_TOOL"):
         monkeypatch.delenv(var, raising=False)
 
     # First exercise SdkAcpClient.probe_readiness directly before & after login.
@@ -1105,7 +1105,7 @@ def test_acp_oauth_terminal_auth_manager_and_web_api_flow(tmp_path, monkeypatch)
             time.sleep(0.05)
             session_snap = client.get(f"/api/v1/acp/auth/sessions/{sess_id}").json()
 
-        assert session_snap["auth_url"] == "https://accounts.example.test/o/oauth2/auth?state=fastbot-test-123"
+        assert session_snap["auth_url"] == "https://accounts.example.test/o/oauth2/auth?state=deepheart-test-123"
         assert session_snap["awaiting_input"] is True
 
         # Submit authorization code -> exchanged out-of-band, never logged or saved!

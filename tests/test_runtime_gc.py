@@ -9,21 +9,21 @@ from types import SimpleNamespace
 
 import pytest
 
-from fastbot.bots.registry import BotCard, BotRegistry
-from fastbot.capabilities.assistant.assistant_runtime import AssistantJournal, assistant_checkpoint_root, assistant_operation_key
-from fastbot.capabilities.coding.runner import coder_session_root, review_session_root
-from fastbot.entrypoints.channels import LocalChannels
-from fastbot.runtime.errors import RelayError
-from fastbot.runtime.models.model_router import BudgetStore, ModelSpec, TokenUsage
-from fastbot.runtime.risk_policy import publication_approval
-from fastbot.runtime.state import assistant_graph_thread, relay_thread, task_lock
-from fastbot.runtime.storage.store import ArtifactStore, EffectStore, IndeterminateEffect
-from fastbot.scheduling.scheduler import TaskConflict, TaskQueue, queue_for
-from fastbot.workflows import runtime_gc
-from fastbot.workflows.engine import RelayEngine
-from fastbot.workflows.runtime_gc import collect_runtime
-from fastbot.workflows.runtime_stores import SQLiteCheckpointProvider, SQLiteRuntimeStores
-from fastbot.workflows.worker import CodingWorker, submit_publication_approval
+from deepheart.bots.registry import BotCard, BotRegistry
+from deepheart.capabilities.assistant.assistant_runtime import AssistantJournal, assistant_checkpoint_root, assistant_operation_key
+from deepheart.capabilities.coding.runner import coder_session_root, review_session_root
+from deepheart.entrypoints.channels import LocalChannels
+from deepheart.runtime.errors import RelayError
+from deepheart.runtime.models.model_router import BudgetStore, ModelSpec, TokenUsage
+from deepheart.runtime.risk_policy import publication_approval
+from deepheart.runtime.state import assistant_graph_thread, relay_thread, task_lock
+from deepheart.runtime.storage.store import ArtifactStore, EffectStore, IndeterminateEffect
+from deepheart.scheduling.scheduler import TaskConflict, TaskQueue, queue_for
+from deepheart.workflows import runtime_gc
+from deepheart.workflows.engine import RelayEngine
+from deepheart.workflows.runtime_gc import collect_runtime
+from deepheart.workflows.runtime_stores import SQLiteCheckpointProvider, SQLiteRuntimeStores
+from deepheart.workflows.worker import CodingWorker, submit_publication_approval
 from test_assistance import _Scripted, call
 from test_publication import remote
 from test_relay import FixtureRunner, _TEST
@@ -32,7 +32,7 @@ from test_workspace import git, repo
 
 @pytest.mark.parametrize("legacy_store", [False, True])
 def test_cancelled_readonly_handoff_reclaims_temporary_runtime_after_queue_retention(tmp_path, monkeypatch, legacy_store):
-    monkeypatch.delenv("FASTBOT_MODEL_ROUTER_CONFIG", raising=False)
+    monkeypatch.delenv("DEEPHEART_MODEL_ROUTER_CONFIG", raising=False)
     state = tmp_path / "state"
     stores = SQLiteRuntimeStores(state)
     if legacy_store:
@@ -163,8 +163,8 @@ def test_cancelled_readonly_handoff_reclaims_temporary_runtime_after_queue_reten
 
 
 def test_terminal_history_and_sessions_expire_without_losing_delivery_or_recovery(tmp_path, repo, remote, monkeypatch):
-    monkeypatch.delenv("FASTBOT_RISK_POLICY", raising=False)
-    monkeypatch.delenv("FASTBOT_MODEL_ROUTER_CONFIG", raising=False)
+    monkeypatch.delenv("DEEPHEART_RISK_POLICY", raising=False)
+    monkeypatch.delenv("DEEPHEART_MODEL_ROUTER_CONFIG", raising=False)
     state = tmp_path / "state"
     coding = RelayEngine(state, FixtureRunner)
     published = coding.start(repo, "Set the answer", _TEST, task_id="done")
@@ -447,8 +447,8 @@ def test_gc_recovers_unacknowledged_intakes_without_removing_accepted_or_active_
 import os
 import sys
 from pathlib import Path
-from fastbot.runtime.state import relay_thread, task_lock
-from fastbot.runtime.storage.store import ArtifactStore
+from deepheart.runtime.state import relay_thread, task_lock
+from deepheart.runtime.storage.store import ArtifactStore
 
 state = Path(sys.argv[1])
 thread = relay_thread('abandoned')
@@ -517,8 +517,8 @@ def test_gc_drops_digest_created_before_readonly_submission_was_accepted(tmp_pat
     crash = subprocess.run([sys.executable, "-c", """
 import os
 import sys
-from fastbot.entrypoints.cli import main
-from fastbot.scheduling.scheduler import TaskQueue
+from deepheart.entrypoints.cli import main
+from deepheart.scheduling.scheduler import TaskQueue
 
 def exit_before_accepting(*args, **kwargs):
     os._exit(23)

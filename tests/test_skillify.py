@@ -5,9 +5,9 @@ from pathlib import Path
 import pytest
 from langchain_core.messages import HumanMessage, ToolMessage
 
-from fastbot.entrypoints.cli import main
-from fastbot.scheduling.scheduler import queue_for
-from fastbot.workflows.engine import RelayEngine
+from deepheart.entrypoints.cli import main
+from deepheart.scheduling.scheduler import queue_for
+from deepheart.workflows.engine import RelayEngine
 
 from test_assistance import _Scripted, call
 from test_relay import FixtureRunner, _TEST
@@ -24,8 +24,8 @@ def test_explicit_draft_needs_operator_approval_before_the_next_task_loads_it(tm
     root = tmp_path / "drafts"
     manifest = _manifest(tmp_path)
     original_manifest = manifest.read_bytes()
-    monkeypatch.setenv("FASTBOT_SKILL_CATALOG", str(manifest))
-    monkeypatch.setattr("fastbot.bots.skills.skill_catalog._smoke", _local_smoke)
+    monkeypatch.setenv("DEEPHEART_SKILL_CATALOG", str(manifest))
+    monkeypatch.setattr("deepheart.bots.skills.skill_catalog._smoke", _local_smoke)
     cli = ["--state-dir", str(state)]
     source = tmp_path / "private-evidence-filename.txt"
     source.write_bytes(b"private-evidence-content")
@@ -113,7 +113,7 @@ def test_explicit_draft_needs_operator_approval_before_the_next_task_loads_it(tm
 
 
 def test_skillify_resolves_the_public_id_of_a_successful_queued_assistance_task(tmp_path, monkeypatch, capsys):
-    monkeypatch.delenv("FASTBOT_SKILL_CATALOG", raising=False)
+    monkeypatch.delenv("DEEPHEART_SKILL_CATALOG", raising=False)
     cli = ["--state-dir", str(tmp_path / "state")]
     assert main([*cli, "submit-assist", "--task-id", "queued-assist", "--request", "private queued request"]) == 0
     capsys.readouterr()

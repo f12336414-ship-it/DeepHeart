@@ -84,7 +84,7 @@ export function Sidebar({
           {bot.active_tasks_count > 0 ? <span className="badge running">{bot.active_tasks_count}</span> : null}
         </button>
         <div className="bot-row-actions">
-          {!isPrimary && bot.status === "active" ? (
+          {!isPrimary && bot.status === "active" && bot.direct_task_mode === "readonly" ? (
             <button
               type="button"
               className="btn btn-icon"
@@ -123,7 +123,7 @@ export function Sidebar({
             }}
             aria-hidden="true"
           />
-          <span>FastBot</span>
+          <span>DeepHeart</span>
         </div>
         <div className="row-inline" style={{ gap: 6 }}>
           <button type="button" className="btn" onClick={onOpenImportRecipe} title="导入配方 JSON">

@@ -164,9 +164,9 @@ export function BotDetailPanel({ bot, acp, onOpenAcpWorkspace, onUpdated, onErro
             <button
               type="button"
               className="btn"
-              disabled={busy || bot.ui_profile.primary || bot.status !== "active"}
+              disabled={busy || bot.ui_profile.primary || bot.direct_task_mode !== "readonly"}
               onClick={() => updateAppearance({ primary: true })}
-              title="设为团队主 Bot"
+              title="未指定 Bot 的对话先进入此 Bot"
             >
               <Star size={13} aria-hidden="true" />
               {bot.ui_profile.primary ? "主 Bot" : "设为主 Bot"}

@@ -1,0 +1,16 @@
+[Unit]
+Description=DeepHeart conversation service (%i)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/deepheart
+EnvironmentFile=-%h/.config/deepheart/notifications.env
+StateDirectory=deepheart
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=%h/deepheart/.venv/bin/deepheart --state-dir ${STATE_DIRECTORY} notify %i
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

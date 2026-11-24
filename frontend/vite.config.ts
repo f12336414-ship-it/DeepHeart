@@ -14,7 +14,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: "../src/fastbot/entrypoints/web/static",
+    outDir: "../src/deepheart/entrypoints/web/static",
     emptyOutDir: true,
     target: "esnext",
   },

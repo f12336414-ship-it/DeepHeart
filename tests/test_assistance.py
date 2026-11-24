@@ -13,12 +13,12 @@ import pytest
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
-from fastbot.capabilities.assistant.assistance import IntakeDecision, choose_role
-from fastbot.runtime.errors import RelayError
-from fastbot.runtime.models.client import configured_model
-from fastbot.workflows.engine import RelayEngine
-from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-from fastbot.capabilities.coding.runner import ToolBlockedError
+from deepheart.capabilities.assistant.assistance import IntakeDecision, choose_role
+from deepheart.runtime.errors import RelayError
+from deepheart.runtime.models.client import configured_model
+from deepheart.workflows.engine import RelayEngine
+from deepheart.memory.memory import MemoryPrincipal, MemoryStore
+from deepheart.capabilities.coding.runner import ToolBlockedError
 from test_workspace import repo
 
 
@@ -39,9 +39,9 @@ def call(tool_name, call_id, **args):
 
 @pytest.mark.parametrize("max_hops", [1, 2])
 def test_queued_readonly_steering_fences_a_completed_failure(tmp_path, max_hops):
-    from fastbot.entrypoints.channels import LocalChannels
-    from fastbot.runtime.state import relay_thread
-    from fastbot.workflows.worker import CodingWorker
+    from deepheart.entrypoints.channels import LocalChannels
+    from deepheart.runtime.state import relay_thread
+    from deepheart.workflows.worker import CodingWorker
 
     channels = LocalChannels(tmp_path / "state")
     attachment = tmp_path / "hours.txt"
@@ -175,25 +175,25 @@ def test_intake_role_cannot_expand_authority():
 
 
 def test_factory_uses_explicit_config_without_calling_provider(monkeypatch):
-    monkeypatch.setenv("FASTBOT_ASSISTANT_MODEL", "synthetic-model")
-    monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", "http://127.0.0.1:54821/v1")
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "synthetic-only")
+    monkeypatch.setenv("DEEPHEART_ASSISTANT_MODEL", "synthetic-model")
+    monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", "http://127.0.0.1:54821/v1")
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "synthetic-only")
     model = configured_model()
     assert model.model_name == "synthetic-model"
 
 
 def test_default_assistant_fails_closed_before_opening_a_model_channel(tmp_path, monkeypatch):
-    monkeypatch.setenv("FASTBOT_BWRAP_BIN", str(tmp_path / "missing-bwrap"))
-    monkeypatch.setenv("FASTBOT_ASSISTANT_MODEL", "fixture-model")
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "controller-only-fixture")
-    monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", "http://127.0.0.1:1/v1")
+    monkeypatch.setenv("DEEPHEART_BWRAP_BIN", str(tmp_path / "missing-bwrap"))
+    monkeypatch.setenv("DEEPHEART_ASSISTANT_MODEL", "fixture-model")
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "controller-only-fixture")
+    monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", "http://127.0.0.1:1/v1")
     result = RelayEngine(tmp_path / "state").start_assistance("Investigate local evidence")
     assert result["status"] == "blocked"
     assert any(text in result["summary"] for text in ("Linux", "bubblewrap", "bwrap"))
 
 
 def test_assistant_scope_binds_state_root_and_operation(tmp_path):
-    from fastbot.runtime.sandbox import LinuxSandbox
+    from deepheart.runtime.sandbox import LinuxSandbox
 
     identity = "a" * 64
     first = tmp_path / "first-instance" / "assistant-checkpoints" / identity
@@ -207,13 +207,13 @@ def test_assistant_scope_binds_state_root_and_operation(tmp_path):
     "legacy-tool-choice-added", "legacy-tool-choice-declared",
 ])
 def test_native_assistant_uses_only_scoped_mcp_and_model_sockets(tmp_path, monkeypatch, repo, interruption):
-    bwrap = os.getenv("FASTBOT_TEST_BWRAP_BIN") or shutil.which("bwrap")
+    bwrap = os.getenv("DEEPHEART_TEST_BWRAP_BIN") or shutil.which("bwrap")
     if sys.platform != "linux" or os.getuid() == 0 or not bwrap or not Path("/usr/bin/systemctl").exists():
         pytest.skip("requires native Linux bubblewrap and the user cgroup manager")
-    monkeypatch.setenv("FASTBOT_BWRAP_BIN", bwrap)
-    monkeypatch.setenv("FASTBOT_ASSISTANT_MODEL", "fixture-model")
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "controller-only-fixture")
-    monkeypatch.setenv("FASTBOT_ASSISTANT_TIMEOUT", "40")
+    monkeypatch.setenv("DEEPHEART_BWRAP_BIN", bwrap)
+    monkeypatch.setenv("DEEPHEART_ASSISTANT_MODEL", "fixture-model")
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "controller-only-fixture")
+    monkeypatch.setenv("DEEPHEART_ASSISTANT_TIMEOUT", "40")
     routing = tmp_path / "models.json"
     require_tool_choice = interruption == "model-receipt"
     legacy_tool_choice = interruption in {"legacy-tool-choice-added", "legacy-tool-choice-declared"}
@@ -229,8 +229,8 @@ def test_native_assistant_uses_only_scoped_mcp_and_model_sockets(tmp_path, monke
     if require_tool_choice:
         models[1]["capabilities"].append("tool_choice")
     routing.write_text(json.dumps({"billing": {"daily": "1"}, "models": models}), encoding="utf-8")
-    monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(routing))
-    from fastbot.capabilities.assistant import assistant_runtime
+    monkeypatch.setenv("DEEPHEART_MODEL_ROUTER_CONFIG", str(routing))
+    from deepheart.capabilities.assistant import assistant_runtime
 
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
@@ -311,15 +311,15 @@ def test_native_assistant_uses_only_scoped_mcp_and_model_sockets(tmp_path, monke
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
         port = server.server_address[1]
-        monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", f"http://127.0.0.1:{port}/v1")
+        monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", f"http://127.0.0.1:{port}/v1")
         # Exercise the same process which runs the production DeepAgents hop.
         # Even an injected Python probe cannot open the controller file or socket.
         proof = f"""
 import os
 import socket
-assert 'FASTBOT_MODEL_API_KEY' not in os.environ
+assert 'DEEPHEART_MODEL_API_KEY' not in os.environ
 assert not os.path.exists({str(secret)!r})
-assert not os.path.exists('/mnt/d/product/fastbot')
+assert not os.path.exists('/mnt/d/product/deepheart')
 assert not os.path.exists('/proc/1/root' + {str(secret)!r})
 with socket.socket() as fd:
     fd.settimeout(0.4)
@@ -348,7 +348,7 @@ async def interrupt_after_model_receipt(self, *args, **kwargs):
     os._exit(38)
 ChatOpenAI._agenerate = interrupt_after_model_receipt
 """
-        bootstrap = normal_bootstrap.replace("from fastbot.capabilities.assistant.assistant_runtime", fault + "\nfrom fastbot.capabilities.assistant.assistant_runtime")
+        bootstrap = normal_bootstrap.replace("from deepheart.capabilities.assistant.assistant_runtime", fault + "\nfrom deepheart.capabilities.assistant.assistant_runtime")
         monkeypatch.setattr(assistant_runtime, "_BOOTSTRAP", bootstrap)
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
@@ -401,7 +401,7 @@ ChatOpenAI._agenerate = interrupt_after_model_receipt
             assert conn.execute("SELECT status, count(*) FROM model_billing GROUP BY status ORDER BY status").fetchall() == [
                 ("reserved", 1), ("settled", 1),
             ]
-        from fastbot.workflows.runtime_gc import collect_runtime
+        from deepheart.workflows.runtime_gc import collect_runtime
 
         gc = collect_runtime(state, retention_seconds=0)
         assert gc.assistant_checkpoints_removed == gc.assistant_model_bodies_compacted == 0
@@ -436,7 +436,7 @@ ChatOpenAI._agenerate = interrupt_after_model_receipt
         with sqlite3.connect(state / "models.sqlite") as conn:
             assert conn.execute("SELECT status, count(*) FROM model_billing GROUP BY status").fetchall() == [("settled", 4)]
     if interruption == "none":
-        from fastbot.workflows.runtime_gc import collect_runtime
+        from deepheart.workflows.runtime_gc import collect_runtime
 
         checkpoints = state / "assistant-checkpoints"
         assert len(list(checkpoints.rglob("graph.sqlite"))) == 1
@@ -457,8 +457,8 @@ ChatOpenAI._agenerate = interrupt_after_model_receipt
 
 
 def test_assistant_tool_retries_bind_call_id_to_original_request(tmp_path):
-    from fastbot.capabilities.assistant.assistant_runtime import AssistantJournal
-    from fastbot.runtime.storage.store import EffectConflict, EffectStore
+    from deepheart.capabilities.assistant.assistant_runtime import AssistantJournal
+    from deepheart.runtime.storage.store import EffectConflict, EffectStore
 
     journal = AssistantJournal(EffectStore(tmp_path / "relay.sqlite"), tmp_path, "task", "hop")
     request = {"name": "lookup_registry", "arguments": {"keyword": "inventorynotes"}}
@@ -477,8 +477,8 @@ def test_assistant_tool_retries_bind_call_id_to_original_request(tmp_path):
 
 @pytest.mark.parametrize("old_directory", [False, True])
 def test_legacy_tool_responses_recover_without_reexecution_or_duplicate_audit(tmp_path, old_directory):
-    from fastbot.capabilities.assistant.assistant_runtime import AssistantJournal, assistant_operation_key
-    from fastbot.runtime.storage.store import EffectConflict, EffectStore, IndeterminateEffect, submission_digest
+    from deepheart.capabilities.assistant.assistant_runtime import AssistantJournal, assistant_operation_key
+    from deepheart.runtime.storage.store import EffectConflict, EffectStore, IndeterminateEffect, submission_digest
 
     store = EffectStore(tmp_path / "relay.sqlite")
     if old_directory:
@@ -513,7 +513,7 @@ def test_legacy_tool_responses_recover_without_reexecution_or_duplicate_audit(tm
 def test_assistant_checkpoint_replays_only_undelivered_legacy_queries():
     from types import SimpleNamespace
 
-    from fastbot.capabilities.assistant.assistant_runtime import _checkpoint_tool_calls
+    from deepheart.capabilities.assistant.assistant_runtime import _checkpoint_tool_calls
 
     first = call("lookup_registry", "first", keyword="inventorynotes")
     second = call("lookup_registry", "second", keyword="inventorynotes")
@@ -526,14 +526,14 @@ def test_assistant_checkpoint_replays_only_undelivered_legacy_queries():
 
 
 def test_native_repeated_registry_lookup_observes_new_role(tmp_path, monkeypatch):
-    bwrap = os.getenv("FASTBOT_TEST_BWRAP_BIN") or shutil.which("bwrap")
+    bwrap = os.getenv("DEEPHEART_TEST_BWRAP_BIN") or shutil.which("bwrap")
     if sys.platform != "linux" or os.getuid() == 0 or not bwrap or not Path("/usr/bin/systemctl").exists():
         pytest.skip("requires native Linux bubblewrap and the user cgroup manager")
-    monkeypatch.setenv("FASTBOT_BWRAP_BIN", bwrap)
-    monkeypatch.setenv("FASTBOT_ASSISTANT_MODEL", "fixture-model")
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "local-test")
-    monkeypatch.setenv("FASTBOT_ASSISTANT_TIMEOUT", "45")
-    monkeypatch.delenv("FASTBOT_MODEL_ROUTER_CONFIG", raising=False)
+    monkeypatch.setenv("DEEPHEART_BWRAP_BIN", bwrap)
+    monkeypatch.setenv("DEEPHEART_ASSISTANT_MODEL", "fixture-model")
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "local-test")
+    monkeypatch.setenv("DEEPHEART_ASSISTANT_TIMEOUT", "45")
+    monkeypatch.delenv("DEEPHEART_MODEL_ROUTER_CONFIG", raising=False)
     role = "aux-inventorynotes"
     steps = [
         ("lookup_registry", {"keyword": "inventorynotes"}),
@@ -565,7 +565,7 @@ def test_native_repeated_registry_lookup_observes_new_role(tmp_path, monkeypatch
             self.wfile.write(data)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
-        monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+        monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
@@ -616,11 +616,11 @@ def test_readonly_internal_bot_retrieves_same_project_memory_from_external_bot(t
 
 @pytest.mark.parametrize("legacy_ids", [False, True])
 def test_native_fork_correlates_lane_outcomes_and_preserves_partial_success(tmp_path, monkeypatch, legacy_ids):
-    from fastbot.capabilities.assistant.assistance import AgentLane
-    from fastbot.runtime.state import assistant_graph_thread, fork_graph_thread
-    from fastbot.workflows.parallel import run_fork
-    from fastbot.workflows.runtime_gc import collect_runtime
-    from fastbot.workflows.runtime_stores import SQLiteRuntimeStores
+    from deepheart.capabilities.assistant.assistance import AgentLane
+    from deepheart.runtime.state import assistant_graph_thread, fork_graph_thread
+    from deepheart.workflows.parallel import run_fork
+    from deepheart.workflows.runtime_gc import collect_runtime
+    from deepheart.workflows.runtime_stores import SQLiteRuntimeStores
 
     barrier = Barrier(2, timeout=12)
     opening = _Scripted(responses=[
@@ -712,13 +712,13 @@ def test_native_fork_correlates_lane_outcomes_and_preserves_partial_success(tmp_
 def test_queued_fork_reflection_attributes_usage_failure_and_steering_once(tmp_path, repo, monkeypatch, capsys):
     from dataclasses import asdict, replace
 
-    from fastbot.entrypoints.channels import LocalChannels
-    from fastbot.entrypoints.cli import main
-    from fastbot.runtime.models.model_router import TokenUsage
-    from fastbot.bots.lifecycle.performance import PerformanceStore, record_relay_result
-    from fastbot.bots.registry import BotCard, BotRegistry
-    from fastbot.runtime.state import relay_thread
-    from fastbot.workflows.worker import CodingWorker
+    from deepheart.entrypoints.channels import LocalChannels
+    from deepheart.entrypoints.cli import main
+    from deepheart.runtime.models.model_router import TokenUsage
+    from deepheart.bots.lifecycle.performance import PerformanceStore, record_relay_result
+    from deepheart.bots.registry import BotCard, BotRegistry
+    from deepheart.runtime.state import relay_thread
+    from deepheart.workflows.worker import CodingWorker
 
     state = tmp_path / "state"
     registry = BotRegistry(state / "relay.sqlite")
@@ -731,7 +731,7 @@ def test_queued_fork_reflection_attributes_usage_failure_and_steering_once(tmp_p
         "capabilities": ["tools"], "context_tokens": 100, "max_output_tokens": 20,
         "input_per_million": "1", "output_per_million": "1", "priority": priority,
     } for priority, model in enumerate(("fixture", "alternate"))]}), encoding="utf-8")
-    monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(config))
+    monkeypatch.setenv("DEEPHEART_MODEL_ROUTER_CONFIG", str(config))
     channels = LocalChannels(state)
     task_id = "fork-metered"
     thread = relay_thread(task_id)

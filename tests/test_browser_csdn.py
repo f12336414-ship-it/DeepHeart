@@ -8,15 +8,15 @@ from pathlib import Path
 
 import pytest
 
-from fastbot.capabilities.browser import browser as browser_service
-from fastbot.entrypoints.cli import main
+from deepheart.capabilities.browser import browser as browser_service
+from deepheart.entrypoints.cli import main
 
 
 _FIXTURE = r"""
 const fs = require('node:fs');
 const { setTimeout: delay } = require('node:timers/promises');
-const { chromium } = require(process.env.FASTBOT_TEST_PLAYWRIGHT_DIR);
-const mode = process.env.FASTBOT_TEST_CSDN_MODE;
+const { chromium } = require(process.env.DEEPHEART_TEST_PLAYWRIGHT_DIR);
+const mode = process.env.DEEPHEART_TEST_CSDN_MODE;
 exports.chromium = {
   async launchPersistentContext(profile, options) {
     if (!options.headless) throw new Error('CSDN should use a headless browser');
@@ -27,7 +27,7 @@ exports.chromium = {
     await context.route('**/*', async route => {
         const url = new URL(route.request().url());
         if (url.href === 'https://so.csdn.net/') {
-          const release = process.env.FASTBOT_TEST_CSDN_RELEASE;
+          const release = process.env.DEEPHEART_TEST_CSDN_RELEASE;
           if (release) {
             const deadline = Date.now() + 20000;
             while (!fs.existsSync(release) && Date.now() < deadline && context.pages().length) await delay(30);
@@ -38,7 +38,7 @@ exports.chromium = {
         }
         if (url.origin === 'https://so.csdn.net' && url.pathname === '/so/search'
             && url.searchParams.get('q') === 'Python 异步') {
-          const submitted = process.env.FASTBOT_TEST_CSDN_SUBMITTED;
+          const submitted = process.env.DEEPHEART_TEST_CSDN_SUBMITTED;
           if (submitted) fs.writeFileSync(submitted, 'submitted');
           return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `
              <h2><a href="https://blog.csdn.net.example.test/a/article/details/12">Wrong domain</a></h2>
@@ -50,7 +50,7 @@ exports.chromium = {
         }
         return route.abort();
     });
-    const ready = process.env.FASTBOT_TEST_CSDN_READY;
+    const ready = process.env.DEEPHEART_TEST_CSDN_READY;
     if (ready) {
       fs.writeFileSync(`${ready}.pending`, JSON.stringify({ profile }));
       fs.renameSync(`${ready}.pending`, ready);
@@ -65,15 +65,15 @@ exports.chromium = {
 
 @pytest.fixture
 def csdn_browser(tmp_path, monkeypatch):
-    browser = os.getenv("FASTBOT_TEST_CHROMIUM_BIN")
-    if not browser or not os.getenv("FASTBOT_TEST_PLAYWRIGHT_DIR") or not shutil.which("node"):
-        pytest.skip("Set FASTBOT_TEST_PLAYWRIGHT_DIR and FASTBOT_TEST_CHROMIUM_BIN for the Playwright fixture")
+    browser = os.getenv("DEEPHEART_TEST_CHROMIUM_BIN")
+    if not browser or not os.getenv("DEEPHEART_TEST_PLAYWRIGHT_DIR") or not shutil.which("node"):
+        pytest.skip("Set DEEPHEART_TEST_PLAYWRIGHT_DIR and DEEPHEART_TEST_CHROMIUM_BIN for the Playwright fixture")
     driver = tmp_path / "driver"
     driver.mkdir()
     (driver / "package.json").write_text('{"name":"playwright-core"}', encoding="utf-8")
     (driver / "index.js").write_text(_FIXTURE, encoding="utf-8")
-    monkeypatch.setenv("FASTBOT_PLAYWRIGHT_DIR", str(driver))
-    monkeypatch.setenv("FASTBOT_ATTENDED_BROWSER", browser)
+    monkeypatch.setenv("DEEPHEART_PLAYWRIGHT_DIR", str(driver))
+    monkeypatch.setenv("DEEPHEART_ATTENDED_BROWSER", browser)
     return browser
 
 
@@ -83,7 +83,7 @@ def _search_command(state):
 
 @pytest.mark.parametrize("mode", ["same-tab", "new-tab", "verification"])
 def test_search_csdn_cli_with_playwright(tmp_path, monkeypatch, capsys, csdn_browser, mode):
-    monkeypatch.setenv("FASTBOT_TEST_CSDN_MODE", mode)
+    monkeypatch.setenv("DEEPHEART_TEST_CSDN_MODE", mode)
     state = tmp_path / "state"
     arguments = _search_command(state)
     if mode == "same-tab":
@@ -110,9 +110,9 @@ def _wait_for(condition, *, timeout=12):
 def _browser_run(state, work):
     work.mkdir()
     ready, release, submitted = (work / name for name in ("ready", "release", "submitted"))
-    env = {**os.environ, "FASTBOT_TEST_CSDN_MODE": "same-tab", "FASTBOT_TEST_CSDN_READY": str(ready),
-           "FASTBOT_TEST_CSDN_RELEASE": str(release), "FASTBOT_TEST_CSDN_SUBMITTED": str(submitted)}
-    process = subprocess.Popen([sys.executable, "-I", "-m", "fastbot", *_search_command(state)],
+    env = {**os.environ, "DEEPHEART_TEST_CSDN_MODE": "same-tab", "DEEPHEART_TEST_CSDN_READY": str(ready),
+           "DEEPHEART_TEST_CSDN_RELEASE": str(release), "DEEPHEART_TEST_CSDN_SUBMITTED": str(submitted)}
+    process = subprocess.Popen([sys.executable, "-I", "-m", "deepheart", *_search_command(state)],
                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
     return process, ready, release, submitted
 
@@ -148,8 +148,8 @@ def test_controller_death_stops_search_and_leaves_active_neighbor_intact(tmp_pat
 @pytest.mark.parametrize(("mode", "status"), [("driver-crash", "unavailable"), ("hang", "expired")])
 def test_failed_driver_cleans_owned_browser_and_search_can_retry(tmp_path, monkeypatch, capsys, csdn_browser, mode, status):
     state, ready = tmp_path / "state", tmp_path / "ready"
-    monkeypatch.setenv("FASTBOT_TEST_CSDN_READY", str(ready))
-    monkeypatch.setenv("FASTBOT_TEST_CSDN_MODE", mode)
+    monkeypatch.setenv("DEEPHEART_TEST_CSDN_READY", str(ready))
+    monkeypatch.setenv("DEEPHEART_TEST_CSDN_MODE", mode)
     with monkeypatch.context() as patch:
         if mode == "hang":
             patch.setattr(browser_service, "_CSDN_RUN_SECONDS", 8)
@@ -160,7 +160,7 @@ def test_failed_driver_cleans_owned_browser_and_search_can_retry(tmp_path, monke
     assert not captured.err
     profile = Path(json.loads(ready.read_text(encoding="utf-8"))["profile"])
     assert not profile.parent.exists()
-    monkeypatch.setenv("FASTBOT_TEST_CSDN_MODE", "same-tab")
+    monkeypatch.setenv("DEEPHEART_TEST_CSDN_MODE", "same-tab")
     assert main(_search_command(state)) == 0
     assert json.loads(capsys.readouterr().out)["title"] == "可见文章标题"
 

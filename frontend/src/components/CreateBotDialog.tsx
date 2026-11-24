@@ -69,7 +69,7 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
         model_tier: (modelTier || null) as ModelTier | null,
         shape,
         color,
-        primary,
+        primary: primary && tools.length === 0,
       });
       reset();
       onClose();
@@ -233,8 +233,8 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
         </FormField>
 
         <label className="row-inline" style={{ fontSize: "0.82rem" }}>
-          <input type="checkbox" checked={primary} onChange={(e) => setPrimary(e.target.checked)} />
-          设为主助手 Bot（置顶展示在团队花名册首位）
+          <input type="checkbox" checked={primary && tools.length === 0} disabled={tools.length > 0} onChange={(e) => setPrimary(e.target.checked)} />
+            设为默认对话入口
         </label>
       </form>
     </ModalDialog>

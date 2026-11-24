@@ -1,9 +1,0 @@
-[Unit]
-Description=Daily FastBot controller state collection
-
-[Timer]
-OnCalendar=*-*-* 02:00:00 UTC
-Persistent=true
-
-[Install]
-WantedBy=timers.target

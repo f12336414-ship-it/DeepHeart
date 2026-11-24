@@ -107,7 +107,7 @@ export function SettingsDialog({
         </div>
         {!health?.models_configured ? (
           <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-            未设置 FASTBOT_MODEL_ROUTER_CONFIG；任务派发可使用环境变量默认模型或等待配置。
+            未设置 DEEPHEART_MODEL_ROUTER_CONFIG；任务派发可使用环境变量默认模型或等待配置。
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>

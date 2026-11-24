@@ -5,7 +5,7 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SRC_ROOT = ROOT / "src" / "fastbot"
+SRC_ROOT = ROOT / "src" / "deepheart"
 
 LAYER_ORDER: dict[str, int] = {
     "runtime": 0,
@@ -16,8 +16,8 @@ LAYER_ORDER: dict[str, int] = {
     "workflows": 4,
     "entrypoints": 5,
 }
-COMPAT_SHIMS = frozenset({"fastbot.cli", "fastbot.channels", "fastbot.memory_mcp"})
-TOP_ENTRYPOINTS = frozenset({"fastbot", "fastbot.__main__"}) | COMPAT_SHIMS
+COMPAT_SHIMS = frozenset({"deepheart.cli", "deepheart.channels", "deepheart.memory_mcp"})
+TOP_ENTRYPOINTS = frozenset({"deepheart", "deepheart.__main__"}) | COMPAT_SHIMS
 EXPECTED_TOP_MODULES = frozenset({"__init__.py", "__main__.py", "cli.py", "channels.py", "memory_mcp.py"})
 
 
@@ -33,7 +33,7 @@ def _discover_modules() -> dict[str, tuple[Path, bool]]:
             parts = parts[:-1]
         else:
             parts[-1] = path.stem
-        mod_name = ".".join(["fastbot", *parts])
+        mod_name = ".".join(["deepheart", *parts])
         modules[mod_name] = (path, is_pkg)
     return modules
 
@@ -50,7 +50,7 @@ def _resolve_import_from(src_mod: str, is_pkg: bool, node: ast.ImportFrom, known
         anchor = pkg_parts[: len(pkg_parts) - up]
         base = ".".join([*anchor, node.module] if node.module else anchor)
 
-    if not base or (base != "fastbot" and not base.startswith("fastbot.")):
+    if not base or (base != "deepheart" and not base.startswith("deepheart.")):
         return []
 
     targets: list[str] = []
@@ -75,7 +75,7 @@ def _module_imports(modules: dict[str, tuple[Path, bool]]) -> dict[str, set[str]
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.name == "fastbot" or alias.name.startswith("fastbot."):
+                    if alias.name == "deepheart" or alias.name.startswith("deepheart."):
                         deps.add(alias.name)
             elif isinstance(node, ast.ImportFrom):
                 deps.update(_resolve_import_from(mod_name, is_pkg, node, known))
@@ -195,7 +195,7 @@ def test_implementation_modules_do_not_import_compatibility_shims():
     modules = _discover_modules()
     edges = _module_imports(modules)
     shim_imports: list[str] = []
-    forbidden = COMPAT_SHIMS | {"fastbot.__main__"}
+    forbidden = COMPAT_SHIMS | {"deepheart.__main__"}
 
     for src_mod, deps in sorted(edges.items()):
         if src_mod in TOP_ENTRYPOINTS:
@@ -209,15 +209,15 @@ def test_implementation_modules_do_not_import_compatibility_shims():
 
 def test_runtime_mount_and_browser_assets_invariants():
     assistant_runtime = (SRC_ROOT / "capabilities" / "assistant" / "assistant_runtime.py").read_text(encoding="utf-8")
-    assert "fastbot.__file__" in assistant_runtime
+    assert "deepheart.__file__" in assistant_runtime
 
     browser_root = SRC_ROOT / "capabilities" / "browser"
     for rel in ("browser_worker.cjs", "attended_chat.cjs", "csdn_search.cjs", "attended_extension/manifest.json"):
         assert (browser_root / rel).is_file(), f"Missing browser asset: {browser_root / rel}"
 
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["scripts"]["fastbot"] == "fastbot.entrypoints.cli:main"
-    assert "fastbot.capabilities.browser" in pyproject["tool"]["setuptools"]["package-data"]
+    assert pyproject["project"]["scripts"]["deepheart"] == "deepheart.entrypoints.cli:main"
+    assert "deepheart.capabilities.browser" in pyproject["tool"]["setuptools"]["package-data"]
 
 
 def test_acp_sdk_is_isolated_to_runtime_acp_sdk_client():
@@ -233,6 +233,6 @@ def test_acp_sdk_is_isolated_to_runtime_acp_sdk_client():
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 if node.module == "acp" or node.module.startswith("acp."):
                     imports_acp = True
-        if imports_acp and mod_name != "fastbot.runtime.acp.sdk_client":
+        if imports_acp and mod_name != "deepheart.runtime.acp.sdk_client":
             offenders.append(mod_name)
     assert offenders == []

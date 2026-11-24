@@ -9,23 +9,23 @@ from pathlib import Path
 import pytest
 from langchain_core.messages import ToolMessage
 
-from fastbot.capabilities.documents.documents import DocumentError, DocumentSearch, capture_documents
-from fastbot.entrypoints.channels import LocalChannels
-from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-from fastbot.runtime.state import relay_thread
-from fastbot.runtime.storage.store import ArtifactStore
-from fastbot.workflows.engine import RelayEngine
-from fastbot.workflows.reflection import observe_relay_result
-from fastbot.workflows.worker import CodingWorker
+from deepheart.capabilities.documents.documents import DocumentError, DocumentSearch, capture_documents
+from deepheart.entrypoints.channels import LocalChannels
+from deepheart.memory.memory import MemoryPrincipal, MemoryStore
+from deepheart.runtime.state import relay_thread
+from deepheart.runtime.storage.store import ArtifactStore
+from deepheart.workflows.engine import RelayEngine
+from deepheart.workflows.reflection import observe_relay_result
+from deepheart.workflows.worker import CodingWorker
 from test_assistance import _Scripted, call
 
 
 def _native(monkeypatch):
-    bwrap = os.getenv("FASTBOT_TEST_BWRAP_BIN") or shutil.which("bwrap")
+    bwrap = os.getenv("DEEPHEART_TEST_BWRAP_BIN") or shutil.which("bwrap")
     if (sys.platform != "linux" or os.getuid() == 0 or not bwrap
             or not Path("/usr/bin/rg").is_file() or not Path("/usr/bin/systemctl").is_file()):
         pytest.skip("requires native Linux isolation and ripgrep")
-    monkeypatch.setenv("FASTBOT_BWRAP_BIN", bwrap)
+    monkeypatch.setenv("DEEPHEART_BWRAP_BIN", bwrap)
 
 
 @pytest.mark.skipif(not hasattr(os, "fwalk"), reason="document intake requires Linux file identity checks")
@@ -106,13 +106,13 @@ def _pdf_fixture() -> bytes:
 
 
 def _pdf_tool(monkeypatch):
-    poppler = os.getenv("FASTBOT_TEST_PDFTOTEXT_BIN") or shutil.which("pdftotext")
+    poppler = os.getenv("DEEPHEART_TEST_PDFTOTEXT_BIN") or shutil.which("pdftotext")
     if poppler is None:
         pytest.skip("requires Poppler pdftotext")
-    monkeypatch.setenv("FASTBOT_PDFTOTEXT_BIN", poppler)
-    libraries = os.getenv("FASTBOT_TEST_POPPLER_LIBDIR")
+    monkeypatch.setenv("DEEPHEART_PDFTOTEXT_BIN", poppler)
+    libraries = os.getenv("DEEPHEART_TEST_POPPLER_LIBDIR")
     if libraries:
-        monkeypatch.setenv("FASTBOT_POPPLER_LIBDIR", libraries)
+        monkeypatch.setenv("DEEPHEART_POPPLER_LIBDIR", libraries)
     return poppler
 
 
@@ -207,11 +207,11 @@ def test_pdf_queue_defers_parsing_and_reuses_the_worker_receipt(tmp_path, monkey
     source.write_bytes(_pdf_fixture())
     channels = LocalChannels(state)
     broken = str(tmp_path / "unavailable-pdftotext")
-    monkeypatch.setenv("FASTBOT_PDFTOTEXT_BIN", broken)
+    monkeypatch.setenv("DEEPHEART_PDFTOTEXT_BIN", broken)
     task = channels.submit_readonly("Find verified PDF evidence", documents=source, task_id="queued-pdf")
     assert task.status == "queued"
     source.write_bytes(b"This later file change cannot affect the captured PDF.")
-    monkeypatch.setenv("FASTBOT_PDFTOTEXT_BIN", poppler)
+    monkeypatch.setenv("DEEPHEART_PDFTOTEXT_BIN", poppler)
 
     def model():
         search = call("search_documents", "lookup", query="page proof", limit=1)
@@ -221,7 +221,7 @@ def test_pdf_queue_defers_parsing_and_reuses_the_worker_receipt(tmp_path, monkey
     assert worker.run_once().status == "completed"
     thread = relay_thread(task.task_id)
     assert RelayEngine(state).status(thread)["summary"] == "handbook.pdf:2:1"
-    monkeypatch.setenv("FASTBOT_PDFTOTEXT_BIN", broken)
+    monkeypatch.setenv("DEEPHEART_PDFTOTEXT_BIN", broken)
     store = ArtifactStore(state / "relay.sqlite")
     saved = DocumentSearch(store, thread, task.payload["document_manifest_id"], state_dir=state)
     assert saved.search("Second page")['hits'][0]['page'] == 2
@@ -229,7 +229,7 @@ def test_pdf_queue_defers_parsing_and_reuses_the_worker_receipt(tmp_path, monkey
     def not_called():
         pytest.fail("An invalid PDF must fail before starting a model")
 
-    monkeypatch.setenv("FASTBOT_PDFTOTEXT_BIN", poppler)
+    monkeypatch.setenv("DEEPHEART_PDFTOTEXT_BIN", poppler)
     invalid = channels.submit_readonly("Invalid PDF fixture", documents=source, task_id="broken-pdf")
     next_worker = CodingWorker(state, "failure-worker", lambda: None, not_called, pool="light")
     failed = next_worker.run_once()
@@ -240,7 +240,7 @@ def test_pdf_queue_defers_parsing_and_reuses_the_worker_receipt(tmp_path, monkey
 def test_extract_pdf_rejects_unexpected_extra_files_and_non_regular_output(tmp_path):
     from types import SimpleNamespace
 
-    from fastbot.capabilities.documents.documents import _extract_pdf
+    from deepheart.capabilities.documents.documents import _extract_pdf
 
     class ExtraOutputSandbox:
         def run(self, _command, output, **_kwargs):

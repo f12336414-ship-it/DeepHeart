@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from fastbot.scheduling.scheduler import LeaseLost, TaskConflict, TaskQueue, TaskSteered
+from deepheart.scheduling.scheduler import LeaseLost, TaskConflict, TaskQueue, TaskSteered
 
 
 def test_idempotent_submission_binds_task_and_external_event(tmp_path):
@@ -112,7 +112,7 @@ def test_completion_is_fenced_against_steering_and_cancellation(tmp_path):
 
 
 def test_partial_upstream_blocks_dependents_and_queue_one_refreshes_base_commit(tmp_path):
-    from fastbot.scheduling.scheduler import TaskSubmission
+    from deepheart.scheduling.scheduler import TaskSubmission
 
     queue = TaskQueue(tmp_path / "dag.sqlite")
     queue.submit_batch("b1", [

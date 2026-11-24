@@ -7,19 +7,19 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from fastbot.capabilities.mailbox import MailboxReadError, read_message
-from fastbot.capabilities.notifications.qq import QQApiClient, SendFailure, send_qq
-from fastbot.capabilities.notifications.qq_inbound import quoted_message
-from fastbot.entrypoints import conversations as chat_cli
-from fastbot.entrypoints.notify_pair import bind
-from fastbot.scheduling.conversations import Conversations
-from fastbot.scheduling.notification_queue import NotificationQueue
-from fastbot.scheduling.notifications import Notifications, identity
-from fastbot.workflows import message_routing, notifications
+from deepheart.capabilities.mailbox import MailboxReadError, read_message
+from deepheart.capabilities.notifications.qq import QQApiClient, SendFailure, send_qq
+from deepheart.capabilities.notifications.qq_inbound import quoted_message
+from deepheart.entrypoints import conversations as chat_cli
+from deepheart.entrypoints.notify_pair import bind
+from deepheart.scheduling.conversations import Conversations
+from deepheart.scheduling.notification_queue import NotificationQueue
+from deepheart.scheduling.notifications import Notifications, identity
+from deepheart.workflows import message_routing, notifications
 
 
 def test_followup_uses_uid_from_a_delivered_list_and_reuses_the_entry_decision(tmp_path, monkeypatch):
-    from fastbot.workflows.connector_selection import select_tool
+    from deepheart.workflows.connector_selection import select_tool
 
     c, binding, _ = enrolled(tmp_path)
     first = c.receive("qqapp", "owner", "m1", "最新的邮件是什么")
@@ -84,6 +84,36 @@ def test_processing_reply_only_once_for_slow_request(tmp_path):
             "cancelled",
             "pending",
         ]
+
+
+def test_chat_turns_use_delivered_answers_scoped_to_peer_bot_and_reset(tmp_path):
+    c, binding, _ = enrolled(tmp_path)
+    n = Notifications(tmp_path)
+
+    def received(key, phase):
+        rid = identity("reply", key, phase)
+        assert n.claim(rid, 0, time.time(), "replies")
+        n.finish(rid, 0, "accepted", receipt="receipt-" + rid)
+
+    first = c.receive("qqapp", "owner", "first", "查邮件")
+    c.pin(first, {"entry_bot": "analyst", "bot": "mail", "ref": None})
+    c.submitted(first)
+    c.reply(first, "选哪个账号？", "mail", phase="pause-1")
+    received(first, "pause-1")
+    answer = c.receive("qqapp", "owner", "answer", "上一个")
+    assert c.turns_for(answer) == [{"user": "查邮件", "assistant": "选哪个账号？", "bot": "mail"}]
+    other, _, _ = enrolled(tmp_path, "second", "otherbot")
+    assert not other.turns_for(other.receive("qqapp", "second", "answer", "上一个"))
+    c.pin(answer, {"bot": "analyst", "entry_bot": "analyst", "direct": True})
+    assert not c.turns_for(answer, bot="analyst")
+    reset = c.receive("qqapp", "owner", "reset", "/new")
+    c.reply(first, "旧邮件正文", "mail")
+    received(first, "final")
+    later = c.receive("qqapp", "owner", "after", "刚才说了什么")
+    assert not c.turns_for(later)
+    assert c.receive("qqapp", "owner", "reset", "/new") == reset
+    with c.db.connect() as conn:
+        assert conn.execute("SELECT count(*) FROM chat_dialog_starts WHERE binding=?", (binding,)).fetchone()[0] == 1
 
 
 def enrolled(root, recipient="owner", bot="mail"):
@@ -184,6 +214,8 @@ def test_uid_read_guards_identity_and_uses_peek():
 
 def test_entry_model_delegates_github_to_recipient_without_pinning_its_tool(monkeypatch, tmp_path):
     calls = []
+    from deepheart.bots.profiles import UiProfileStore
+    UiProfileStore(tmp_path).update("desk", primary=True)
 
     def plan(system, prompt, **options):
         calls.append(options)
@@ -199,7 +231,8 @@ def test_entry_model_delegates_github_to_recipient_without_pinning_its_tool(monk
         message_routing, "resolve_assistant_acp_adapter", lambda *_: SimpleNamespace(select_tool=plan)
     )
     bots = [
-        SimpleNamespace(bot_id=b, duty=b, status="active", is_readonly_role=True) for b in ("mail", "analyst")
+        SimpleNamespace(bot_id=b, duty=b, lifecycle="persistent", status="active", is_readonly_role=True)
+        for b in ("mail", "analyst", "desk")
     ]
     channels = SimpleNamespace(
         stores=SimpleNamespace(registry=lambda: SimpleNamespace(list_all=lambda: bots)),
@@ -207,7 +240,7 @@ def test_entry_model_delegates_github_to_recipient_without_pinning_its_tool(monk
     )
     msg = {
         "owner": "mail",
-        "bots": '["mail","analyst"]',
+        "bots": '["mail","analyst","desk"]',
         "text": "查 python/cpython 的最新公开 issue",
         "created": time.time(),
         "quoted": None,
@@ -216,11 +249,27 @@ def test_entry_model_delegates_github_to_recipient_without_pinning_its_tool(monk
         tmp_path, channels, msg, [{"bot": "mail", "ref": "previous", "request": "最新邮件"}], Event()
     )
     assert route["bot"] == "analyst" and route["ref"] is None
+    assert route["entry_bot"] == "desk"
     assert "call" not in route
     assert len(calls) == 1 and "timeout_seconds" not in calls[0]
+    def direct(root, who):
+        assert who == "analyst"
+        def only_this_bot(system, prompt, **kwargs):
+            import json
+            data = json.loads(prompt)
+            assert data["acting_bot"] == who and data["request"] == "你好"
+            assert [b["id"] for b in data["bots"]] == [who] and data["recent"] == []
+            return {"bot":who, "tool":"conversation"}
+        return SimpleNamespace(select_tool=only_this_bot)
+    monkeypatch.setattr(message_routing, "resolve_assistant_acp_adapter", direct)
+    msg.update(text="@analyst 你好", bots='["mail","analyst"]')
+    route = message_routing.choose(tmp_path, channels, msg, [{"bot":"mail","ref":"private"}], Event())
+    assert route["direct"] and route["entry_bot"] == route["bot"] == "analyst"
+    msg["text"] = "你好"
+    assert "授权" in message_routing.choose(tmp_path, channels, msg, [], Event())["question"]
 
 
-@pytest.mark.skipif(not os.environ.get("FASTBOT_TEST_NOTIFY_REDIS"), reason="requires real Redis 8")
+@pytest.mark.skipif(not os.environ.get("DEEPHEART_TEST_NOTIFY_REDIS"), reason="requires real Redis 8")
 def test_restart_and_independent_reply_queues(tmp_path, monkeypatch):
     store, binding, _ = enrolled(tmp_path)
     inbox = NotificationQueue.configured(tmp_path, "inbox")

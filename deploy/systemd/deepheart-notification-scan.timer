@@ -1,0 +1,10 @@
+[Unit]
+Description=Look for new DeepHeart mail notifications
+
+[Timer]
+OnStartupSec=5
+OnUnitInactiveSec=30
+AccuracySec=1
+
+[Install]
+WantedBy=timers.target

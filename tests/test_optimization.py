@@ -5,12 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from fastbot.bots.lifecycle.optimization import OptimizationStore, ReplayCase
-from fastbot.bots.lifecycle.performance import PerformanceSample, PerformanceStore
-from fastbot.bots.registry import BotCard, BotRegistry
-from fastbot.runtime.storage.store import _json
-from fastbot.workflows.reflection import observe_relay_result
-from fastbot.workflows.runtime_stores import SQLiteRuntimeStores
+from deepheart.bots.lifecycle.optimization import OptimizationStore, ReplayCase
+from deepheart.bots.lifecycle.performance import PerformanceSample, PerformanceStore
+from deepheart.bots.registry import BotCard, BotRegistry
+from deepheart.runtime.storage.store import _json
+from deepheart.workflows.reflection import observe_relay_result
+from deepheart.workflows.runtime_stores import SQLiteRuntimeStores
 
 
 def sample(task, version=1, success=True, reworks=0):
@@ -91,8 +91,8 @@ def test_engine_receipt_harvest_tallies_work_without_storing_raw_transcript(tmp_
 def test_replaying_prior_performance_sample_preserves_published_evidence(tmp_path):
     import hashlib
 
-    from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-    from fastbot.bots.lifecycle.performance import record_relay_result
+    from deepheart.memory.memory import MemoryPrincipal, MemoryStore
+    from deepheart.bots.lifecycle.performance import record_relay_result
 
     db = tmp_path / "reflection.sqlite"
     PerformanceStore(db)
@@ -119,9 +119,9 @@ def test_legacy_model_enrichment_preserves_original_sample_and_memory(tmp_path, 
     import hashlib
     import json
 
-    from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-    from fastbot.runtime.models.model_router import BudgetStore, ModelSpec, TokenUsage
-    from fastbot.bots.lifecycle.performance import record_relay_result
+    from deepheart.memory.memory import MemoryPrincipal, MemoryStore
+    from deepheart.runtime.models.model_router import BudgetStore, ModelSpec, TokenUsage
+    from deepheart.bots.lifecycle.performance import record_relay_result
 
     budget_path = tmp_path / "models.sqlite"
     budget = BudgetStore(budget_path)
@@ -410,9 +410,9 @@ def test_reflection_supports_injected_stores_with_legacy_public_methods(tmp_path
 def test_canary_origin_null_sample_guard_reviewer_outcomes_replay_429_and_strict_isolation(tmp_path, monkeypatch):
     import json
 
-    from fastbot.runtime.models.model_router import BudgetLimit, BudgetStore, ModelSpec, TokenUsage
-    from fastbot.bots.lifecycle.performance import PerformanceStore, record_relay_result
-    from fastbot.runtime.storage.store import EffectNotStarted, IndeterminateEffect
+    from deepheart.runtime.models.model_router import BudgetLimit, BudgetStore, ModelSpec, TokenUsage
+    from deepheart.bots.lifecycle.performance import PerformanceStore, record_relay_result
+    from deepheart.runtime.storage.store import EffectNotStarted, IndeterminateEffect
 
     # 1. Canary-origin guard blocks staging when a.sample IS NULL for a canary-assigned task.
     registry = BotRegistry(tmp_path / "relay.sqlite")
@@ -470,7 +470,7 @@ def test_canary_origin_null_sample_guard_reviewer_outcomes_replay_429_and_strict
             "input_per_million": "1", "output_per_million": "1", "priority": 1,
         }],
     }), encoding="utf-8")
-    monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(cfg))
+    monkeypatch.setenv("DEEPHEART_MODEL_ROUTER_CONFIG", str(cfg))
     replay_reg = BotRegistry(replay_dir / "relay.sqlite")
     replay_reg.register(BotCard("coder", "Coder", "Code", "baseline", tools=("code",), permissions={"edit"}))
     replay_perf = PerformanceStore(replay_dir / "reflection.sqlite")
@@ -483,7 +483,7 @@ def test_canary_origin_null_sample_guard_reviewer_outcomes_replay_429_and_strict
             def invoke(self, *_args, **_kwargs):
                 raise exc_obj
 
-        monkeypatch.setattr("fastbot.runtime.models.client.configured_model", lambda **_kw: FailingModel())
+        monkeypatch.setattr("deepheart.runtime.models.client.configured_model", lambda **_kw: FailingModel())
         with pytest.raises(EffectNotStarted):
             replay_opt.replay_with_budget(replay_reg, "coder", "space", cases, digest="dig")
 

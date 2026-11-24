@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from fastbot.runtime.workspace import Workspace, WorkspaceError, _git
+from deepheart.runtime.workspace import Workspace, WorkspaceError, _git
 
 
 def git(repo: Path, *args: str) -> str:
@@ -60,8 +60,8 @@ def test_source_checkout_hooks_and_filters_do_not_run(repo, tmp_path):
 
 def test_workspace_inside_source_is_rejected(repo):
     with pytest.raises(WorkspaceError, match="outside"):
-        Workspace.create(repo / ".fastbot" / "workspaces", repo)
-    assert not (repo / ".fastbot").exists()
+        Workspace.create(repo / ".deepheart" / "workspaces", repo)
+    assert not (repo / ".deepheart").exists()
 
 
 def test_capture_refuses_nested_git_metadata(repo, tmp_path):
@@ -74,11 +74,11 @@ def test_capture_refuses_nested_git_metadata(repo, tmp_path):
 
 
 def test_git_subprocess_does_not_receive_controller_secrets(monkeypatch):
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "synthetic-model-canary")
-    monkeypatch.setenv("FASTBOT_GIT_AUTHORIZATION", "synthetic-git-canary")
-    subprocess_env = _git("-c", "alias.fastbot-test-env=!env", "fastbot-test-env")
-    assert b"FASTBOT_MODEL_API_KEY" not in subprocess_env
-    assert b"FASTBOT_GIT_AUTHORIZATION" not in subprocess_env
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "synthetic-model-canary")
+    monkeypatch.setenv("DEEPHEART_GIT_AUTHORIZATION", "synthetic-git-canary")
+    subprocess_env = _git("-c", "alias.deepheart-test-env=!env", "deepheart-test-env")
+    assert b"DEEPHEART_MODEL_API_KEY" not in subprocess_env
+    assert b"DEEPHEART_GIT_AUTHORIZATION" not in subprocess_env
     assert b"synthetic-model-canary" not in subprocess_env
     assert b"synthetic-git-canary" not in subprocess_env
 
@@ -87,7 +87,7 @@ def test_capture_rejects_uppercase_git_and_redacts_extraheader_variants(repo, tm
     import os
     import sys
 
-    from fastbot.runtime.workspace import WorkspaceLimitError, _redact_git_message
+    from deepheart.runtime.workspace import WorkspaceLimitError, _redact_git_message
 
     workspace = Workspace.create(tmp_path / "workspaces", repo)
     if sys.platform == "win32":

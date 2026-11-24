@@ -1,6 +1,6 @@
 import pytest
 
-from fastbot.memory.memory import MemoryConflict, MemoryPrincipal, MemoryStore
+from deepheart.memory.memory import MemoryConflict, MemoryPrincipal, MemoryStore
 
 
 def test_verified_memory_and_projection_preserve_scope_and_user_files(tmp_path):
@@ -72,9 +72,9 @@ def test_provenance_and_compare_and_swap_prevent_stale_harvest_writes(tmp_path):
 def test_redact_caps_reject_pagination_and_gc_candidates(tmp_path):
     import json as json_mod
 
-    from fastbot.entrypoints.cli import main
-    from fastbot.runtime.redaction import redact
-    from fastbot.workflows.runtime_gc import collect_runtime
+    from deepheart.entrypoints.cli import main
+    from deepheart.runtime.redaction import redact
+    from deepheart.workflows.runtime_gc import collect_runtime
 
     sample = (
         "AWS_SECRET_ACCESS_KEY=SuperSecret99 "

@@ -16,16 +16,16 @@ import httpx
 import pytest
 from openai import APIStatusError, APITimeoutError
 
-from fastbot.capabilities.assistant.assistance import choose_role
-from fastbot.runtime.models.client import _ModelBudgetCallback, configured_model
-from fastbot.runtime.models.gateway import _Endpoint, _MODEL_PATH, _ModelHandler, _model_capability
-from fastbot.runtime.models.model_router import BudgetStore, ModelRequest, ModelRouter, ModelSpec, ModelSpend, ModelUnavailable
-from fastbot.runtime.storage.store import EffectStore
+from deepheart.capabilities.assistant.assistance import choose_role
+from deepheart.runtime.models.client import _ModelBudgetCallback, configured_model
+from deepheart.runtime.models.gateway import _Endpoint, _MODEL_PATH, _ModelHandler, _model_capability
+from deepheart.runtime.models.model_router import BudgetStore, ModelRequest, ModelRouter, ModelSpec, ModelSpend, ModelUnavailable
+from deepheart.runtime.storage.store import EffectStore
 
 
 class _UnixClient(http.client.HTTPConnection):
     def __init__(self, address):
-        super().__init__("fastbot", timeout=3)
+        super().__init__("deepheart", timeout=3)
         self.address = address
 
     def connect(self):
@@ -154,10 +154,10 @@ def _check_recovery(router, path, now, protocol):
 
 @pytest.mark.parametrize("mode", ["first-byte", 504])
 def test_sdk_does_not_retry_timeout_but_a_new_request_routes_around_it(tmp_path, monkeypatch, provider, mode):
-    monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", provider.url)
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "local-only")
-    monkeypatch.setenv("FASTBOT_MODEL_FIRST_BYTE_TIMEOUT", "0.25")
-    monkeypatch.setenv("FASTBOT_MODEL_CONNECT_TIMEOUT", "2")
+    monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", provider.url)
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "local-only")
+    monkeypatch.setenv("DEEPHEART_MODEL_FIRST_BYTE_TIMEOUT", "0.25")
+    monkeypatch.setenv("DEEPHEART_MODEL_CONNECT_TIMEOUT", "2")
     provider.mode = mode
     router, now = _routing(tmp_path, "internal")
     request = ModelRequest("timed-out-sdk", "intake", required=frozenset({"structured"}))
@@ -177,10 +177,10 @@ def test_sdk_does_not_retry_timeout_but_a_new_request_routes_around_it(tmp_path,
 
 
 def test_sdk_read_setting_extends_wait_for_response_body(tmp_path, monkeypatch, provider):
-    monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", provider.url)
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "local-only")
-    monkeypatch.setenv("FASTBOT_MODEL_FIRST_BYTE_TIMEOUT", "0.15")
-    monkeypatch.setenv("FASTBOT_MODEL_CONNECT_TIMEOUT", "2")
+    monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", provider.url)
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "local-only")
+    monkeypatch.setenv("DEEPHEART_MODEL_FIRST_BYTE_TIMEOUT", "0.15")
+    monkeypatch.setenv("DEEPHEART_MODEL_CONNECT_TIMEOUT", "2")
     provider.mode = "delayed-body"
     router, now = _routing(tmp_path, "internal")
     request = ModelRequest("short", "analyst", explicit_model="primary")
@@ -189,7 +189,7 @@ def test_sdk_read_setting_extends_wait_for_response_body(tmp_path, monkeypatch, 
     assert provider.calls == ["primary"]
 
     now[0] += 60
-    monkeypatch.setenv("FASTBOT_MODEL_FIRST_BYTE_TIMEOUT", "2")
+    monkeypatch.setenv("DEEPHEART_MODEL_FIRST_BYTE_TIMEOUT", "2")
     longer = configured_model(router=router, routing=replace(request, operation_id="longer"))
     assert json.loads(longer.invoke("local question").text)["focus"] == "local"
     assert provider.calls == ["primary", "primary"]
@@ -200,10 +200,10 @@ def test_sdk_read_setting_extends_wait_for_response_body(tmp_path, monkeypatch, 
 
 def test_sdk_connect_setting_applies_to_local_tls_handshake(tmp_path, monkeypatch, stalled_tls):
     url, handshakes = stalled_tls
-    monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", url)
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "local-only")
-    monkeypatch.setenv("FASTBOT_MODEL_CONNECT_TIMEOUT", "0.2")
-    monkeypatch.setenv("FASTBOT_MODEL_FIRST_BYTE_TIMEOUT", "2")
+    monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", url)
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "local-only")
+    monkeypatch.setenv("DEEPHEART_MODEL_CONNECT_TIMEOUT", "0.2")
+    monkeypatch.setenv("DEEPHEART_MODEL_FIRST_BYTE_TIMEOUT", "2")
     router, _ = _routing(tmp_path, "internal")
     request = ModelRequest("tls-sdk", "analyst")
     with pytest.raises(APITimeoutError):
@@ -261,7 +261,7 @@ def test_claude_gateway_stops_forwarding_after_call_limit_or_upstream_rate_limit
     provider.mode = upstream_status if upstream_status != 200 else "ok"
     # Keep quota available after an upstream 429 so the blocked retry tests the
     # rate-limit path separately from exhausting the per-turn call count.
-    monkeypatch.setattr("fastbot.runtime.models.gateway._MAX_MODEL_CALLS", 2 if upstream_status == 429 else 1)
+    monkeypatch.setattr("deepheart.runtime.models.gateway._MAX_MODEL_CALLS", 2 if upstream_status == 429 else 1)
     router, _ = _routing(tmp_path, "claude")
     spend = router.prepare(ModelRequest("quota-check", "reviewer"), protocol="claude")
     endpoint = _Endpoint(urlsplit(provider.url.removesuffix("/v1")), "local-only", "claude")
@@ -284,8 +284,8 @@ def test_claude_gateway_stops_forwarding_after_call_limit_or_upstream_rate_limit
 @pytest.mark.parametrize("mode", ["first-byte", "idle", 504])
 def test_recorded_gateway_keeps_timeout_receipt_and_never_sends_to_fallback(tmp_path, monkeypatch, provider, mode):
     provider.mode = mode
-    monkeypatch.setenv("FASTBOT_MODEL_FIRST_BYTE_TIMEOUT", "0.25")
-    monkeypatch.setenv("FASTBOT_MODEL_STREAM_IDLE_TIMEOUT", "0.25")
+    monkeypatch.setenv("DEEPHEART_MODEL_FIRST_BYTE_TIMEOUT", "0.25")
+    monkeypatch.setenv("DEEPHEART_MODEL_STREAM_IDLE_TIMEOUT", "0.25")
     router, now = _routing(tmp_path, "internal")
     endpoint = _Endpoint(urlsplit(provider.url), "local-only")
     request = ModelRequest("gateway-timeout", "analyst")
@@ -313,7 +313,7 @@ def test_recorded_gateway_keeps_timeout_receipt_and_never_sends_to_fallback(tmp_
 @unix_gateway
 def test_stream_timeout_blocks_unjournaled_client_redispatch(tmp_path, monkeypatch, provider):
     provider.mode = "idle"
-    monkeypatch.setenv("FASTBOT_MODEL_STREAM_IDLE_TIMEOUT", "0.2")
+    monkeypatch.setenv("DEEPHEART_MODEL_STREAM_IDLE_TIMEOUT", "0.2")
     router, _ = _routing(tmp_path, "codex")
     spend = router.prepare(ModelRequest("stream", "coder"), protocol="codex")
     endpoint = _Endpoint(urlsplit(provider.url), "local-only")
@@ -337,7 +337,7 @@ def test_stream_timeout_blocks_unjournaled_client_redispatch(tmp_path, monkeypat
 def test_gateway_leaves_health_alone_on_local_cancellation_or_other_errors(tmp_path, monkeypatch, provider, mode):
     provider.mode = mode if isinstance(mode, int) else "first-byte"
     cap = "1.5" if mode in {"deadline", "revoke"} else "0.25"
-    monkeypatch.setenv("FASTBOT_MODEL_FIRST_BYTE_TIMEOUT", cap)
+    monkeypatch.setenv("DEEPHEART_MODEL_FIRST_BYTE_TIMEOUT", cap)
     router, _ = _routing(tmp_path, "codex")
     endpoint = _Endpoint(urlsplit(provider.url), "local-only")
     spend = router.prepare(ModelRequest("ordinary", "coder"), protocol="codex")
@@ -372,7 +372,7 @@ def test_downstream_io_timeout_is_not_model_health_evidence(tmp_path, monkeypatc
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(2)
                 client.connect(str(address))
-                client.sendall(b"POST /v1/responses HTTP/1.1\r\nHost: fastbot\r\nContent-Length: 10\r\n\r\n{")
+                client.sendall(b"POST /v1/responses HTTP/1.1\r\nHost: deepheart\r\nContent-Length: 10\r\n\r\n{")
                 assert client.recv(4096).startswith(b"HTTP/1.1 400")
         else:
             client = _request(address, spend.spec.name)
@@ -388,7 +388,7 @@ def test_downstream_io_timeout_is_not_model_health_evidence(tmp_path, monkeypatc
 @unix_gateway
 @pytest.mark.parametrize("recorded", [False, True])
 def test_tls_connect_timeout_cools_gateway_without_charging_undispatched_request(tmp_path, monkeypatch, stalled_tls, recorded):
-    monkeypatch.setenv("FASTBOT_MODEL_CONNECT_TIMEOUT", "0.2")
+    monkeypatch.setenv("DEEPHEART_MODEL_CONNECT_TIMEOUT", "0.2")
     protocol = "internal" if recorded else "codex"
     router, _ = _routing(tmp_path, protocol)
     request = ModelRequest("tls", "coder")
@@ -412,7 +412,7 @@ def test_tls_connect_timeout_cools_gateway_without_charging_undispatched_request
 
 
 def test_usage_observer_handles_multiline_sse_null_deltas_and_codex_failed():
-    from fastbot.runtime.models.model_usage import ModelUsageObserver
+    from deepheart.runtime.models.model_usage import ModelUsageObserver
 
     claude = ModelUsageObserver("claude", "text/event-stream")
     claude.feed(

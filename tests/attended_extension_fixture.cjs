@@ -11,7 +11,7 @@ const code = automatic ? null : fs.readFileSync(0, "utf8").trim();
 const extensionId = "a".repeat(32);
 const origin = `chrome-extension://${extensionId}`;
 const source = "https://chat.deepseek.com/";
-const menu = "fastbot-attended-selection";
+const menu = "deepheart-attended-selection";
 const text = "新对话 <b>原文</b>\n选择的文字";
 const sessions = new Map();
 const tabs = new Map();
@@ -24,7 +24,7 @@ let injections = 0;
 let textReads = 0;
 let fakeNow = Date.now();
 const fixtureExpiry = (fakeNow + 10000) / 1000;
-const fixturePairing = `fastbot-v1:31337:${"b".repeat(43)}`;
+const fixturePairing = `deepheart-v1:31337:${"b".repeat(43)}`;
 const fixtureToken = "c".repeat(43);
 const recorded = new Set();
 
@@ -120,7 +120,7 @@ async function offlineReceipt(route, payload, authorization) {
     return respond(200, {task_id: "research", pause_version: 1, expires_at: fixtureExpiry,
       selection_token: fixtureToken, login_only: true});
   }
-  assert.equal(route, "/fastbot-handoff/v1/opened");
+  assert.equal(route, "/deepheart-handoff/v1/opened");
   assert.equal(authorization, `Bearer ${fixtureToken}`);
   assert.deepEqual(payload, {tab_id: lastTab, pause_version: 1});
   if (openedCase === "rejected") return respond(409, {error: "stale pause"});
@@ -225,7 +225,7 @@ async function main() {
     if (openedCase === "duplicate") listeners.completed({tabId: sourceTab, frameId: 0, url: signIn});
     await waitFor(() => requests.length >= 2);
     assert.deepEqual(requests[1], {
-      path: "/fastbot-handoff/v1/opened", payload: {tab_id: sourceTab, pause_version: 1},
+      path: "/deepheart-handoff/v1/opened", payload: {tab_id: sourceTab, pause_version: 1},
     });
     if (openedCase) return checkOfflineOpened(sourceTab, signIn);
   } else {
@@ -253,7 +253,7 @@ async function main() {
     const confirmed = await message("review.html", tab, {action: "confirm"});
     if (confirmed) assert.equal(confirmed.ok, true, confirmed.error);
     assert.deepEqual(requests[2], {
-      path: "/fastbot-handoff/v1/confirm-login", payload: {tab_id: sourceTab, pause_version: 1},
+      path: "/deepheart-handoff/v1/confirm-login", payload: {tab_id: sourceTab, pause_version: 1},
     });
     return;
   }
@@ -299,7 +299,7 @@ async function main() {
   assert.equal(sessions.size, 0);
   assert.equal(requests.length, 3);
   assert.deepEqual(requests[2], {
-    path: "/fastbot-handoff/v1/confirm",
+    path: "/deepheart-handoff/v1/confirm",
     payload: {tab_id: sourceTab, pause_version: 1, text},
   });
   assert.ok((await message("review.html", previewTab, {action: "confirm"})).error);

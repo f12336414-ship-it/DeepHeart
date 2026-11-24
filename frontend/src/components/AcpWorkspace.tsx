@@ -212,7 +212,7 @@ function formatProbeMessage(probe: AcpProbeResult): string {
     return `预检通过：已定位可执行文件 ${probe.executable}`;
   }
   if (probe.reason_code === "auth_required") {
-    return "尚未完成官方 ACP 授权：请点击「立即授权并自动注册给全部 Bot」，授权后 FastBot 会自动签发凭证并绑定全团队 Bot。";
+    return "尚未完成官方 ACP 授权：请点击「立即授权并自动注册给全部 Bot」，授权后 DeepHeart 会自动签发凭证并绑定全团队 Bot。";
   }
   if (probe.reason_code === "missing_env" || probe.reason_code === "missing_executable") {
     return "旧配置需升级为官方 ACP 协议授权：请直接点击「立即授权并自动注册给全部 Bot」，系统会自动匹配本机路径并发起官方授权。";
@@ -229,7 +229,7 @@ function authSessionStatusLabel(session: AcpAuthSessionSnapshot): string {
     case "awaiting_input":
       return "等待你粘贴授权后的回调 URL 或授权码";
     case "verifying":
-      return "正在校验 ACP 会话并自动签发 FastBot 凭证...";
+      return "正在校验 ACP 会话并自动签发 DeepHeart 凭证...";
     case "completed":
       return "官方授权成功，已自动签发凭证并完成绑定";
     case "failed":
@@ -379,7 +379,7 @@ export function AcpWorkspace({ bots, initialStatus, onChanged, onError }: AcpWor
       setActiveSession(null);
       setCallbackInput("");
       setInspectResult(null);
-      const credLabel = session.grant?.credential_id ? `凭证 ${session.grant.credential_id}` : "FastBot 凭证";
+      const credLabel = session.grant?.credential_id ? `凭证 ${session.grant.credential_id}` : "DeepHeart 凭证";
       const scopeText =
         session.bind_scope === "all"
           ? "全团队所有 Bot 现已自动绑定并启用"
@@ -905,7 +905,7 @@ export function AcpWorkspace({ bots, initialStatus, onChanged, onError }: AcpWor
             <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
               {globalActiveId
                 ? `Analyst、Coder、Reviewer 及后续新建 Bot 默认共用 @${globalActiveId} 的已授权凭证；也可随时在下框独立切换。`
-                : "完成官方 ACP 授权后，FastBot 会自动生成凭证并注册给全部 Bot 使用（无需任何 API Key）。"}
+                : "完成官方 ACP 授权后，DeepHeart 会自动生成凭证并注册给全部 Bot 使用（无需任何 API Key）。"}
             </div>
           </div>
 
@@ -1378,7 +1378,7 @@ export function AcpWorkspace({ bots, initialStatus, onChanged, onError }: AcpWor
                       color: "var(--ok-fg)",
                     }}
                   >
-                    已检测到本机有效登录态，可立即生成 FastBot 授权凭证并绑定给所有 Bot 使用。
+                    已检测到本机有效登录态，可立即生成 DeepHeart 授权凭证并绑定给所有 Bot 使用。
                   </div>
 
                   {renderBindScopePicker("第 2 步 · 凭证生效范围")}

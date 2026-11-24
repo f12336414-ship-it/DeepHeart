@@ -1,0 +1,80 @@
+"""Shared L3 helpers reused across coding and assistant ACP adapters."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from deepheart.memory.memory_mcp import write_grant_file
+from deepheart.runtime.acp import AcpBlockedError, AcpMcpServer
+
+if TYPE_CHECKING:
+    from deepheart.memory.memory import MemoryPrincipal, MemoryStore
+
+
+def read_rules_text(rules: Path | None) -> str | None:
+    """Safely read a regular verified rules file without following symlinks."""
+    if rules is None:
+        return None
+    if rules.is_symlink() or not rules.is_file():
+        raise AcpBlockedError("Verified ACP rules must be a regular file")
+    try:
+        return rules.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise AcpBlockedError(f"Could not read verified ACP rules file: {exc}") from exc
+
+
+def extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Parse a raw or single-fenced JSON object returned by an ACP agent."""
+    candidate = raw_text.strip()
+    if candidate.startswith("```"):
+        lines = candidate.splitlines()
+        if len(lines) >= 3 and lines[0].startswith("```") and lines[-1].strip() == "```":
+            candidate = "\n".join(lines[1:-1]).strip()
+    parsed = json.loads(candidate)
+    if not isinstance(parsed, dict):
+        raise ValueError("ACP output JSON must be an object")
+    return parsed
+
+
+@contextmanager
+def memory_mcp_servers(
+    memory: tuple[MemoryStore, MemoryPrincipal] | None,
+    *,
+    state_dir: Path | None,
+    timeout: float,
+) -> Iterator[tuple[AcpMcpServer, ...]]:
+    """Provision a temporary scoped ``deepheart_memory`` MCP stdio grant for one turn."""
+    if memory is None:
+        yield ()
+        return
+    store, principal = memory
+    grant_dir_parent = state_dir if state_dir is not None and state_dir.is_dir() else None
+    with tempfile.TemporaryDirectory(prefix="deepheart-acp-mem-", dir=grant_dir_parent) as dirname:
+        grant_root = Path(dirname)
+        grant_root.chmod(0o700)
+        grant_path = grant_root / "memory.grant"
+        write_grant_file(store, principal, grant_path, lifetime_seconds=timeout + 10.0)
+        token = grant_path.read_text(encoding="ascii").strip()
+        try:
+            server = AcpMcpServer(
+                name="deepheart_memory",
+                command=sys_executable(),
+                args=("-I", "-m", "deepheart.memory.memory_mcp", "--db", str(store.path), "--grant-file", str(grant_path)),
+            )
+            yield (server,)
+        finally:
+            try:
+                store.revoke_grant(token)
+            finally:
+                grant_path.unlink(missing_ok=True)
+
+
+def sys_executable() -> str:
+    import sys
+
+    return sys.executable

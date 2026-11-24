@@ -5,12 +5,12 @@ from uuid import uuid4
 
 import pytest
 
-from fastbot.capabilities.browser.browser import AuthorizedOrigin, BrowserService
-from fastbot.entrypoints.channels import LocalChannels
-from fastbot.entrypoints.cli import main
-from fastbot.runtime.sandbox import LinuxSandbox, SandboxLimits
-from fastbot.scheduling.scheduler import TaskConflict
-from fastbot.workflows.worker import CodingWorker
+from deepheart.capabilities.browser.browser import AuthorizedOrigin, BrowserService
+from deepheart.entrypoints.channels import LocalChannels
+from deepheart.entrypoints.cli import main
+from deepheart.runtime.sandbox import LinuxSandbox, SandboxLimits
+from deepheart.scheduling.scheduler import TaskConflict
+from deepheart.workflows.worker import CodingWorker
 from test_browser import _http, _native_tools
 
 _BODY = "private-verification-body-fixture"
@@ -62,9 +62,9 @@ def test_legacy_authentication_pause_is_redacted_and_never_resubmitted(tmp_path,
 
 def test_native_authentication_redirect_pauses_cli_and_queue_without_persisting_page(tmp_path, monkeypatch, capsys):
     bwrap, driver, chromium = _native_tools()
-    monkeypatch.setenv("FASTBOT_BWRAP_BIN", str(bwrap))
-    monkeypatch.setenv("FASTBOT_PLAYWRIGHT_DIR", str(driver))
-    monkeypatch.setenv("FASTBOT_CHROMIUM_BIN", str(chromium))
+    monkeypatch.setenv("DEEPHEART_BWRAP_BIN", str(bwrap))
+    monkeypatch.setenv("DEEPHEART_PLAYWRIGHT_DIR", str(driver))
+    monkeypatch.setenv("DEEPHEART_CHROMIUM_BIN", str(chromium))
     state = tmp_path / "state"
     flags = ["--state-dir", str(state)]
     visits, external = [], []
@@ -152,10 +152,10 @@ def test_native_authentication_redirect_pauses_cli_and_queue_without_persisting_
 def test_events_redact_all_on_auth_and_gc_and_cancel_cleanup_handoff(tmp_path):
     from uuid import uuid4
 
-    from fastbot.capabilities.browser.browser import BrowserService, _json, collect_browser_runtime
-    from fastbot.entrypoints.channels import LocalChannels
-    from fastbot.runtime.sandbox import LinuxSandbox
-    from fastbot.runtime.state import private_state_directory
+    from deepheart.capabilities.browser.browser import BrowserService, _json, collect_browser_runtime
+    from deepheart.entrypoints.channels import LocalChannels
+    from deepheart.runtime.sandbox import LinuxSandbox
+    from deepheart.runtime.state import private_state_directory
 
     state = tmp_path / "state"
     private_state_directory(state)

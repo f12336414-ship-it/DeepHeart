@@ -7,14 +7,24 @@ type TaskMode = "readonly" | "coding" | "browser";
 
 interface TaskComposerProps {
   health: HealthInfo | null;
+  defaultBotId?: string;
   recipient?: Pick<BotSummary, "bot_id" | "name" | "direct_task_mode"> | null;
   onSubmitted: (taskId: string) => Promise<void>;
+  onConversation?: (id: string | null) => void;
+  focused?: boolean;
   onError: (msg: string) => void;
 }
 
-export function TaskComposer({ health, recipient, onSubmitted, onError }: TaskComposerProps) {
+export function TaskComposer({ health, recipient, defaultBotId = "analyst", onSubmitted, onError, onConversation, focused }: TaskComposerProps) {
+  const storageKey = "deepheart.dialog." + (recipient ? "bot." + recipient.bot_id : "team");
+  function conversation(fresh = false) {
+    const id = (!fresh && sessionStorage.getItem(storageKey)) || crypto.randomUUID();
+    sessionStorage.setItem(storageKey, id);
+    return id;
+  }
   const [teamMode, setMode] = useState<TaskMode>("readonly");
   const mode = recipient?.direct_task_mode ?? teamMode;
+  const modelRole = mode === "readonly" ? recipient?.bot_id ?? defaultBotId : "analyst";
   const [expanded, setExpanded] = useState(mode === "coding");
   const [request, setRequest] = useState("");
   const [taskId, setTaskId] = useState("");
@@ -60,7 +70,7 @@ export function TaskComposer({ health, recipient, onSubmitted, onError }: TaskCo
     const overrides: Record<string, string> = {};
     if (mode === "coding" && coderModel) overrides.coder = coderModel;
     if (mode === "coding" && reviewerModel) overrides.reviewer = reviewerModel;
-    if (mode !== "coding" && analystModel) overrides[recipient?.bot_id ?? "analyst"] = analystModel;
+    if (mode !== "coding" && analystModel) overrides[modelRole] = analystModel;
     const modelOverrides = Object.keys(overrides).length > 0 ? overrides : undefined;
 
     setSubmitting(true);
@@ -71,8 +81,10 @@ export function TaskComposer({ health, recipient, onSubmitted, onError }: TaskCo
           .split(/\r?\n/)
           .map((line) => line.trim())
           .filter(Boolean);
+        const id = conversation();
         const created = await api.submitReadonly({
           request: request.trim(),
+          conversation_id: id,
           bot_id: recipient?.bot_id,
           inputs,
           documents: documentsPath.trim() || null,
@@ -82,6 +94,7 @@ export function TaskComposer({ health, recipient, onSubmitted, onError }: TaskCo
           priority,
           model_overrides: modelOverrides,
         }, true);
+        onConversation?.(id);
         createdTaskId = created.task_id;
       } else if (mode === "coding") {
         if (!repo.trim() || !testCmd.trim()) {
@@ -124,6 +137,7 @@ export function TaskComposer({ health, recipient, onSubmitted, onError }: TaskCo
       }
       setRequest("");
       setTaskId("");
+      if (mode !== "readonly") onConversation?.(null);
       await onSubmitted(createdTaskId);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
@@ -161,6 +175,9 @@ export function TaskComposer({ health, recipient, onSubmitted, onError }: TaskCo
               网页研究
             </button>
           </div>}
+          {mode === "readonly" && <button type="button" className="btn" disabled={submitting}
+            onClick={() => { setRequest(""); setTaskId(""); onConversation?.(conversation(true)); }}>新对话</button>}
+          {focused && <button type="button" className="btn" onClick={() => onConversation?.(null)}>查看任务流</button>}
           <button type="button" className="btn" onClick={() => setExpanded((v) => !v)}>
             {expanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronUp size={14} aria-hidden="true" />}
             {expanded ? "收起参数" : "授权与高级参数"}
@@ -449,7 +466,7 @@ export function TaskComposer({ health, recipient, onSubmitted, onError }: TaskCo
                 ) : (
                   <div className="field">
                     <label className="field-label" htmlFor="cmp-analyst-model">
-                      {recipient?.name ?? "analyst"} 模型覆盖
+                      {recipient?.name ?? modelRole} 模型覆盖
                     </label>
                     <select
                       id="cmp-analyst-model"
@@ -482,7 +499,7 @@ export function TaskComposer({ health, recipient, onSubmitted, onError }: TaskCo
                 ? "输入编码需求，由 coder -> reviewer 接力实现并验收 (Ctrl+Enter 提交)..."
                 : mode === "browser"
                   ? "输入网页研究指令与需要核查的问题 (Ctrl+Enter 提交)..."
-                  : "向 FastBot 团队下达任务（Ctrl+Enter 提交）"
+                  : `发给默认 Bot @${defaultBotId}（Ctrl+Enter 提交）`
             }
             value={request}
             onChange={(e) => setRequest(e.target.value)}

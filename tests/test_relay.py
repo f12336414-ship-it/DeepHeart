@@ -8,14 +8,14 @@ from threading import Event
 
 import pytest
 
-from fastbot.capabilities.coding.runner import CodeResult, ReviewResult, TestResult as RunTestResult, ToolBlockedError, ToolExecutionError
-from fastbot.entrypoints.cli import _run_worker, main
-from fastbot.runtime import workspace as workspace_module
-from fastbot.runtime.errors import RelayError
-from fastbot.runtime.state import task_lock
-from fastbot.scheduling.scheduler import TaskConflict, queue_for
-from fastbot.workflows.engine import RelayEngine
-from fastbot.workflows.worker import CodingWorker, submit_coding_task
+from deepheart.capabilities.coding.runner import CodeResult, ReviewResult, TestResult as RunTestResult, ToolBlockedError, ToolExecutionError
+from deepheart.entrypoints.cli import _run_worker, main
+from deepheart.runtime import workspace as workspace_module
+from deepheart.runtime.errors import RelayError
+from deepheart.runtime.state import task_lock
+from deepheart.scheduling.scheduler import TaskConflict, queue_for
+from deepheart.workflows.engine import RelayEngine
+from deepheart.workflows.worker import CodingWorker, submit_coding_task
 
 from test_workspace import git, repo
 
@@ -180,7 +180,7 @@ def test_known_prelaunch_failure_can_retry_without_repeating_completed_code(tmp_
 def test_cli_approved_patch_is_exported_without_running_tools(tmp_path, repo, capsys):
     from unittest.mock import patch
 
-    from fastbot.runtime.storage.store import ArtifactStore
+    from deepheart.runtime.storage.store import ArtifactStore
 
     state = tmp_path / "state"
     runner = FixtureRunner()
@@ -198,7 +198,7 @@ def test_cli_approved_patch_is_exported_without_running_tools(tmp_path, repo, ca
     assert status["status"] == "succeeded"
     artifacts = ArtifactStore(state / "relay.sqlite")
     # This fixture is already expired when the CLI starts collection.
-    with patch("fastbot.runtime.storage.store.time") as store_clock:
+    with patch("deepheart.runtime.storage.store.time") as store_clock:
         store_clock.time.return_value = 0
         orphan = artifacts.put("cli", "unused.txt", "unreferenced bytes")
     assert main([*common, "bot", "gc", "--retention", "0"]) == 0
@@ -214,9 +214,9 @@ def test_cli_approved_patch_is_exported_without_running_tools(tmp_path, repo, ca
 
 
 def test_finalized_relay_schedules_p3_reflection_and_reflection_failure_cannot_change_delivery(tmp_path, repo, monkeypatch):
-    from fastbot.bots.lifecycle.performance import PerformanceStore
-    from fastbot.scheduling.scheduler import queue_for
-    from fastbot.workflows.worker import CodingWorker
+    from deepheart.bots.lifecycle.performance import PerformanceStore
+    from deepheart.scheduling.scheduler import queue_for
+    from deepheart.workflows.worker import CodingWorker
 
     state = tmp_path / "state"
     runner = FixtureRunner()
@@ -245,7 +245,7 @@ def test_finalized_relay_schedules_p3_reflection_and_reflection_failure_cannot_c
 
 
 def test_reflection_sweep_closes_crash_after_queue_delivery(tmp_path, repo, monkeypatch):
-    from fastbot.workflows import worker as worker_module
+    from deepheart.workflows import worker as worker_module
 
     state = tmp_path / "state"
     queue = worker_module.queue_for(state)
@@ -274,9 +274,9 @@ def test_authorized_p3_replays_once_with_bounded_usage_after_worker_recovery(tmp
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
-    from fastbot.runtime.models.model_router import ModelRouter
-    from fastbot.bots.lifecycle.optimization import OptimizationStore
-    from fastbot.bots.lifecycle.performance import PerformanceSample, PerformanceStore
+    from deepheart.runtime.models.model_router import ModelRouter
+    from deepheart.bots.lifecycle.optimization import OptimizationStore
+    from deepheart.bots.lifecycle.performance import PerformanceSample, PerformanceStore
 
     state = tmp_path / "state"
     report = RelayEngine(state, FixtureRunner).start(repo, "Set the answer", _TEST, task_id="source")
@@ -294,8 +294,8 @@ def test_authorized_p3_replays_once_with_bounded_usage_after_worker_recovery(tmp
         "id": "qa", "name": "qa", "provider": "fixture", "protocol": "internal", "tier": "fast", "capabilities": [],
         "context_tokens": 100, "max_output_tokens": 20, "input_per_million": "1", "output_per_million": "1",
     }]}), encoding="utf-8")
-    monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(prices))
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "fixture-key")
+    monkeypatch.setenv("DEEPHEART_MODEL_ROUTER_CONFIG", str(prices))
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "fixture-key")
     requests = []
 
     class Provider(BaseHTTPRequestHandler):
@@ -331,7 +331,7 @@ def test_authorized_p3_replays_once_with_bounded_usage_after_worker_recovery(tmp
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         thread = Thread(target=server.serve_forever)
         thread.start()
-        monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+        monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
         try:
             with monkeypatch.context() as patch:
                 patch.setattr(OptimizationStore, "evaluate", drop_release_before_ack)
@@ -349,9 +349,9 @@ def test_authorized_p3_replays_once_with_bounded_usage_after_worker_recovery(tmp
 
 
 def test_live_relay_pins_qualified_canary_version_only_in_its_project(tmp_path, repo):
-    from fastbot.memory.memory import MemoryStore
-    from fastbot.bots.lifecycle.optimization import OptimizationStore, ReplayCase
-    from fastbot.bots.lifecycle.performance import PerformanceSample, PerformanceStore
+    from deepheart.memory.memory import MemoryStore
+    from deepheart.bots.lifecycle.optimization import OptimizationStore, ReplayCase
+    from deepheart.bots.lifecycle.performance import PerformanceSample, PerformanceStore
 
     state = tmp_path / "state"
     engine = RelayEngine(state, FixtureRunner)
@@ -489,7 +489,7 @@ def test_queue_submission_shares_the_task_lock_with_other_processes(tmp_path, re
     state = tmp_path / "state"
     with task_lock(state, "shared"):
         submit = subprocess.run(
-            [sys.executable, "-m", "fastbot", "--state-dir", str(state), "submit",
+            [sys.executable, "-m", "deepheart", "--state-dir", str(state), "submit",
              "--repo", str(repo), "--task-id", "shared", "--request", "Set the answer", "--test", *_TEST],
             check=False, text=True, capture_output=True, timeout=20,
         )
@@ -534,10 +534,10 @@ def test_follow_up_steer_rollback_on_cancel_watchdog_and_cli_model_preflight(tmp
     import sqlite3
     from types import SimpleNamespace
 
-    from fastbot.entrypoints import cli as cli_mod
-    from fastbot.runtime.errors import RelayCancelled
-    from fastbot.runtime.storage.store import EffectStore
-    from fastbot.scheduling.scheduler import TaskControl, TaskQueue
+    from deepheart.entrypoints import cli as cli_mod
+    from deepheart.runtime.errors import RelayCancelled
+    from deepheart.runtime.storage.store import EffectStore
+    from deepheart.scheduling.scheduler import TaskControl, TaskQueue
 
     # 1. Steer after review approval during follow_up re-routes to coder and hides approved_tree/patch.
     state = tmp_path / "steer_state"
@@ -632,7 +632,7 @@ def test_follow_up_steer_rollback_on_cancel_watchdog_and_cli_model_preflight(tmp
                     "priority": 1, "input_per_million": "1", "output_per_million": "1",
                     "context_tokens": 8192, "max_output_tokens": 512, "capabilities": ["tools"]}],
     }), encoding="utf-8")
-    monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(cfg))
+    monkeypatch.setenv("DEEPHEART_MODEL_ROUTER_CONFIG", str(cfg))
     monkeypatch.setattr(cli_mod, "resolve_request", lambda *_a, **_kw: pytest.fail("resolve_request should not run"))
     assert main(["--state-dir", str(tmp_path / "cli_state"), "request", "--repo", str(repo),
                  "--request", "Edit", "--model", "coder=nonexistent-model", "--test", *_TEST]) == 1

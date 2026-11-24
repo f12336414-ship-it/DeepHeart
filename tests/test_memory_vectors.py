@@ -8,9 +8,9 @@ from tempfile import TemporaryDirectory
 import pytest
 from langchain_core.embeddings import Embeddings
 
-from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-from fastbot.memory.memory_mcp import memory_stdio_socket
-from fastbot.memory.memory_vectors import MemoryVectorIndex
+from deepheart.memory.memory import MemoryPrincipal, MemoryStore
+from deepheart.memory.memory_mcp import memory_stdio_socket
+from deepheart.memory.memory_vectors import MemoryVectorIndex
 
 
 class _Synonyms(Embeddings):
@@ -111,9 +111,9 @@ def test_visible_literal_candidate_precedes_unrelated_semantic_results(tmp_path)
 
 
 def test_local_embedding_settings_reject_a_remote_service(tmp_path, monkeypatch):
-    monkeypatch.setenv("FASTBOT_MEMORY_EMBEDDING_URL", "https://embeddings.example.com/v1")
-    monkeypatch.setenv("FASTBOT_MEMORY_EMBEDDING_MODEL", "do-not-connect")
-    monkeypatch.setenv("FASTBOT_MEMORY_EMBEDDING_DIMS", "3")
+    monkeypatch.setenv("DEEPHEART_MEMORY_EMBEDDING_URL", "https://embeddings.example.com/v1")
+    monkeypatch.setenv("DEEPHEART_MEMORY_EMBEDDING_MODEL", "do-not-connect")
+    monkeypatch.setenv("DEEPHEART_MEMORY_EMBEDDING_DIMS", "3")
     with pytest.raises(ValueError, match="loopback"):
         MemoryVectorIndex.from_environment(tmp_path / "memory.sqlite")
 
@@ -121,17 +121,17 @@ def test_local_embedding_settings_reject_a_remote_service(tmp_path, monkeypatch)
 @pytest.mark.skipif(os.name != "posix", reason="the scoped MCP Unix socket uses POSIX")
 def test_live_local_embedding_model_can_search_through_mcp(tmp_path, monkeypatch):
     for name in ("URL", "MODEL", "DIMS"):
-        value = os.getenv(f"FASTBOT_TEST_MEMORY_EMBEDDING_{name}")
+        value = os.getenv(f"DEEPHEART_TEST_MEMORY_EMBEDDING_{name}")
         if not value:
             pytest.skip("configure the test's local offline embedding API")
-        monkeypatch.setenv(f"FASTBOT_MEMORY_EMBEDDING_{name}", value)
+        monkeypatch.setenv(f"DEEPHEART_MEMORY_EMBEDDING_{name}", value)
     store = MemoryStore(tmp_path / "memory.sqlite")
     rule = _rule(store, "transportation", "The automobile is parked inside a covered garage.", space="local")
     _rule(store, "decor", "Paint the staircase forest green.", space="local")
     _rule(store, "outside", "Where is the vehicle stored? In an unauthorized lot.", space="other")
     principal = MemoryPrincipal("fixture", "analyst", "local")
 
-    with TemporaryDirectory(prefix="fastbot-embed-test-") as directory:
+    with TemporaryDirectory(prefix="deepheart-embed-test-") as directory:
         with memory_stdio_socket(store, principal, Path(directory), timeout=20) as address:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client, client.makefile("rb") as response:
                 client.settimeout(20)

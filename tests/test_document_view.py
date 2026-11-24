@@ -11,13 +11,13 @@ from threading import Event, Timer
 
 import pytest
 
-from fastbot.capabilities.browser.desktop_view import DesktopDisplay
-from fastbot.capabilities.documents import document_view, document_viewer
-from fastbot.entrypoints.channels import LocalChannels
-from fastbot.runtime.sandbox import LinuxSandbox
-from fastbot.runtime.state import relay_thread, task_lock
-from fastbot.workflows.runtime_gc import collect_runtime
-from fastbot.workflows.runtime_stores import SQLiteRuntimeStores
+from deepheart.capabilities.browser.desktop_view import DesktopDisplay
+from deepheart.capabilities.documents import document_view, document_viewer
+from deepheart.entrypoints.channels import LocalChannels
+from deepheart.runtime.sandbox import LinuxSandbox
+from deepheart.runtime.state import relay_thread, task_lock
+from deepheart.workflows.runtime_gc import collect_runtime
+from deepheart.workflows.runtime_stores import SQLiteRuntimeStores
 from test_documents import _pdf_fixture
 
 
@@ -53,7 +53,7 @@ def test_abrupt_view_exit_reclaims_only_expired_abandoned_storage(tmp_path):
 import os
 import sys
 from pathlib import Path
-from fastbot.capabilities.documents.document_view import _view_storage
+from deepheart.capabilities.documents.document_view import _view_storage
 with _view_storage(Path(sys.argv[1]), 'ordinary-pdf', float(sys.argv[3])) as view:
     (view / 'source.pdf').write_bytes(Path(sys.argv[2]).read_bytes())
     (view / 'page-1.png').write_bytes(b'Synthetic rendered page')
@@ -187,14 +187,14 @@ def test_pdf_partial_cleanup_keeps_the_lease_for_gc_retry(tmp_path, monkeypatch)
 
 
 def _native_pdf(monkeypatch):
-    bwrap = os.getenv("FASTBOT_TEST_BWRAP_BIN") or shutil.which("bwrap")
-    converter = os.getenv("FASTBOT_TEST_PDFTOPPM_BIN") or shutil.which("pdftoppm")
+    bwrap = os.getenv("DEEPHEART_TEST_BWRAP_BIN") or shutil.which("bwrap")
+    converter = os.getenv("DEEPHEART_TEST_PDFTOPPM_BIN") or shutil.which("pdftoppm")
     if sys.platform != "linux" or os.getuid() == 0 or not bwrap or not converter or not Path("/usr/bin/systemctl").is_file():
         pytest.skip("requires native Linux sandbox and Poppler pdftoppm")
-    monkeypatch.setenv("FASTBOT_BWRAP_BIN", bwrap)
-    monkeypatch.setenv("FASTBOT_PDFTOPPM_BIN", converter)
-    if libraries := os.getenv("FASTBOT_TEST_POPPLER_LIBDIR"):
-        monkeypatch.setenv("FASTBOT_POPPLER_LIBDIR", libraries)
+    monkeypatch.setenv("DEEPHEART_BWRAP_BIN", bwrap)
+    monkeypatch.setenv("DEEPHEART_PDFTOPPM_BIN", converter)
+    if libraries := os.getenv("DEEPHEART_TEST_POPPLER_LIBDIR"):
+        monkeypatch.setenv("DEEPHEART_POPPLER_LIBDIR", libraries)
     return LinuxSandbox(bwrap=Path(bwrap))
 
 
@@ -210,12 +210,12 @@ def test_real_poppler_renders_only_the_selected_page(tmp_path, monkeypatch):
 
 def _native_desktop(monkeypatch):
     sandbox = _native_pdf(monkeypatch)
-    if not os.getenv("FASTBOT_QA_PARENT_DISPLAY_SOCKET"):
+    if not os.getenv("DEEPHEART_QA_PARENT_DISPLAY_SOCKET"):
         pytest.skip("requires the private synthetic parent display")
     for name in ("XEPHYR_BIN", "XKBCOMP_BIN", "XEPHYR_LIBRARY_DIR", "TK_RUNTIME_DIR", "TK_LIBRARY_DIR"):
-        if value := os.getenv(f"FASTBOT_TEST_{name}"):
-            monkeypatch.setenv(f"FASTBOT_{name}", value)
-    monkeypatch.setenv("FASTBOT_PARENT_X11_SOCKET", os.environ["FASTBOT_QA_PARENT_DISPLAY_SOCKET"])
+        if value := os.getenv(f"DEEPHEART_TEST_{name}"):
+            monkeypatch.setenv(f"DEEPHEART_{name}", value)
+    monkeypatch.setenv("DEEPHEART_PARENT_X11_SOCKET", os.environ["DEEPHEART_QA_PARENT_DISPLAY_SOCKET"])
     return sandbox
 
 
@@ -238,7 +238,7 @@ assert not Path('/inputs/source.pdf').exists()
 assert not Path({str(controller)!r}).exists()
 assert len(list(Path('/tmp/.X11-unix').iterdir())) == 1
 assert 'WAYLAND_DISPLAY' not in os.environ
-if runtime := os.getenv('FASTBOT_TK_PYTHON'):
+if runtime := os.getenv('DEEPHEART_TK_PYTHON'):
     sys.path[:0] = [runtime, runtime + '/lib-dynload']
 import tkinter as tk
 from tkinter import ttk
@@ -259,16 +259,16 @@ button['Zoom in'].invoke()
 assert canvas.bbox('all')[2] > before
 button['Previous page'].invoke()
 assert 'Page 1' in label['text']
-button['Return to FastBot'].invoke()
+button['Return to DeepHeart'].invoke()
 """
     desktop = DesktopDisplay.from_environment(sandbox)
     with desktop.open("synthetic-pdf", time.time() + 15) as display:
-        libraries = os.getenv("FASTBOT_TK_LIBRARY_DIR")
-        mounts = replace(display.mounts, tk_runtime=Path(os.getenv("FASTBOT_TK_RUNTIME_DIR", "/usr")),
+        libraries = os.getenv("DEEPHEART_TK_LIBRARY_DIR")
+        mounts = replace(display.mounts, tk_runtime=Path(os.getenv("DEEPHEART_TK_RUNTIME_DIR", "/usr")),
                          tk_libraries=Path(libraries) if libraries else None)
         result = sandbox.run(["/usr/bin/python3", "-I", "-S", "-c", command], workspace, inputs=pages,
                              display=mounts, timeout=10)
-        assert result.returncode == 0 and "fastbot-document-view:returned" in result.output, result.output
+        assert result.returncode == 0 and "deepheart-document-view:returned" in result.output, result.output
     assert display.closed.is_set() and not display.socket.exists()
 
 

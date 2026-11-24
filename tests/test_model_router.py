@@ -14,11 +14,11 @@ import pytest
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 
-from fastbot.capabilities.assistant.assistance import choose_role
-from fastbot.runtime.models.client import configured_model
-from fastbot.runtime.models.gateway import _Endpoint, _MODEL_PATH, _model_capability
-from fastbot.runtime.models.model_router import BudgetLimit, BudgetStore, ModelBill, ModelRequest, ModelRouter, ModelSpec, ModelUnavailable, TokenUsage
-from fastbot.runtime.models.model_usage import ModelUsageObserver
+from deepheart.capabilities.assistant.assistance import choose_role
+from deepheart.runtime.models.client import configured_model
+from deepheart.runtime.models.gateway import _Endpoint, _MODEL_PATH, _model_capability
+from deepheart.runtime.models.model_router import BudgetLimit, BudgetStore, ModelBill, ModelRequest, ModelRouter, ModelSpec, ModelUnavailable, TokenUsage
+from deepheart.runtime.models.model_usage import ModelUsageObserver
 
 
 def spec(id, *, tier="workhorse", provider="a", protocol="codex", capabilities=("tools", "structured"), priority=1, rate="1"):
@@ -145,8 +145,8 @@ def test_stream_usage_observation_is_provider_specific(protocol, wire, expected)
 
 
 def test_langchain_model_cannot_dispatch_when_concurrent_reservation_fills_budget(tmp_path, monkeypatch):
-    monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", "https://test.invalid/v1")
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "test-only")
+    monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", "https://test.invalid/v1")
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "test-only")
     monkeypatch.setenv("ALL_PROXY", "socks5://unapproved.invalid:1080")
     budget = BudgetStore(tmp_path / "budget.sqlite", daily=".00012")
     model_spec = spec("metered", protocol="internal")
@@ -202,8 +202,8 @@ def test_native_structured_intake_fallback_handles_only_provider_rate_limit(tmp_
     with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
-        monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
-        monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "test-only")
+        monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+        monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "test-only")
         try:
             model = configured_model(router=router, routing=routing)
             assert choose_role("question", allowed=frozenset({"analyst"}), model=model, routing=routing, router=router).role == "analyst"
@@ -241,7 +241,7 @@ def test_gateway_releases_pre_admission_429_but_holds_interrupted_stream(tmp_pat
 
     class UnixClient(http.client.HTTPConnection):
         def __init__(self, address):
-            super().__init__("fastbot", timeout=3)
+            super().__init__("deepheart", timeout=3)
             self.address = address
 
         def connect(self):
@@ -249,7 +249,7 @@ def test_gateway_releases_pre_admission_429_but_holds_interrupted_stream(tmp_pat
             self.sock.settimeout(self.timeout)
             self.sock.connect(str(self.address))
 
-    monkeypatch.setenv("FASTBOT_MODEL_STREAM_IDLE_TIMEOUT", "0.1")
+    monkeypatch.setenv("DEEPHEART_MODEL_STREAM_IDLE_TIMEOUT", "0.1")
     primary = spec("quota-bound")
     fallback = spec("available", priority=2)
     budget = BudgetStore(tmp_path / "budget.sqlite", daily=".00012")
@@ -290,7 +290,7 @@ def test_gateway_releases_pre_admission_429_but_holds_interrupted_stream(tmp_pat
 
 
 def test_budget_reopen_count_tokens_zero_cost_and_p3_fast_tier_filter(tmp_path):
-    from fastbot.runtime.models.model_router import (
+    from deepheart.runtime.models.model_router import (
         BudgetStore,
         ModelRequest,
         ModelRouter,

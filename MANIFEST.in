@@ -1,6 +1,6 @@
-include src/fastbot/capabilities/browser/browser_worker.cjs
-include src/fastbot/capabilities/browser/attended_chat.cjs
-include src/fastbot/capabilities/browser/csdn_search.cjs
-recursive-include src/fastbot/capabilities/browser/attended_extension *.json *.js *.html *.css
+include src/deepheart/capabilities/browser/browser_worker.cjs
+include src/deepheart/capabilities/browser/attended_chat.cjs
+include src/deepheart/capabilities/browser/csdn_search.cjs
+recursive-include src/deepheart/capabilities/browser/attended_extension *.json *.js *.html *.css
 include tests/attended_extension_fixture.cjs
 include tests/attended_playwright_fixture.cjs

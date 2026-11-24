@@ -9,11 +9,11 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from fastbot.capabilities.notifications import mail, qq
-from fastbot.entrypoints.notify_pair import bind
-from fastbot.scheduling.notification_queue import NotificationQueue
-from fastbot.scheduling.notifications import MAX_WAIT, Notifications
-from fastbot.workflows import notifications as workflow
+from deepheart.capabilities.notifications import mail, qq
+from deepheart.entrypoints.notify_pair import bind
+from deepheart.scheduling.notification_queue import NotificationQueue
+from deepheart.scheduling.notifications import MAX_WAIT, Notifications
+from deepheart.workflows import notifications as workflow
 
 
 def subscribe(root, recipient="mine", cursor=(10, 20)):
@@ -61,8 +61,8 @@ def test_binding_requires_recipient_from_provider(tmp_path):
 def test_notification_units_preserve_shared_private_state():
     directory = Path(__file__).resolve().parents[1] / "deploy" / "systemd"
     for name in ("scan", "worker"):
-        unit = (directory / f"fastbot-notification-{name}.service").read_text()
-        assert "StateDirectory=fastbot\n" in unit
+        unit = (directory / f"deepheart-notification-{name}.service").read_text()
+        assert "StateDirectory=deepheart\n" in unit
         assert "StateDirectoryMode=0700\n" in unit
 
 
@@ -131,7 +131,7 @@ def test_qq_proactive_receipt_and_retry(monkeypatch, mode, expected):
     assert json.loads(calls[0].content) == {"msg_type": 0, "content": "new message"}
 
 
-@pytest.mark.skipif(not os.environ.get("FASTBOT_TEST_NOTIFY_REDIS"), reason="requires designated real Redis 8")
+@pytest.mark.skipif(not os.environ.get("DEEPHEART_TEST_NOTIFY_REDIS"), reason="requires designated real Redis 8")
 def test_real_redis_pop_and_absolute_expiry(tmp_path):
     q = NotificationQueue.configured(tmp_path)
     store = Notifications(tmp_path)

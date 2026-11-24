@@ -1,0 +1,18 @@
+[Unit]
+Description=DeepHeart worker for the %i pool
+
+[Service]
+Type=simple
+WorkingDirectory=%h/deepheart
+EnvironmentFile=%E/deepheart/controller.env
+StateDirectory=deepheart
+StateDirectoryMode=0700
+UMask=0077
+ExecCondition=%h/deepheart/.venv/bin/deepheart preflight
+ExecStart=%h/deepheart/.venv/bin/deepheart --state-dir ${STATE_DIRECTORY} worker --pool %i
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=90s
+
+[Install]
+WantedBy=default.target

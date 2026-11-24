@@ -8,18 +8,74 @@ from unittest.mock import patch
 import pytest
 from starlette.testclient import TestClient
 
-from fastbot.bots.registry import BotRegistry
-from fastbot.entrypoints import cli
-from fastbot.entrypoints.web.app import create_app
-from fastbot.memory.memory import MemoryPrincipal, MemoryStore
-from fastbot.runtime.risk_policy import publication_approval
-from fastbot.workflows.worker import CodingWorker, submit_publication_approval
+from deepheart.bots.registry import BotRegistry
+from deepheart.entrypoints import cli
+from deepheart.entrypoints.web.app import create_app
+from deepheart.memory.memory import MemoryPrincipal, MemoryStore
+from deepheart.runtime.risk_policy import publication_approval
+from deepheart.workflows.worker import CodingWorker, submit_publication_approval
 from test_relay import _TEST, FixtureRunner
 from test_workspace import git, repo
 
 
+def test_web_dialogue_isolates_profiles_resets_phone_and_private_events(tmp_path):
+    from uuid import uuid4
+    from deepheart.scheduling.scheduler import queue_for
+
+    app, q = create_app(tmp_path), queue_for(tmp_path)
+    dialog = str(uuid4())
+    with TestClient(app) as a, TestClient(app) as b:
+        def submit(client, text, room=dialog):
+            response = client.post("/api/v1/tasks/dispatch", json={"conversation_id": room, "request": text})
+            assert response.status_code == 201, response.text
+            return response.json()["task_id"]
+
+        first = submit(a, "记下第一组")
+        lease = q.claim("test", pool="light")
+        assert lease.task.task_id == first
+        q.finish(lease, {"summary": "青藤", "mail_source": {"uids": [12]}})
+        assert q.web_turns(submit(a, "上次呢")) == [
+            {"user": "记下第一组", "assistant": "青藤", "bot": "analyst", "turn_id": first, "listed_mail": 1}
+        ]
+        assert not q.web_turns(submit(a, "新房间", str(uuid4())))
+        assert not q.web_turns(submit(b, "相同房间编号"))
+        phone = q.submit({"kind": "assistance", "chat_context": {"inbound": "wx"}, "request": "private"}, pool="light")
+        reflection = q.submit({"kind": "reflection", "thread": "queue:" + phone.task_id}, pool="light")
+        for hidden in (first, phone.task_id, reflection.task_id):
+            assert b.get("/api/v1/tasks/" + hidden).status_code == 404
+            assert not b.get("/api/v1/events", params={"task_id": hidden}).json()["events"]
+        assert first not in {t["task_id"] for t in b.get("/api/v1/tasks").json()}
+        assert a.get("/api/v1/tasks/" + first).status_code == 200
+
+
+def test_mobile_authorization_form_opens_only_the_referenced_task(tmp_path):
+    from test_conversations import enrolled
+    from deepheart.scheduling.scheduler import queue_for
+
+    chat, binding, _ = enrolled(tmp_path)
+    key = chat.receive("qqapp", "owner", "item", "连接邮箱")
+    chat.pin(key, {"entry_bot": "analyst", "bot": "mail"})
+    chat.submitted(key)
+    q = queue_for(tmp_path)
+    q.submit({"kind": "connection", "bot_id": "mail", "chat_context": {"inbound": key}}, task_id=key, pool="light")
+    lease = q.claim("test", pool="light")
+    q.pause(lease, {"kind": "connection_identification", "summary": "请填写账号"})
+    chat.reply(key, "请填写账号", "mail", phase="pause-1", web_form=True)
+    with chat.db.connect() as conn:
+        ticket = conn.execute("SELECT token FROM chat_web_forms").fetchone()[0]
+        assert ticket not in conn.execute("SELECT content FROM chat_replies").fetchone()[0]
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as client:
+        url = "/api/v1/tasks/" + key
+        header = {"X-DeepHeart-Form": ticket}
+        assert client.get(url).status_code == 404
+        assert client.get(url, headers=header).status_code == 200
+        assert client.post(url + "/cancel", headers=header, json={}).status_code == 404
+        chat.disable(binding)
+        assert client.get(url, headers=header).status_code == 404
+
+
 def test_health_and_origin_security(tmp_path, monkeypatch):
-    monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "super-secret-should-never-leak")
+    monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "super-secret-should-never-leak")
     state = tmp_path / "state"
     app = create_app(state)
     with TestClient(app) as client:
@@ -62,12 +118,11 @@ def test_bots_crud_avatars_versions_and_recipes(tmp_path):
                 "model_tier": "reasoning",
                 "shape": "prism",
                 "color": "violet",
-                "primary": True,
             },
         )
         assert created.status_code == 201, created.text
         created_data = created.json()
-        assert created_data["ui_profile"] == {"shape": "prism", "color": "violet", "primary": True}
+        assert created_data["ui_profile"] == {"shape": "prism", "color": "violet", "primary": False}
         assert created_data["effective_tools"] == ["review"]
 
         # Visual profile must be decoupled from relay.sqlite BotCard schema.
@@ -77,15 +132,16 @@ def test_bots_crud_avatars_versions_and_recipes(tmp_path):
         assert (state / "ui_profiles.json").is_file()
 
         roster = {b["bot_id"]: b for b in client.get("/api/v1/bots").json()}
-        assert roster["analyst"]["ui_profile"]["primary"] is False
-        assert roster["planner-ops"]["ui_profile"]["primary"] is True
+        assert roster["analyst"]["ui_profile"]["primary"] is True
+        assert roster["planner-ops"]["ui_profile"]["primary"] is False
 
         patched = client.patch(
             "/api/v1/bots/coder/profile",
-            json={"shape": "squircle", "color": "emerald", "primary": True},
+            json={"shape": "squircle", "color": "emerald"},
         )
         assert patched.status_code == 200
-        assert patched.json()["ui_profile"] == {"shape": "squircle", "color": "emerald", "primary": True}
+        assert patched.json()["ui_profile"] == {"shape": "squircle", "color": "emerald", "primary": False}
+        assert client.patch("/api/v1/bots/coder/profile", json={"primary": True}).status_code == 400
 
         proposed = client.post(
             "/api/v1/bots/planner-ops/versions",
@@ -172,7 +228,7 @@ def test_direct_readonly_dispatch_keeps_the_selected_bot_from_queue_to_delivery(
 def test_tasks_submit_control_patch_artifacts_and_approval(tmp_path, repo):
     state = tmp_path / "state"
     note = tmp_path / "note.txt"
-    note.write_bytes(b"FastBot release note\n")
+    note.write_bytes(b"DeepHeart release note\n")
     app = create_app(state)
 
     with TestClient(app) as client:
@@ -188,7 +244,7 @@ def test_tasks_submit_control_patch_artifacts_and_approval(tmp_path, repo):
 
         art = client.get(f"/api/v1/tasks/ro-ui-1/artifacts/{art_id}")
         assert art.status_code == 200
-        assert art.json()["text"] == "FastBot release note\n"
+        assert art.json()["text"] == "DeepHeart release note\n"
 
         steered = client.post("/api/v1/tasks/ro-ui-1/steer", json={"instruction": "Focus on key risks"})
         assert steered.status_code == 200
@@ -227,7 +283,7 @@ def test_tasks_submit_control_patch_artifacts_and_approval(tmp_path, repo):
         git(bare, "init", "--bare", "--template=")
         git(repo, "push", str(bare), "HEAD:refs/heads/main")
 
-        # Require approval via FASTBOT_RISK_POLICY, trigger publish -> worker pause -> approve via API.
+        # Require approval via DEEPHEART_RISK_POLICY, trigger publish -> worker pause -> approve via API.
         policy_file = tmp_path / "risk-policy.json"
         policy_file.write_text(json.dumps({
             "git_publication": {
@@ -236,7 +292,7 @@ def test_tasks_submit_control_patch_artifacts_and_approval(tmp_path, repo):
             },
         }), encoding="utf-8")
         with pytest.MonkeyPatch.context() as mp:
-            mp.setenv("FASTBOT_RISK_POLICY", str(policy_file))
+            mp.setenv("DEEPHEART_RISK_POLICY", str(policy_file))
             pub_res = client.post(
                 "/api/v1/tasks/code-ui-1/publish",
                 json={"remote": str(bare), "branch": "main"},

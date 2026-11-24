@@ -5,13 +5,13 @@ from datetime import datetime
 import pytest
 from starlette.testclient import TestClient
 
-from fastbot.capabilities import connections
-from fastbot.entrypoints.web.app import create_app
-from fastbot.workflows.worker import CodingWorker
+from deepheart.capabilities import connections
+from deepheart.entrypoints.web.app import create_app
+from deepheart.workflows.worker import CodingWorker
 
 
-from fastbot.workflows import connector_selection
-from fastbot.workflows.connector_selection import ToolCall, validate_call
+from deepheart.workflows import connector_selection
+from deepheart.workflows.connector_selection import ToolCall, validate_call
 
 
 @pytest.fixture
@@ -37,9 +37,9 @@ def test_invalid_or_invented_tool_call_is_rejected(tool, args):
 
 
 def test_request_cli_uses_connection_channel_and_replays_same_operation(tmp_path, capsys, monkeypatch):
-    from fastbot.entrypoints.cli import main
-    from fastbot.workflows.planning import RequestDecision
-    monkeypatch.setattr("fastbot.entrypoints.cli.resolve_request", lambda *a, **kw: RequestDecision(
+    from deepheart.entrypoints.cli import main
+    from deepheart.workflows.planning import RequestDecision
+    monkeypatch.setattr("deepheart.entrypoints.cli.resolve_request", lambda *a, **kw: RequestDecision(
         action="new", role="analyst", task_id=None, instruction=None, plan=None, candidate_ids=[]))
     args = ["--state-dir", str(tmp_path / "state"), "request", "--request", "接入一个QQ邮箱", "--operation-id", "mail-setup"]
     assert main(args) == 0
@@ -186,6 +186,36 @@ def test_connect_verify_and_reuse_without_exposing_credentials(tmp_path, monkeyp
         assert first_read.status_code == 200 and first_read.json()["result"]["messages"][0]["subject"] == "测试"
 
 
+@pytest.mark.parametrize("reject_after_id", [False, True])
+def test_netease_requires_client_id_before_readonly_inbox(monkeypatch, reject_after_id):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    session = Mock()
+    session.has_capability.side_effect = lambda name: name == "ID"
+
+    def examine(folder, readonly):
+        assert (folder, readonly) == ("INBOX", True)
+        if not session.id_.called or reject_after_id:
+            raise connections.IMAPClientError("EXAMINE Unsafe Login. private-server-detail")
+        return {b"UIDVALIDITY": 11}
+
+    session.select_folder.side_effect = examine
+    monkeypatch.setattr(connections, "IMAPClient", lambda *a, **k: nullcontext(session))
+    plan = connections.ConnectionPlan("163.com", "imap.163.com", "只读")
+    if reject_after_id:
+        with pytest.raises(connections.ConnectionUnavailable, match="安全策略") as failure:
+            connections.ImapConnector().verify(plan, "demo@163.com", "grant")
+        assert "private-server-detail" not in str(failure.value)
+    else:
+        account = connections.ImapConnector().verify(plan, "demo@163.com", "grant")
+        assert account.identity == "demo@163.com"
+    assert [call[0] for call in session.method_calls] == ["login", "has_capability", "id_", "select_folder"]
+    fields, = session.id_.call_args.args
+    assert fields["name"] == "DeepHeart" and fields["version"]
+    assert "demo@" not in str(fields) and "grant" not in str(fields)
+
+
 class FixtureInbox:
     def __init__(self, messages):
         self.messages = messages
@@ -209,7 +239,7 @@ class FixtureInbox:
 
 
 def test_read_inbox_handles_empty_range_limits_and_mime():
-    from fastbot.capabilities.mailbox import MailboxReadError, MailboxQuery, read_inbox
+    from deepheart.capabilities.mailbox import MailboxReadError, MailboxQuery, read_inbox
 
     inbox = FixtureInbox({})
     folder = {b"UIDVALIDITY": 8}
@@ -234,7 +264,7 @@ def test_read_inbox_handles_empty_range_limits_and_mime():
     ("contains(subject, 'special') || received == '2026-11-09'", [42, 39]),
 ])
 def test_generic_search_fetches_only_matching_bodies(where, expected):
-    from fastbot.capabilities.mailbox import MailboxQuery, read_inbox
+    from deepheart.capabilities.mailbox import MailboxQuery, read_inbox
 
     inbox = FixtureInbox({
         uid: (f"Subject: {subject}\r\nFrom: alice@example.org\r\n\r\nmessage-{uid}".encode(), day)
@@ -259,6 +289,101 @@ def test_mailbox_scope_is_independent_of_sender():
         connector.search_scope("someone@else.com", request)
     with pytest.raises(connections.ConnectionUnavailable):
         connector.search_scope("ice@example.com", request)
+
+
+def test_console_assigns_missing_specialist_and_resumes_original_request(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from deepheart.capabilities.browser import browser
+
+    actions = iter([
+        {"tool": "clarify", "arguments_json": '{"question":"想在 CSDN 做什么？"}',
+         "recipient": {"bot_id": "auto-csdn", "name": "CSDN 助手", "duty": "处理 CSDN 文章请求"}},
+        {"tool": "csdn.search_articles", "arguments_json": '{"query":"Python"}'},
+        {"tool": "csdn.search_articles", "arguments_json": '{"query":"SQLite"}',
+         "recipient": {"bot_id": "auto-csdn"}},
+    ])
+    prompts = []
+    def select(system, prompt, **kwargs):
+        prompts.append(json.loads(prompt))
+        return next(actions)
+    monkeypatch.setattr(connector_selection, "resolve_assistant_acp_adapter",
+                        lambda *args: SimpleNamespace(select_tool=select))
+    monkeypatch.setattr(browser, "search_csdn", lambda root, query, executable:
+                        {"status": "completed", "title": query + " 教程", "url": "https://blog.csdn.net/example/article/details/1"})
+    worker = CodingWorker(tmp_path, "light-test", lambda: None, pool="light")
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as ui:
+        def dispatch(text):
+            return ui.post("/api/v1/tasks/dispatch", json={"request": text}).json()["task_id"]
+        key = dispatch("我想让你帮我操作csdn")
+        paused = worker.run_once()
+        assert paused.status == "paused" and paused.pause_detail["kind"] == "clarification"
+        assert paused.payload["bot_id"] == "auto-csdn"
+        bot = ui.get("/api/v1/bots/auto-csdn").json()
+        assert bot["name"] == "CSDN 助手" and not bot["permissions"]
+        url = f"/api/v1/tasks/{key}/resume"
+        version = {"pause_version": paused.pause_version}
+        assert ui.post(url, json=version).status_code == 409
+        answer = {**version, "clarification": "搜 Python 的文章"}
+        assert ui.post(url, json=answer).status_code == 200
+        assert ui.post(url, json=answer).status_code == 200
+        done = worker.run_once()
+        assert done.task_id == key and done.result["title"] == "Python 教程"
+        assert "搜 Python 的文章" in prompts[1]["request"]
+        dispatch("去 CSDN 找 SQLite 的文章")
+        assert worker.run_once().payload["bot_id"] == "auto-csdn"
+        assert any(b["bot_id"] == "auto-csdn" for b in prompts[2]["available_bots"])
+        assert len([b for b in ui.get("/api/v1/bots").json() if b["bot_id"] == "auto-csdn"]) == 1
+
+
+def test_default_entry_is_pinned_and_explicit_recipient_skips_directory(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+    def planner(root, who):
+        def decide(system, prompt, **kwargs):
+            calls.append((who, "available_bots" in json.loads(prompt)))
+            return {"tool": "clarify", "arguments_json": '{"question":"需要查询什么？"}'}
+        return SimpleNamespace(select_tool=decide)
+    monkeypatch.setattr(connector_selection, "resolve_assistant_acp_adapter", planner)
+    worker = CodingWorker(tmp_path, "test", lambda: None, pool="light")
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1") as ui:
+        assert ui.post("/api/v1/bots", json={"bot_id":"desk","name":"Desk","duty":"intake",
+                       "system_prompt":"route","primary":True}).status_code == 201
+        def submit(**params):
+            res = ui.post("/api/v1/tasks/dispatch", json={"request": "帮我查一下", **params})
+            assert res.status_code == 201, res.text
+            return res.json()
+        first = submit(task_id="entry-test")
+        assert first["payload"]["entry_bot"] == first["payload"]["bot_id"] == "desk"
+        assert ui.patch("/api/v1/bots/analyst/profile", json={"primary":True}).status_code == 200
+        assert submit(task_id="entry-test")["payload"]["entry_bot"] == "desk"
+        assert worker.run_once().status == "paused"
+        assert "entry_bot" not in submit(bot_id="analyst")["payload"]
+        assert worker.run_once().status == "paused"
+        assert "entry_bot" not in submit(bot_id="desk")["payload"]
+        assert worker.run_once().status == "paused"
+        assert calls == [("desk", True), ("analyst", False), ("desk", False)]
+
+
+def test_specialist_registration_reuses_races_and_respects_scope(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from deepheart.bots.registry import BotCard, BotRegistry
+    from deepheart.workflows.connector_selection import Recipient, local_dispatch, resolve_recipient
+
+    registry = BotRegistry(tmp_path / "registry.sqlite")
+    specs = [Recipient(bot_id="auto-notes", name="笔记助手", duty=duty)
+             for duty in ("查阅笔记", "整理笔记")]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(lambda spec: resolve_recipient(registry, spec), specs)) == ["auto-notes"] * 2
+    assert len(registry.list_all()) == 1
+    registry.set_archived("auto-notes", True)
+    with pytest.raises(ValueError):
+        resolve_recipient(registry, specs[0])
+    registry.register(BotCard("writer", "writer", "write", "write", permissions=frozenset({"write"})))
+    with pytest.raises(ValueError):
+        resolve_recipient(registry, Recipient(bot_id="writer"))
+    assert not local_dispatch({"choose_tool": True, "chat_context": {}})
+    assert not local_dispatch({"choose_tool": True, "document_manifest_id": "private"})
 
 
 def test_other_protocol_and_unavailable_service(tmp_path, monkeypatch, tool_choices):

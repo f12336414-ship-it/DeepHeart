@@ -4,11 +4,11 @@ from threading import Thread
 
 import pytest
 
-from fastbot.entrypoints.cli import main
-from fastbot.runtime.models.client import configured_model
-from fastbot.runtime.models.model_router import ModelRouter
-from fastbot.scheduling.scheduler import queue_for
-from fastbot.workflows.engine import RelayEngine
+from deepheart.entrypoints.cli import main
+from deepheart.runtime.models.client import configured_model
+from deepheart.runtime.models.model_router import ModelRouter
+from deepheart.scheduling.scheduler import queue_for
+from deepheart.workflows.engine import RelayEngine
 from test_relay import FixtureRunner, _TEST
 from test_workspace import repo
 
@@ -27,9 +27,9 @@ def catalog(tmp_path, monkeypatch):
         model("no-structure", "claude", "fast", ("tools",)),
         model("quick", "internal", "fast"), model("deep", "internal", "reasoning"),
     ]}), encoding="utf-8")
-    monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(path))
-    monkeypatch.setenv("FASTBOT_CODER_TOOL", "codex")
-    monkeypatch.setenv("FASTBOT_REVIEWER_TOOL", "claude")
+    monkeypatch.setenv("DEEPHEART_MODEL_ROUTER_CONFIG", str(path))
+    monkeypatch.setenv("DEEPHEART_CODER_TOOL", "codex")
+    monkeypatch.setenv("DEEPHEART_REVIEWER_TOOL", "claude")
     return path
 
 
@@ -60,8 +60,8 @@ def test_direct_cli_uses_pinned_card_default_and_explicit_wire_model(tmp_path, c
     state = tmp_path / "state"
     args = ["--state-dir", str(state)]
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
-        monkeypatch.setenv("FASTBOT_MODEL_API_KEY", "fixture")
-        monkeypatch.setenv("FASTBOT_MODEL_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
+        monkeypatch.setenv("DEEPHEART_MODEL_API_KEY", "fixture")
+        monkeypatch.setenv("DEEPHEART_MODEL_BASE_URL", f"http://127.0.0.1:{server.server_port}/v1")
         server_thread = Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         try:
@@ -114,14 +114,14 @@ def test_queued_coding_model_selection_survives_restarts_and_fails_closed(tmp_pa
             return super().review(*args, **kwargs)
 
     queue = queue_for(state)
-    monkeypatch.delenv("FASTBOT_MODEL_ROUTER_CONFIG")
+    monkeypatch.delenv("DEEPHEART_MODEL_ROUTER_CONFIG")
     assert main([*submit, "--model", "coder=write-override", "--test", *_TEST]) == 0
     assert main([*submit, "--model", "coder=write", "--test", *_TEST]) == 1
     assert "different submission" in capsys.readouterr().err
     assert main([*base, "worker", "--once"], runner_factory=lambda _: Runner()) == 1
     assert queue.get("routed").status == "paused"
     assert not Runner.choices
-    monkeypatch.setenv("FASTBOT_MODEL_ROUTER_CONFIG", str(catalog))
+    monkeypatch.setenv("DEEPHEART_MODEL_ROUTER_CONFIG", str(catalog))
     assert main([*base, "resume", "routed"]) == 0
     assert main([*base, "worker", "--once"], runner_factory=lambda _: Runner()) == 0
     assert queue.get("routed").status == "completed"
@@ -145,7 +145,7 @@ def test_mixed_batch_scopes_models_and_checks_repeated_submission(tmp_path, repo
     coding, analysis = queue_for(state).batch("new")
     assert coding.payload["model_overrides"] == {"reviewer": "review-other"}
     assert analysis.payload["model_overrides"] == {"analyst": "deep"}
-    monkeypatch.delenv("FASTBOT_MODEL_ROUTER_CONFIG")
+    monkeypatch.delenv("DEEPHEART_MODEL_ROUTER_CONFIG")
     assert main([*base, "--batch-id", "new", "--model", "analyst=deep", "--model", "reviewer=review-other",
                  "--test", *_TEST]) == 0
     assert main([*base, "--batch-id", "new", "--model", "analyst=quick", "--model", "reviewer=review-other",
