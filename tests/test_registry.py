@@ -5,6 +5,21 @@ import pytest
 from deepheart.bots.registry import BotCard, BotRegistry, RegistryConflict
 
 
+def test_factory_prompt_only_initializes_unclaimed_builtin_names(tmp_path):
+    registry = BotRegistry(tmp_path / "state.db")
+    original = BotCard("analyst", "Analyst", "Analyze", "First prompt")
+    registry.ensure_builtin(original)
+    candidate = registry.propose_version(replace(original, system_prompt="Operator prompt"), expected_version=1)
+    active = registry.promote_version("analyst", candidate.card.version, expected_version=1, evidence="test")
+    registry.ensure_builtin(replace(original, system_prompt="New factory prompt"))
+    assert registry.get("analyst") == active
+    assert registry.get_version("analyst", 1) == original
+    claimed = replace(original, bot_id="other")
+    registry.register(claimed)
+    with pytest.raises(RegistryConflict):
+        registry.ensure_builtin(claimed)
+
+
 def test_directory_is_create_only_and_replay_safe_across_restarts(tmp_path):
     db = tmp_path / "state.db"
     seed = BotCard("coder", "编码", "写代码", "私有提示", tools=["code"], permissions={"edit"})

@@ -189,6 +189,17 @@ class BotRegistry:
             tool for tool in card.tools if tool in self._requirements and self._requirements[tool] <= permissions
         )
 
+    def ensure_builtin(self, card: BotCard) -> None:
+        """Install the factory recipe once. Existing installations use their active version."""
+        operation_id = f"seed/{card.bot_id}"
+        with self._db.write() as conn:
+            installed = conn.execute(
+                "SELECT 1 FROM bot_registry WHERE task_scope='' AND bot_id=? AND operation_id=? AND creator_id IS NULL",
+                (card.bot_id, operation_id),
+            ).fetchone()
+            if installed is None:
+                self._register_in_tx(conn, card, operation_id=operation_id)
+
     def register(
         self,
         card: BotCard,

@@ -78,7 +78,12 @@ _ANALYST = BotCard(
     bot_id="analyst",
     name="Analyst",
     duty="Answer questions and analyze the user's authorized read-only material",
-    system_prompt="Deliver the requested analysis based on the provided evidence and identify any unresolved gaps.",
+    system_prompt=(
+        "用用户的语言直接回答。日常问答、定义和计算通常只需一个短句，答完即止。"
+        "一个词有多种常见含义时，可在一句话里点明；只有用户要求展开或问题本身需要时，才分点、举例或说明推导。"
+        "先用本次对话和已提供的材料判断。只有缺少的信息会实质影响答案，而且无法从上下文确定时，"
+        "才简短追问最关键的一点。不要在结尾例行附加说明、能力介绍、后续建议或客套邀约。"
+    ),
 )
 
 
@@ -281,7 +286,7 @@ class RelayEngine:
             tool_permissions={"code": {"write_code"}, "test": {"run_tests"}, "review": {"review_code"}},
         )
         for card in (_CODER, _REVIEWER, _ANALYST):
-            registry.register(card, operation_id=f"seed/{card.bot_id}")
+            registry.ensure_builtin(card)
         return registry
 
     @contextmanager
