@@ -1,0 +1,13 @@
+{% extends "community/base.html" %}{% block title %}{{ share.release.name }}{% endblock %}{% block body %}
+<div class="eyebrow"><a href="/">Bot 目录</a> / v{{ share.release.number }}</div>
+<h1>{{ share.release.name }}</h1><p class="lead">{{ recipe.blueprint.duty }}</p>
+<dl><dt>发布者</dt><dd>@{{ share.release.publication.publisher.username }}</dd><dt>本链接分享者</dt><dd>@{{ share.sharer.username }}</dd>
+<dt>社区 Bot ID</dt><dd><code>{{ share.release.publication_id }}</code></dd></dl>
+<div class="actions">{% if user.is_authenticated %}<form method="post" action="install/">{% csrf_token %}<button class="primary">安装到我的 DeepHeart</button></form>{% else %}<a class="button primary" href="/login/?next={{ request.path|urlencode }}">登录并安装</a>{% endif %}
+<a class="button secondary" href="package/" download>下载 Bot 包</a></div>
+<p><small>在本机核对后导入。社区按账号记录首次安装，发布者和分享者可看到人数。</small></p>
+<p><small>在手机上浏览时，可把此分享链接复制到已运行 DeepHeart 的电脑上安装。</small></p>
+<section><h2>分享这个版本</h2><div class="copy"><input id="share-url" readonly value="{{ share_url }}" aria-label="分享链接"><button id="copy-share">复制链接</button></div>
+{% if user.pk != share.sharer_id %}{% if user.is_authenticated %}<form method="post" action="reshare/">{% csrf_token %}<button>生成我的分享链接</button></form>{% else %}<a href="/login/?next={{ request.path|urlencode }}">登录后生成我的分享链接</a>{% endif %}
+<small>使用自己的链接转发，首次安装才归到你的分享。</small>{% endif %}</section>
+{% include "community/recipe.html" %}{% endblock %}

@@ -414,13 +414,20 @@ def test_submit_and_worker_recover_queue_from_blocked_test(tmp_path, repo, capsy
 @pytest.mark.parametrize(("signum", "expected"), [(signal.SIGTERM, 0), (signal.SIGINT, 130)])
 def test_idle_worker_exits_with_signal_specific_status(signum, expected):
     class IdleWorker:
+        stopped = False
+
+        def mark_stopped(self):
+            self.stopped = True
+
         def run_once(self, *, shutdown):
             assert not shutdown.is_set()
             signal.raise_signal(signum)
             assert shutdown.is_set()
 
     previous = signal.getsignal(signum)
-    assert _run_worker(IdleWorker(), once=False) == expected
+    worker = IdleWorker()
+    assert _run_worker(worker, once=False) == expected
+    assert worker.stopped
     assert signal.getsignal(signum) is previous
 
 

@@ -106,7 +106,11 @@ class _Handoff:
         self.received = False
 
     def active(self) -> bool:
-        return time.monotonic() < self.deadline and attended_pending(self.queue.get(self.task_id), self.version)
+        return not self.expired() and attended_pending(self.queue.get(self.task_id), self.version)
+
+    def expired(self) -> bool:
+        # The browser enforces the published wall-clock expiry; either deadline ends the handoff.
+        return time.monotonic() >= self.deadline or time.time() >= self.expires_at
 
     def claim_chat(self) -> None:
         if not self.opened or not self.active():
@@ -353,6 +357,8 @@ def _serve_open_browser(server: _HandoffServer, executable: Path, receipt: dict,
                 break
             exit_code = process.poll()
             if exit_code is not None:
+                if handoff.expired():
+                    break
                 if chat_check and not handoff.driver_ready:
                     raise ValueError(f"Playwright could not start the temporary browser (exit {exit_code}). "
                                      "Check Node.js, playwright-core and the browser executable")
@@ -404,4 +410,4 @@ def serve_handoff(state_dir: Path, stores: RuntimeStoreProvider, task_id: str, v
         return "login_confirmed"
     if handoff.received:
         return "chat_confirmed" if handoff.chat_marker is not None else "handed_back"
-    return "expired" if time.monotonic() >= handoff.deadline else "ended"
+    return "expired" if handoff.expired() else "ended"

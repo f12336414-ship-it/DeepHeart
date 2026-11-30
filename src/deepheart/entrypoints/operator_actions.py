@@ -15,16 +15,26 @@ from deepheart.runtime.state import private_state_directory
 _SITES = {
     "qq-mail": ("https://mail.qq.com/", ("mail.qq.com",)),
     "csdn": ("https://editor.csdn.net/md/", ("editor.csdn.net", "blog.csdn.net", "mp.csdn.net")),
+    "xiaohongshu": ("https://www.xiaohongshu.com/explore", ("www.xiaohongshu.com",)),
+    "liepin": ("https://c.liepin.com/resume/edit", ("c.liepin.com", "www.liepin.com", "passport.liepin.com")),
 }
 
 
 def configure(parser: argparse.ArgumentParser) -> None:
     services = parser.add_subparsers(dest="service", required=True)
+    pairing = services.add_parser("liepin-attachment", help="pair an existing Liepin attachment with a pending review")
+    pairing.add_argument("--task", required=True)
+    pairing.add_argument("--pause-version", type=int, required=True)
+    pairing.add_argument("--section", choices=("projects", "profile"), default="projects")
+    pairing.add_argument("--estimate-months", action="store_true", help="suggest labelled dates for the owner's review")
+    pairing.add_argument("--pair-only", action="store_true", help="bind this window while leaving the conversation at review")
     browser = services.add_parser("web", help="use a separate attended browser for an account")
     browser.add_argument("site", choices=_SITES)
     actions = browser.add_subparsers(dest="action", required=True)
     for name in ("open", "attach", "close", "reload", "snapshot", "tab-list"):
         actions.add_parser(name)
+    for name in ("attachment-controls", "attachment-menu"):
+        actions.add_parser(name, help="work with the attachment on the user's open Liepin resume tab")
     for name, fields in {
         "goto": ("url",), "find": ("text",), "click": ("ref",), "fill": ("ref", "text"),
         "type": ("text",), "press": ("key",), "tab-select": ("index",),
@@ -65,6 +75,15 @@ def _command(package: str, entry: str) -> list[str]:
 
 
 def run(args, state_dir: Path) -> int:
+    if args.service == "liepin-attachment":
+        if args.section == "projects":
+            from deepheart.workflows.liepin_projects import stage_projects
+            task = stage_projects(state_dir, args.task, args.pause_version, estimate=args.estimate_months, pair_only=args.pair_only)
+        else:
+            from deepheart.workflows.liepin_import import pair_desktop
+            task = pair_desktop(state_dir, args.task, args.pause_version)
+        print(json.dumps({"task_id":task.task_id, "status":task.status, "pause_version":task.pause_version}))
+        return 0
     if args.service == "mail-self-check":
         from deepheart.workflows.mail_delivery import self_delivery
 
@@ -91,6 +110,12 @@ def run(args, state_dir: Path) -> int:
         return subprocess.run(command, check=False).returncode
 
     start, hosts = _SITES[args.site]
+    if action in {"attachment-controls", "attachment-menu"}:
+        if args.site != "liepin" or os.name != "nt":
+            raise ValueError("请在已打开猎聘简历的 Windows 电脑上运行。")
+        script = Path(__file__).parents[1] / "capabilities" / "browser" / "liepin_record.ps1"
+        return subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
+                               "-File", str(script), "-Action", action], check=False).returncode
     private_state_directory(state_dir)
     working = state_dir / "operator-browser" / args.site
     working.mkdir(mode=0o700, parents=True, exist_ok=True)

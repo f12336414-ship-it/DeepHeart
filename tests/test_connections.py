@@ -143,6 +143,9 @@ def test_connect_verify_and_reuse_without_exposing_credentials(tmp_path, monkeyp
             assistant = CodingWorker(state, "test-light", lambda: None, lambda: model, pool="light")
             assert assistant.run_once().status == "completed"
             prompt = json.loads(model.seen_requests[0])
+            operations = json.loads(prompt["handoff"]["summary"])["controller_operations"]
+            assert "github.list_issues" in operations and "csdn.search_articles" in operations
+            assert "unavailable" not in operations and "conversation" not in operations
             if bot == "bot-a":
                 assert prompt["bot_connections"]["saved_authorizations"] == [
                     {"connector": "imap", "provider": "demo.example", "accounts": 1}
@@ -315,6 +318,11 @@ def test_console_assigns_missing_specialist_and_resumes_original_request(tmp_pat
         def dispatch(text):
             return ui.post("/api/v1/tasks/dispatch", json={"request": text}).json()["task_id"]
         key = dispatch("我想让你帮我操作csdn")
+        creation = worker.run_once()
+        assert creation.status == "paused" and creation.pause_detail["action"]["kind"] == "create_specialist"
+        assert ui.get("/api/v1/bots/auto-csdn").status_code == 404
+        assert ui.post(f"/api/v1/tasks/{key}/approve", json={"pause_version": creation.pause_version,
+                       "action_sha256": creation.pause_detail["action_sha256"]}).status_code == 200
         paused = worker.run_once()
         assert paused.status == "paused" and paused.pause_detail["kind"] == "clarification"
         assert paused.payload["bot_id"] == "auto-csdn"
@@ -368,13 +376,14 @@ def test_default_entry_is_pinned_and_explicit_recipient_skips_directory(tmp_path
 def test_specialist_registration_reuses_races_and_respects_scope(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
     from deepheart.bots.registry import BotCard, BotRegistry
-    from deepheart.workflows.connector_selection import Recipient, local_dispatch, resolve_recipient
+    from deepheart.workflows.connector_selection import local_dispatch
+    from deepheart.workflows.specialists import Recipient, resolve_recipient
 
     registry = BotRegistry(tmp_path / "registry.sqlite")
     specs = [Recipient(bot_id="auto-notes", name="笔记助手", duty=duty)
              for duty in ("查阅笔记", "整理笔记")]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert list(pool.map(lambda spec: resolve_recipient(registry, spec), specs)) == ["auto-notes"] * 2
+        assert list(pool.map(lambda spec: resolve_recipient(registry, spec, create=True), specs)) == ["auto-notes"] * 2
     assert len(registry.list_all()) == 1
     registry.set_archived("auto-notes", True)
     with pytest.raises(ValueError):
@@ -459,7 +468,7 @@ def test_mailbox_identity_drives_discovery_and_cancellation_fences_grant(tmp_pat
         })
         assert result.status_code == 409
         assert worker.queue.get(task_id).status == "cancelled"
-        assert worker.queue.connection_grants("analyst", "imap", "demo.example") == {}
+        assert worker.queue.connection_grants("analyst", "imap", "demo.example", "local") == {}
 
 
 def test_model_selects_github_and_only_service_results_complete(tmp_path, monkeypatch):

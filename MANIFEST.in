@@ -1,6 +1,11 @@
 include src/deepheart/capabilities/browser/browser_worker.cjs
 include src/deepheart/capabilities/browser/attended_chat.cjs
 include src/deepheart/capabilities/browser/csdn_search.cjs
+include src/deepheart/capabilities/browser/xiaohongshu_feed.cjs
+include src/deepheart/capabilities/browser/liepin_record.ps1
+include src/deepheart/capabilities/browser/liepin_preview.ps1
+include src/deepheart/capabilities/browser/liepin_project_view.ps1
+recursive-include src/deepheart/capabilities/skills SKILL.md
 recursive-include src/deepheart/capabilities/browser/attended_extension *.json *.js *.html *.css
 include tests/attended_extension_fixture.cjs
 include tests/attended_playwright_fixture.cjs

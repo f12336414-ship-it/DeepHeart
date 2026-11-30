@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -10,10 +11,20 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from deepheart.memory.memory_mcp import write_grant_file
-from deepheart.runtime.acp import AcpBlockedError, AcpMcpServer
+from deepheart.runtime.acp import AcpBlockedError, AcpMcpServer, AcpTurnResult
 
 if TYPE_CHECKING:
     from deepheart.memory.memory import MemoryPrincipal, MemoryStore
+
+
+# Some ACP agents emit anonymous transport notices before their answer.
+_RETRY_PREAMBLE = re.compile(r"\A(?:⚠\ufe0f?[ \t]+API error \(attempt \d+\):[^\r\n]*(?:\r?\n|$)(?:[ \t]*\r?\n)*)+")
+
+
+def answer_text(result: AcpTurnResult) -> str:
+    final = getattr(result, "final_message", None)
+    text = result.text if final is None else final
+    return _RETRY_PREAMBLE.sub("", text.lstrip(), count=1).strip()
 
 
 def read_rules_text(rules: Path | None) -> str | None:

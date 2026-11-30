@@ -150,15 +150,16 @@ class AcpAgentRegistry:
         if has_separator:
             candidate = Path(exe)
             if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
-                return str(candidate.resolve())
+                # A virtualenv interpreter must be launched at its own path to load its SDK.
+                return str(candidate.absolute())
             located = shutil.which(exe, path=search_path) if os.name == "nt" else None
             if located:
-                return str(Path(located).resolve())
+                return os.path.abspath(located)
             raise AcpBlockedError(f"ACP agent {profile.agent_id!r} executable is unavailable: {exe}")
         located = shutil.which(exe, path=search_path)
         if not located:
             raise AcpBlockedError(f"ACP agent {profile.agent_id!r} executable not found on PATH: {exe}")
-        return str(Path(located).resolve())
+        return os.path.abspath(located)
 
     @classmethod
     def is_available(cls, profile: AcpAgentProfile, base_environ: Mapping[str, str] | None = None) -> bool:

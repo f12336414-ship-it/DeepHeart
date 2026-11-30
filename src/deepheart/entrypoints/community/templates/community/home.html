@@ -1,0 +1,7 @@
+{% extends "community/base.html" %}{% block body %}<div class="heading"><div><h1>Bot 目录</h1><p>查看社区成员发布的助手。</p></div>
+<form class="search" method="get"><input name="q" value="{{ q }}" aria-label="Bot 名称" placeholder="按 Bot 名称查找"><button>查找</button></form></div>
+<section class="list">{% for release in page %}<a class="item" href="/bots/{{ release.publication_id }}/"><div><h2>{{ release.name }}</h2>
+<p>{{ release.recipe.blueprint.duty|truncatechars:150 }}</p><small>@{{ release.publication.publisher.username }}</small></div><span class="version">v{{ release.number }}</span></a>
+{% empty %}<div class="empty">{% if q %}没有找到这个名称的 Bot。{% else %}社区里还没有 Bot。<a href="/publish/">发布第一个助手</a>{% endif %}</div>{% endfor %}</section>
+{% if page.has_other_pages %}<div class="actions">{% if page.has_previous %}<a href="?q={{ q|urlencode }}&amp;page={{ page.previous_page_number }}">上一页</a>{% endif %}
+<span>{{ page.number }} / {{ page.paginator.num_pages }}</span>{% if page.has_next %}<a href="?q={{ q|urlencode }}&amp;page={{ page.next_page_number }}">下一页</a>{% endif %}</div>{% endif %}{% endblock %}

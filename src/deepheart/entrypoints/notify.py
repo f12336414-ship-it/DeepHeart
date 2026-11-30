@@ -79,6 +79,7 @@ def run(args, root):
             conversations.acknowledge_waiting()
             publish(notifications, replies, "replies")
             replied = take_and_send(root, replies, lane="replies")
+            publish(notifications, queue)
             if not take_and_send(root, queue) and not replied:
                 stopping.wait(1)
     finally:

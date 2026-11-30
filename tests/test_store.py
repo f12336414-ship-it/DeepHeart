@@ -137,6 +137,65 @@ def test_effects_retry_a_proven_pre_dispatch_failure_without_rebinding_request(t
     assert store.execute("operation", {"value": 1}, blocked) is None
 
 
+@pytest.mark.parametrize("phase", ["preflight", "dispatched"])
+def test_deferred_effect_recovers_only_before_transport_dispatch(tmp_path, phase):
+    db = tmp_path / "state.db"
+    script = """
+import os
+import sys
+from deepheart.runtime.storage.store import EffectStore
+
+def interrupt(begin):
+    if sys.argv[2] == 'dispatched':
+        begin()
+    os._exit(17)
+
+EffectStore(sys.argv[1]).execute_on_dispatch('operation', {'task': 1}, interrupt)
+"""
+    assert subprocess.run([sys.executable, "-c", script, str(db), phase], check=False).returncode == 17
+    recovered = EffectStore(db)
+    with pytest.raises(EffectConflict):
+        recovered.execute_on_dispatch("operation", {"task": 2}, lambda _: pytest.fail("different approval"))
+    if phase == "dispatched":
+        with pytest.raises(IndeterminateEffect):
+            recovered.execute_on_dispatch("operation", {"task": 1}, lambda _: pytest.fail("duplicate write"))
+        return
+
+    def submit(begin):
+        begin()
+        return "receipt"
+
+    assert recovered.execute_on_dispatch("operation", {"task": 1}, submit) == "receipt"
+    assert EffectStore(db).execute_on_dispatch("operation", {"task": 1}, lambda _: pytest.fail("duplicate")) == "receipt"
+
+
+def test_overlapping_preflights_cannot_dispatch_the_same_write_twice(tmp_path):
+    store = EffectStore(tmp_path / "state.db")
+    entered, release = Event(), Event()
+    calls = []
+
+    def first(begin):
+        entered.set()
+        assert release.wait(timeout=5)
+        begin()
+        calls.append("first")
+
+    def second(begin):
+        begin()
+        calls.append("second")
+        return "receipt"
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(store.execute_on_dispatch, "write", {}, first)
+        try:
+            assert entered.wait(timeout=5)
+            assert store.execute_on_dispatch("write", {}, second) == "receipt"
+        finally:
+            release.set()
+        assert future.result(timeout=5) == "receipt"
+    assert calls == ["second"] and store.completed_result("write") == "receipt"
+
+
 def test_concurrent_effect_reservation_dispatches_once(tmp_path):
     db = tmp_path / "state.db"
     first, second = EffectStore(db), EffectStore(db)

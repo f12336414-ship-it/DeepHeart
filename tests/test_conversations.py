@@ -11,6 +11,7 @@ from deepheart.capabilities.mailbox import MailboxReadError, read_message
 from deepheart.capabilities.notifications.qq import QQApiClient, SendFailure, send_qq
 from deepheart.capabilities.notifications.qq_inbound import quoted_message
 from deepheart.entrypoints import conversations as chat_cli
+from deepheart.entrypoints.channels import LocalChannels
 from deepheart.entrypoints.notify_pair import bind
 from deepheart.scheduling.conversations import Conversations
 from deepheart.scheduling.notification_queue import NotificationQueue
@@ -18,9 +19,12 @@ from deepheart.scheduling.notifications import Notifications, identity
 from deepheart.workflows import message_routing, notifications
 
 
-def test_followup_uses_uid_from_a_delivered_list_and_reuses_the_entry_decision(tmp_path, monkeypatch):
+@pytest.mark.parametrize("adjustment", [0, -5], ids=["same-tick", "clock-back"])
+def test_followup_uses_uid_from_a_delivered_list_and_reuses_the_entry_decision(tmp_path, monkeypatch, adjustment):
     from deepheart.workflows.connector_selection import select_tool
 
+    wall = time.time()
+    monkeypatch.setattr(time, "time", lambda: wall)
     c, binding, _ = enrolled(tmp_path)
     first = c.receive("qqapp", "owner", "m1", "最新的邮件是什么")
     c.pin(first, {"bot": "mail", "ref": None})
@@ -44,7 +48,10 @@ def test_followup_uses_uid_from_a_delivered_list_and_reuses_the_entry_decision(t
     ns = Notifications(tmp_path)
     rid = identity("reply", first, "final")
     ns.claim(rid, 0, time.time(), "replies")
+    assert ns.begin_send(rid, 0, time.time())
     ns.finish(rid, 0, "accepted", receipt="platform-reply")
+    assert c.context(c.message(mid)) == []
+    wall += adjustment
     # New follow-up arrives after the user saw the listing.
     mid = c.receive("qqapp", "owner", "m3", "展开刚才那封")
     (item,) = c.context(c.message(mid))
@@ -66,6 +73,28 @@ def test_followup_uses_uid_from_a_delivered_list_and_reuses_the_entry_decision(t
     other.pin(oid, {"bot": "otherbot", "ref": item["ref"], "call": call})
     with pytest.raises(ValueError):
         other.mail_source(oid, "otherbot", item["ref"])
+    c.receive("qqapp", "owner", "new", "/new")
+    later = c.receive("qqapp", "owner", "after-reset", "还是那封")
+    assert c.context(c.message(later)) == []
+    c.pin(later, {"bot": "mail", "ref": item["ref"]})
+    with pytest.raises(ValueError):
+        c.mail_source(later, "mail", item["ref"])
+
+
+@pytest.mark.parametrize("error,expected", [
+    ("现有工具无法完整执行这个请求，或缺少要查询的目标。", "当前对话的工具无法完成这项操作，操作未执行。"),
+    ("internal exception with private diagnostic data", "任务执行失败，可在 DeepHeart 控制台查看原因。"),
+])
+def test_failed_chat_reports_known_tool_limitation_without_forwarding_diagnostics(tmp_path, error, expected):
+    store, _, _ = enrolled(tmp_path)
+    key = store.receive("qqapp", "owner", "unsupported", "请执行这个操作")
+    store.pin(key, {"bot": "analyst", "ref": None})
+    store.submitted(key)
+    task = SimpleNamespace(status="failed", error=error)
+    message_routing.collect(store, SimpleNamespace(status=lambda _: task))
+    with store.db.connect() as conn:
+        reply = conn.execute("SELECT content FROM chat_replies WHERE inbound=?", (key,)).fetchone()
+    assert reply["content"] == expected
 
 
 def test_processing_reply_only_once_for_slow_request(tmp_path):
@@ -86,20 +115,27 @@ def test_processing_reply_only_once_for_slow_request(tmp_path):
         ]
 
 
-def test_chat_turns_use_delivered_answers_scoped_to_peer_bot_and_reset(tmp_path):
+@pytest.mark.parametrize("adjustment", [0, -5], ids=["same-tick", "clock-back"])
+def test_chat_turns_use_delivered_answers_scoped_to_peer_bot_and_reset(tmp_path, monkeypatch, adjustment):
+    wall = time.time()
+    monkeypatch.setattr(time, "time", lambda: wall)
     c, binding, _ = enrolled(tmp_path)
     n = Notifications(tmp_path)
 
     def received(key, phase):
         rid = identity("reply", key, phase)
         assert n.claim(rid, 0, time.time(), "replies")
+        assert n.begin_send(rid, 0, time.time())
         n.finish(rid, 0, "accepted", receipt="receipt-" + rid)
 
     first = c.receive("qqapp", "owner", "first", "查邮件")
     c.pin(first, {"entry_bot": "analyst", "bot": "mail", "ref": None})
     c.submitted(first)
     c.reply(first, "选哪个账号？", "mail", phase="pause-1")
+    early = c.receive("qqapp", "owner", "early", "先发的追问")
     received(first, "pause-1")
+    assert not c.turns_for(early)
+    wall += adjustment
     answer = c.receive("qqapp", "owner", "answer", "上一个")
     assert c.turns_for(answer) == [{"user": "查邮件", "assistant": "选哪个账号？", "bot": "mail"}]
     other, _, _ = enrolled(tmp_path, "second", "otherbot")
@@ -126,6 +162,38 @@ def enrolled(root, recipient="owner", bot="mail"):
     return store, binding, sub
 
 
+def test_reset_excludes_older_mail_notice_even_when_receipt_arrives_later(tmp_path, monkeypatch):
+    wall = time.time()
+    monkeypatch.setattr(time, "time", lambda: wall)
+    store, binding, sub_id = enrolled(tmp_path)
+    notices = Notifications(tmp_path)
+
+    def create(uid):
+        sub, = notices.subscriptions()
+        notices.commit_page(sub, 8, [uid])
+        return identity(sub_id, 8, uid)
+
+    def deliver(ref):
+        delivery = identity(ref, binding)
+        assert notices.claim(delivery, 0, wall)
+        assert notices.begin_send(delivery, 0, wall)
+        notices.finish(delivery, 0, "accepted", receipt=ref)
+
+    old = create(21)
+    wall -= 5
+    store.receive("qqapp", "owner", "reset", "/new")
+    deliver(old)
+    current = create(22)
+    early = store.receive("qqapp", "owner", "early", "内容呢")
+    deliver(current)
+    assert not store.context(store.message(early))
+    wall -= 5
+    later = store.receive("qqapp", "owner", "later", "是哪一封")
+    assert [r["ref"] for r in store.context(store.message(later))] == [current]
+    store.pin(later, {"bot": "mail", "ref": current})
+    assert store.mail_source(later, "mail", current)["uid"] == 22
+
+
 def test_two_notices_quote_and_visible_marker_isolation(tmp_path):
     c, binding, sub = enrolled(tmp_path)
     assert c.receive("qqapp", "stranger", "p1", "hello") is None
@@ -136,6 +204,7 @@ def test_two_notices_quote_and_visible_marker_isolation(tmp_path):
         n = identity(sub, 8, uid)
         delivery = identity(n, binding)
         notices.claim(delivery, 0, time.time())
+        assert notices.begin_send(delivery, 0, time.time())
         notices.finish(delivery, 0, "accepted", receipt=f"qq-{uid}", quote_alias=f"ref-{uid}")
     source = identity(sub, 8, 21)
     for index, (text, quote) in enumerate(
@@ -230,16 +299,17 @@ def test_entry_model_delegates_github_to_recipient_without_pinning_its_tool(monk
     monkeypatch.setattr(
         message_routing, "resolve_assistant_acp_adapter", lambda *_: SimpleNamespace(select_tool=plan)
     )
-    bots = [
-        SimpleNamespace(bot_id=b, duty=b, lifecycle="persistent", status="active", is_readonly_role=True)
-        for b in ("mail", "analyst", "desk")
-    ]
+    from deepheart.bots.registry import BotCard
+    bots = [BotCard(b, b, b, "Answer the user's question.") for b in ("mail", "analyst", "desk")]
     channels = SimpleNamespace(
         stores=SimpleNamespace(registry=lambda: SimpleNamespace(list_all=lambda: bots)),
-        queue=SimpleNamespace(connection_inventory=lambda _: []),
+        queue=SimpleNamespace(connection_inventory=lambda bot, binding: []),
     )
     msg = {
+        "id": "private-github-decision",
         "owner": "mail",
+        "binding": "test-peer",
+        "simulated": False,
         "bots": '["mail","analyst","desk"]',
         "text": "查 python/cpython 的最新公开 issue",
         "created": time.time(),
@@ -285,10 +355,9 @@ def test_restart_and_independent_reply_queues(tmp_path, monkeypatch):
     store.publish(inbox)
     assert inbox.take() == (key, 0)
     seen = []
-    channels = SimpleNamespace(
-        submit_readonly=lambda text, **kw: seen.append(kw),
-        status=lambda ident: SimpleNamespace(status="completed", result={"summary": "actual result"}),
-    )
+    channels = LocalChannels(tmp_path)
+    monkeypatch.setattr(channels, "submit_readonly", lambda text, **kw: seen.append(kw))
+    monkeypatch.setattr(channels, "status", lambda ident: SimpleNamespace(status="completed", result={"summary": "actual result"}))
     monkeypatch.setattr(message_routing, "choose", lambda *args: {"bot": "mail", "ref": None})
     message_routing.dispatch(tmp_path, store, channels, key, Event())
     message_routing.dispatch(tmp_path, store, channels, key, Event())
@@ -299,8 +368,9 @@ def test_restart_and_independent_reply_queues(tmp_path, monkeypatch):
     notifications.publish(ns, replies, "replies")
     assert inbox.take() is None
 
-    async def send(creds, text, *, reply_to, sequence):
+    async def send(creds, text, *, reply_to, sequence, before_send):
         assert creds[-1] == "owner" and text == "actual result" and reply_to == "qq-in-1" and sequence == 1
+        before_send()
         return "qq-out"
 
     assert notifications.take_and_send(tmp_path, replies, {"qq": ("api.bot.qq.com", send)}, lane="replies")

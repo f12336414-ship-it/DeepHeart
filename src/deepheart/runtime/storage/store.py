@@ -421,6 +421,47 @@ class EffectStore:
                 conn.execute("UPDATE effects SET result = ? WHERE operation_id = ?", (_json(data), operation_id))
             return len(ids)
 
+    def execute_on_dispatch(self, operation_id: str, request: Any, action: Callable[[Callable[[], None]], Any]) -> Any:
+        """Keep preflight replayable until a trusted transport commits its dispatch marker."""
+        if not operation_id:
+            raise ValueError("An operation ID is required")
+        encoded = _json(request)
+        with self._db.write() as conn:
+            conn.execute("INSERT OR IGNORE INTO effects(operation_id,request,status) VALUES(?,?,'ready')",
+                         (operation_id, encoded))
+            row = conn.execute("SELECT request,status,result FROM effects WHERE operation_id=?", (operation_id,)).fetchone()
+            if row["request"] != encoded:
+                raise EffectConflict(f"Operation {operation_id!r} has different approved input")
+            if row["status"] == "completed":
+                return json.loads(row["result"])
+            if row["status"] == "pending":
+                raise IndeterminateEffect(f"Operation {operation_id!r} has an unresolved outcome")
+
+        started = False
+
+        def begin():
+            nonlocal started
+            with self._db.write() as conn:
+                changed = conn.execute("UPDATE effects SET status='pending' WHERE operation_id=? AND status='ready'",
+                                       (operation_id,)).rowcount
+                if not changed:
+                    raise IndeterminateEffect(f"Another worker already dispatched operation {operation_id!r}")
+            started = True
+
+        try:
+            result = action(begin)
+            if not started:
+                raise EffectNotStarted("Transport did not begin the approved call")
+        except IndeterminateEffect:
+            if not started and self.operation_status(operation_id) == "completed":
+                return self.completed_result(operation_id)
+            raise
+        except Exception as exc:
+            if started:
+                raise IndeterminateEffect(f"Operation {operation_id!r} has an unresolved outcome") from exc
+            raise EffectNotStarted(f"Operation {operation_id!r} failed before dispatch") from exc
+        return self._save_result(operation_id, result)
+
     def execute(
         self,
         operation_id: str,
@@ -482,6 +523,9 @@ class EffectStore:
                 raise
             raise IndeterminateEffect(f"Operation {operation_id!r} has an unresolved outcome: {error}") from error
 
+        return self._save_result(operation_id, result)
+
+    def _save_result(self, operation_id: str, result: Any) -> Any:
         try:
             encoded_result = _json(result)
             with self._db.write() as conn:

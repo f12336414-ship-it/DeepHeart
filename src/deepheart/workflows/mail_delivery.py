@@ -21,11 +21,11 @@ def self_delivery(root, bot: str, provider: str, marker: str, allow_send: bool):
     if provider != "qq.com":
         raise ValueError("This delivery check supports the QQ Mail IMAP/SMTP service.")
     stores = SQLiteRuntimeStores(root)
-    grants = stores.queue().connection_grants(bot, "imap", provider)
+    grants = stores.queue().connection_grants(bot, "imap", provider, "local")
     if len(grants) != 1:
         raise ValueError("Select a Bot with exactly one authorized QQ mailbox.")
     key, encrypted = next(iter(grants.items()))
-    endpoint, address, secret = GrantCipher(root).open(bot, "imap", provider, key, encrypted)
+    endpoint, address, secret = GrantCipher(root).open_account(bot, "imap", provider, "local", key, encrypted)
     if (endpoint != "imap.qq.com" or ImapConnector().identify(address) != provider
             or key != hashlib.sha256(address.casefold().encode()).hexdigest()):
         raise ValueError("The saved grant does not match the selected QQ mailbox.")

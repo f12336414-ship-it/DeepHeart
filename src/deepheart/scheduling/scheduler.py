@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -17,6 +18,8 @@ from deepheart.runtime.errors import LeaseLost
 from deepheart.runtime.state import private_state_directory
 from deepheart.runtime.storage.checkpoints import RuntimeStoreProvider
 from .scheduled_watch import SCHEMA as _WATCH_SCHEMA, ScheduleObservation, ScheduleOutcome, observe
+from . import mcp_task_accounts
+from .task_ownership import task_binding
 from deepheart.runtime.storage.store import _json, _SQLite
 
 
@@ -47,6 +50,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     CHECK ((status = 'running') = (lease_token IS NOT NULL AND lease_until IS NOT NULL AND worker_id IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS tasks_by_pool ON tasks (pool, status);
+CREATE TABLE IF NOT EXISTS worker_presence (
+    pool TEXT NOT NULL, worker_id TEXT NOT NULL, seen_at REAL NOT NULL, stopped INTEGER NOT NULL,
+    PRIMARY KEY (pool, worker_id)
+);
+CREATE TABLE IF NOT EXISTS task_mcp_grants(
+    task_id TEXT PRIMARY KEY REFERENCES tasks(task_id), revision TEXT NOT NULL, ciphertext BLOB NOT NULL);
+CREATE TRIGGER IF NOT EXISTS clear_terminal_mcp_grant AFTER UPDATE OF status ON tasks
+WHEN NEW.status IN ('completed','failed','cancelled')
+BEGIN DELETE FROM task_mcp_grants WHERE task_id=NEW.task_id; END;
 CREATE INDEX IF NOT EXISTS tasks_by_lease ON tasks (status, lease_until);
 CREATE INDEX IF NOT EXISTS tasks_by_web_dialog ON tasks(json_extract(payload,'$.web_dialog.key'))
     WHERE json_extract(payload,'$.web_dialog.key') IS NOT NULL;
@@ -58,10 +70,10 @@ CREATE TABLE IF NOT EXISTS task_deliveries (
     task_id TEXT PRIMARY KEY REFERENCES tasks (task_id),
     record TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS connection_grants (
-    bot_id TEXT NOT NULL, connector TEXT NOT NULL, provider TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS connection_accounts (
+    binding TEXT NOT NULL, bot_id TEXT NOT NULL, connector TEXT NOT NULL, provider TEXT NOT NULL,
     account TEXT NOT NULL, ciphertext BLOB NOT NULL,
-    PRIMARY KEY (bot_id, connector, provider, account)
+    PRIMARY KEY (binding, bot_id, connector, provider, account)
 );
 CREATE TABLE IF NOT EXISTS task_batches (
     batch_id TEXT PRIMARY KEY,
@@ -133,6 +145,11 @@ END;
 """
 
 _DEFAULT_LIMITS = {"light": 4, "browser": 1, "code": 1}
+CHAT_APPROVAL_VERBS = {
+    "create_specialist": "创建", "enable_capability": "安装", "grant_capability": "授权使用", "call_capability": "执行",
+    "retry_discovery": "重查", "review_record": "资料", "sync_attachment": "同步",
+    "write_projects": "写入项目", "check_projects": "核对项目",
+}
 TaskStatus = Literal["queued", "running", "paused", "completed", "failed", "cancelled"]
 
 
@@ -577,6 +594,8 @@ class TaskQueue:
                 "UPDATE tasks SET lease_until = ? WHERE task_id = ? RETURNING *",
                 (now + lease_seconds, lease.task.task_id),
             ).fetchone()
+            conn.execute("UPDATE worker_presence SET seen_at=? WHERE pool=? AND worker_id=? AND stopped=0",
+                         (now, lease.task.pool, lease.worker_id))
             return _lease(row)
 
     def control(self, lease: TaskLease) -> TaskControl:
@@ -587,16 +606,33 @@ class TaskQueue:
     def finish(self, lease: TaskLease, result: Any, *, steer_version: int | None = None, useful_output: bool | None = None) -> Task:
         return self._release(lease, "completed", result=_json(result), steer_version=steer_version, useful_output=useful_output)
 
-    def fail(self, lease: TaskLease, error: str, *, steer_version: int | None = None) -> Task:
-        return self._release(lease, "failed", error=error, steer_version=steer_version)
+    def fail(self, lease: TaskLease, error: str, *, steer_version: int | None = None,
+             public_summary: str | None = None) -> Task:
+        result = _json({"public_error": public_summary}) if public_summary else None
+        return self._release(lease, "failed", error=error, result=result, steer_version=steer_version)
 
-    def pause(self, lease: TaskLease, detail: Any) -> Task:
-        return self._release(lease, "paused", pause_detail=_json(detail))
+    def pause(self, lease: TaskLease, detail: Any, *, checkpoint: Mapping[str, Any] | None = None) -> Task:
+        return self._release(lease, "paused", pause_detail=_json(detail), checkpoint=checkpoint)
 
-    def resume(self, task_id: str, approval: Any = None, *, pause_version: int) -> Task:
+    def wait_for_read_registration(self, lease: TaskLease, detail: dict) -> Task:
+        return self._release(lease, "paused", pause_detail=_json(detail), wait_for_registration=True)
+
+    def wait_for_mcp_account(self, lease: TaskLease, detail: dict) -> Task:
+        if detail.get("kind") != "connection_authorization" or detail.get("connector") != "account_mcp":
+            raise ValueError("该任务没有请求服务账号。")
+        return self._release(lease, "paused", pause_detail=_json(detail), wait_for_account=True)
+
+    def resume(self, task_id: str, approval: Any = None, *, pause_version: int, chat_inbound: str | None = None) -> Task:
         encoded = _json(approval)
         with self._db.write() as conn:
             row = self._get(conn, task_id)
+            if chat_inbound is not None:
+                if not isinstance(approval, dict) or approval.get("kind") != "clarification":
+                    raise TaskConflict("A chat answer must be a clarification")
+                operation = "chat-answer/" + chat_inbound
+                request = _json(["chat_answer", task_id, pause_version, hashlib.sha256(encoded.encode()).hexdigest()])
+                if self._stored_control(conn, operation, request) is not None:
+                    return _task(row)
             if row["pause_version"] != pause_version or row["status"] == "cancelled":
                 raise TaskConflict(f"Task {task_id!r} has no resumable pause at version {pause_version}")
             paused = _read_json(row["pause_detail"])
@@ -606,11 +642,22 @@ class TaskQueue:
                 if row["approval"] == encoded:
                     return _task(row)
                 raise TaskConflict(f"Task {task_id!r} has no pending pause at version {pause_version}")
-            if isinstance(paused, dict) and paused.get("kind") == "approval_required":
+            review_kind = paused.get("action", {}).get("kind") if isinstance(paused, dict) else None
+            accepts_feedback = review_kind == "review_record" or (review_kind == "write_projects" and
+                bool(_read_json(row["payload"]).get("mcp_session", {}).get("project_desktop")))
+            record_feedback = accepts_feedback and isinstance(approval, dict) and approval.get("kind") == "clarification"
+            if record_feedback:
+                answer = approval.get("answer")
+                if not isinstance(answer, str) or not answer.strip() or len(answer) > 2000:
+                    raise TaskConflict("请说明希望修改的内容。")
+            elif isinstance(paused, dict) and paused.get("kind") == "approval_required":
                 required = {
                     "kind": "action_approval", "action_sha256": paused["action_sha256"],
                     "pause_version": pause_version,
                 }
+                if (paused.get("action", {}).get("registry") and review_kind in {"enable_capability", "grant_capability"}
+                        and isinstance(approval, dict) and approval.get("use_once") is True):
+                    required["use_once"] = True
                 if approval != required:
                     raise TaskConflict("This pause requires an explicit approval for the displayed action and version")
             elif isinstance(paused, dict) and paused.get("kind") == "clarification":
@@ -621,11 +668,20 @@ class TaskQueue:
                     raise TaskConflict("补充说明须为 1 至 2000 个字符。")
                 payload = _read_json(row["payload"])
                 payload["request"] += "\n补充：" + answer.strip()
-                payload.pop("tool_call", None)
-                payload["kind"] = "assistance"
+                if payload.get("mcp_session"):
+                    payload["mcp_session"]["steps"] = []
+                else:
+                    payload.pop("tool_call", None)
+                    payload["kind"] = "assistance"
                 conn.execute("UPDATE tasks SET payload=? WHERE task_id=?", (_json(payload), task_id))
             elif isinstance(paused, dict) and paused.get("kind") == "connection_authorization":
                 raise TaskConflict("完成账号授权和连通验证后才能继续。")
+            elif isinstance(paused, dict) and paused.get("kind") == "xiaohongshu_login":
+                payload = _read_json(row["payload"])
+                if (payload.get("kind") != "connection"
+                        or (payload.get("tool_call") or {}).get("tool") not in {"xiaohongshu.read_feed", "xiaohongshu.list_feed_cards"}
+                        or approval != {"kind": "xiaohongshu_attended", "pause_version": pause_version}):
+                    raise TaskConflict("请确认当前任务的小红书登录请求。")
             elif isinstance(paused, dict) and paused.get("kind") == "connection_identification":
                 if (not isinstance(approval, dict) or approval.get("kind") != "connection_identification"
                         or approval.get("connector") != paused.get("connector") or not approval.get("provider")
@@ -657,13 +713,16 @@ class TaskQueue:
                     raise TaskConflict("This pause requires a confirmed selection from the paired browser tab")
             elif isinstance(approval, dict) and approval.get("kind") in {
                 "action_approval", "browser_continuation", "browser_attended_selection", "browser_attended_chat_reply",
-                "clarification",
+                "clarification", "xiaohongshu_attended",
             }:
                 raise TaskConflict("This pause is not waiting for an action approval")
             row = conn.execute(
                 "UPDATE tasks SET status = 'queued', approval = ? WHERE task_id = ? RETURNING *",
                 (encoded, task_id),
             ).fetchone()
+            if chat_inbound is not None:
+                conn.execute("INSERT INTO task_control_operations VALUES(?,?,?)",
+                             (operation, request, _json({"answered": True})))
             return _task(row)
 
     @staticmethod
@@ -848,6 +907,40 @@ class TaskQueue:
             self._remember_control(conn, operation_id, operation, result)
             return result
 
+    def chat_decision_receipt(self, inbound: str):
+        with self._db.connect() as conn:
+            row = conn.execute("""SELECT result FROM task_control_operations WHERE operation_id IN (?,?)
+                                  AND json_extract(request,'$[0]') IN ('chat_answer','chat_install')""",
+                               ("chat-answer/" + inbound, "chat-install/" + inbound)).fetchone()
+            return _read_json(row[0]) if row else None
+
+    def decide_chat_install(self, inbound: str, task_id: str, version: int, digest: str, accept: bool, kind: str, *, use_once=False):
+        key = "chat-install/" + inbound
+        request = _json(["chat_install", task_id, version, digest, accept] + (["once"] if use_once else []))
+        with self._db.write() as conn:
+            replay = self._stored_control(conn, key, request)
+            if replay is not None:
+                return replay
+            task = _task(self._get(conn, task_id))
+            detail = task.pause_detail or {}
+            if (task.status != "paused" or task.cancel_requested or version != task.pause_version
+                    or detail.get("kind") != "approval_required" or detail.get("action_sha256") != digest
+                    or kind not in CHAT_APPROVAL_VERBS or detail.get("action", {}).get("kind") != kind):
+                raise TaskConflict("安装申请已变化。")
+            if accept:
+                approval = {"kind": "action_approval", "pause_version": version, "action_sha256": digest}
+                if use_once:
+                    if not detail["action"].get("registry") or kind not in {"enable_capability", "grant_capability"}:
+                        raise TaskConflict("这项操作不能按单次安装确认。")
+                    approval["use_once"] = True
+                conn.execute("UPDATE tasks SET status='queued',approval=? WHERE task_id=?", (_json(approval), task_id))
+            else:
+                conn.execute("UPDATE tasks SET status='cancelled',cancel_requested=1 WHERE task_id=?", (task_id,))
+                self._block_dependents(conn, task_id)
+            result = {"accepted": accept}
+            conn.execute("INSERT INTO task_control_operations VALUES(?,?,?)", (key, request, _json(result)))
+            return result
+
     @staticmethod
     def _stored_control(conn: sqlite3.Connection, operation_id: str | None, request: str) -> Any | None:
         if operation_id is None:
@@ -923,14 +1016,26 @@ class TaskQueue:
             row = conn.execute("SELECT record FROM task_deliveries WHERE task_id = ?", (task_id,)).fetchone()
             return json.loads(row["record"]) if row is not None else None
 
-    def transfer(self, lease: TaskLease, pool: str, *, checkpoint: Mapping[str, Any]) -> Task:
+    def transfer(self, lease: TaskLease, pool: str, *, checkpoint: Mapping[str, Any], confirmed_delivery: dict | None = None,
+                 renewed_mcp_grant: tuple[str, str, bytes] | None = None) -> Task:
         """Release a stage's pool slot and queue its checkpoint in the next pool."""
         if pool not in self._pool_limits:
             raise ValueError(f"Unknown worker pool: {pool!r}")
         task_id = lease.task.task_id
         with self._db.write() as conn:
             current = self._live_lease(conn, lease, self._clock())
-            if conn.execute("SELECT 1 FROM task_deliveries WHERE task_id = ?", (task_id,)).fetchone():
+            if renewed_mcp_grant:
+                previous, revision, sealed = renewed_mcp_grant
+                changed = conn.execute("UPDATE task_mcp_grants SET revision=?,ciphertext=? WHERE task_id=? AND revision=?",
+                                       (revision, sealed, task_id, previous)).rowcount
+                if not changed:
+                    raise TaskConflict("原账号授权已变化，请重试。")
+            if confirmed_delivery is not None:
+                removed = conn.execute("DELETE FROM task_deliveries WHERE task_id=? AND record=?",
+                                       (task_id, _json(confirmed_delivery))).rowcount
+                if not removed:
+                    raise TaskConflict("没有与执行回执对应的已批准操作。")
+            elif conn.execute("SELECT 1 FROM task_deliveries WHERE task_id = ?", (task_id,)).fetchone():
                 raise TaskConflict("A reserved publication cannot be transferred to another pool")
             status = "cancelled" if current["cancel_requested"] else "queued"
             payload = json.loads(current["payload"])
@@ -956,6 +1061,74 @@ class TaskQueue:
                 WHERE (? IS NULL OR t.status=?) AND (? IS NULL OR (NOT s.mobile AND (s.owner IS NULL OR s.owner=?)))
                 ORDER BY t.rowid""", (status,status,web_owner,web_owner))
             return [_task(row) for row in rows]
+
+    def web_page(self, owner: str, *, before: str | None, limit: int, status: str | None, pool: str | None,
+                 dialog_id: str | None = None, ids: Sequence[str] = ()):
+        if not 1 <= limit <= 200:
+            raise ValueError("任务页大小须在 1 到 200 之间。")
+        if len(ids) > 200:
+            raise ValueError("一次最多查询 200 个任务。")
+        with self._db.connect() as db:
+            boundary = ""
+            args = [owner, status, status, pool, pool]
+            filters = ""
+            if dialog_id:
+                filters += " AND json_extract(t.payload,'$.web_dialog.id')=?"
+                args.append(dialog_id)
+            if ids:
+                filters += " AND t.task_id IN (" + ",".join("?" for _ in ids) + ")"
+                args.extend(ids)
+            if before is not None:
+                boundary = """AND t.rowid < (SELECT anchor.rowid FROM tasks anchor
+                    JOIN web_task_scope a ON a.task_id=anchor.task_id
+                    WHERE anchor.task_id=? AND NOT a.mobile AND (a.owner IS NULL OR a.owner=?))"""
+                args.extend([before, owner])
+            rows = db.execute(f"""SELECT t.* FROM tasks t JOIN web_task_scope s ON s.task_id=t.task_id
+                WHERE NOT s.mobile AND (s.owner IS NULL OR s.owner=?)
+                AND (? IS NULL OR t.status=?) AND (? IS NULL OR t.pool=?)
+                {filters} {boundary} ORDER BY t.rowid DESC LIMIT ?""", (*args, limit))
+            return [(_task(row), TaskControl(bool(row["cancel_requested"]), row["steer_version"],
+                                              _read_json(row["steer_payload"]))) for row in rows]
+
+    def active_tasks(self) -> list[Task]:
+        with self._db.connect() as db:
+            return [_task(row) for row in db.execute("SELECT * FROM tasks WHERE status IN ('queued','running','paused')")]
+
+    def observe_worker(self, pool: str, worker_id: str, *, stopped: bool = False) -> None:
+        now = self._clock()
+        with self._db.write() as db:
+            db.execute("""INSERT INTO worker_presence VALUES (?,?,?,?) ON CONFLICT(pool,worker_id)
+                DO UPDATE SET seen_at=excluded.seen_at, stopped=excluded.stopped""", (pool, worker_id, now, stopped))
+            db.execute("DELETE FROM worker_presence WHERE pool=? AND seen_at<?", (pool, now - 86400))
+
+    def queue_summary(self, web_owner: str) -> dict:
+        by_status, by_pool = {}, {}
+        now = self._clock()
+        with self._db.connect() as db:
+            db.execute("BEGIN")
+            for status, pool, count in db.execute("SELECT status,pool,count(*) FROM tasks GROUP BY status,pool"):
+                by_status[status] = by_status.get(status, 0) + count
+                by_pool[pool] = by_pool.get(pool, 0) + count
+            latest = db.execute("SELECT coalesce(max(cursor),0) FROM task_events").fetchone()[0]
+            approvals = db.execute("""SELECT count(*) FROM tasks t JOIN web_task_scope s ON s.task_id=t.task_id
+                WHERE t.status='paused' AND t.pause_detail IS NOT NULL AND NOT s.mobile
+                AND (s.owner IS NULL OR s.owner=?)""", (web_owner,)).fetchone()[0]
+            pools = {name: {"online": 0, "last_seen": None, "queued": 0, "expired_leases": 0, "oldest_wait_seconds": None}
+                     for name in self._pool_limits}
+            for pool, expired in db.execute("""SELECT pool,count(*) FROM tasks
+                    WHERE status='running' AND lease_until<=? GROUP BY pool""", (now,)):
+                pools[pool]["expired_leases"] = expired
+            for pool, last_seen, online in db.execute("""SELECT pool,max(seen_at),
+                    sum(stopped=0 AND seen_at>=?) FROM worker_presence GROUP BY pool""", (now - 20,)):
+                pools[pool].update(online=online, last_seen=last_seen)
+            for pool, count, oldest in db.execute("""SELECT t.pool,count(*), min((
+                    SELECT unixepoch(e.recorded_at) FROM task_events e WHERE e.task_id=t.task_id
+                    AND e.kind IN ('submitted','status_changed') AND json_extract(e.body,'$.status')='queued'
+                    ORDER BY e.cursor DESC LIMIT 1
+                )) FROM tasks t WHERE t.status='queued' GROUP BY t.pool"""):
+                pools[pool].update(queued=count, oldest_wait_seconds=max(0, int(now - oldest)) if oldest else None)
+        return {"total": sum(by_status.values()), "by_status": by_status, "by_pool": by_pool,
+                "latest_cursor": latest, "approvals": approvals, "workers": pools}
 
     def visible_on_web(self, task_id, owner):
         with self._db.connect() as conn:
@@ -997,6 +1170,10 @@ class TaskQueue:
                    AND json_type(payload, '$.bot_id') = 'text'"""
             )}
 
+    def interrupt_planning(self, lease: TaskLease) -> Task:
+        """Release a worker interrupted before it started the selected tool."""
+        return self._release(lease, "queued")
+
     def pin_tool_call(self, lease: TaskLease, call: dict) -> TaskLease:
         """Fence selection against cancellation or a replaced lease before any external read."""
         with self._db.write() as conn:
@@ -1024,13 +1201,27 @@ class TaskQueue:
             recipient = payload["tool_call"].get("recipient")
             if current["cancel_requested"] or not recipient:
                 return _lease(current)
-            if (recipient.get("bot_id") != bot_id or "chat_context" in payload or not payload.get("choose_tool")
-                    or payload.get("entry_bot") != payload.get("bot_id", "analyst")):
+            private = payload.get("chat_context")
+            if private:
+                detail = _read_json(current["pause_detail"]) or {}
+                action = detail.get("action", {})
+                authorized = (private == {"inbound": lease.task.task_id, "ref": None} and
+                              action.get("kind") == "create_specialist" and action.get("task") == lease.task.task_id
+                              and action.get("recipient", {}).get("bot_id") == bot_id and
+                              _read_json(current["approval"]) == {"kind": "action_approval",
+                                  "action_sha256": detail.get("action_sha256"), "pause_version": current["pause_version"]})
+            else:
+                authorized = payload.get("entry_bot") == payload.get("bot_id", "analyst")
+            if recipient.get("bot_id") != bot_id or not payload.get("choose_tool") or not authorized:
                 raise TaskConflict("任务没有授权本次派单。")
             payload["routed_from"] = payload.get("bot_id", "analyst")
             payload["bot_id"] = bot_id
+            detail = _read_json(current["pause_detail"]) or {}
+            service = detail.get("action", {}).get("public_service")
+            if service and detail["action"].get("kind") == "create_specialist" and current["approval"]:
+                payload["approved_catalog_query"] = service
             del payload["tool_call"]["recipient"]
-            row = conn.execute("UPDATE tasks SET payload=? WHERE task_id=? RETURNING *",
+            row = conn.execute("UPDATE tasks SET payload=?,approval=NULL,pause_detail=NULL WHERE task_id=? RETURNING *",
                                (_json(payload), lease.task.task_id)).fetchone()
             conn.execute("INSERT INTO task_events(task_id,kind,body) VALUES (?,'bot_assigned',?)",
                          (lease.task.task_id, _json({"from": payload["routed_from"], "to": bot_id})))
@@ -1059,38 +1250,163 @@ class TaskQueue:
                 ORDER BY done.cursor DESC LIMIT 8""", (task_id,)).fetchall()
         return [dict(row) for row in reversed(rows)]
 
-    def connection_inventory(self, bot_id: str) -> list[dict]:
-        """Public metadata for this bot, without account identifiers or encrypted credentials."""
+    def last_document_output(self, key: str, bot: str) -> tuple[str, str] | None:
+        """Return a file already visible in this browser owner's conversation at submission."""
+        with self._db.connect() as conn:
+            row = conn.execute("""SELECT old.task_id, json_extract(old.result,'$.file_artifact') AS artifact
+                FROM tasks cur JOIN task_events start ON start.task_id=cur.task_id AND start.kind='submitted'
+                JOIN tasks old ON json_extract(old.payload,'$.web_dialog.key')=json_extract(cur.payload,'$.web_dialog.key')
+                  AND json_extract(old.payload,'$.web_dialog.owner')=json_extract(cur.payload,'$.web_dialog.owner')
+                  AND json_extract(old.payload,'$.bot_id')=json_extract(cur.payload,'$.bot_id')
+                JOIN task_events done ON done.task_id=old.task_id AND done.kind='status_changed'
+                  AND json_extract(done.body,'$.status')='completed' AND done.cursor<start.cursor
+                WHERE cur.task_id=? AND json_extract(cur.payload,'$.bot_id')=? AND old.status='completed'
+                  AND json_type(cur.payload,'$.chat_context') IS NULL AND json_type(old.payload,'$.chat_context') IS NULL
+                  AND json_type(old.result,'$.file_artifact')='text' AND length(artifact)>0
+                ORDER BY done.cursor DESC LIMIT 1""", (key, bot)).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def mcp_grant(self, task_id, revision):
+        with self._db.connect() as conn:
+            row = conn.execute("SELECT ciphertext FROM task_mcp_grants WHERE task_id=? AND revision=?",
+                               (task_id, revision)).fetchone()
+            return row[0] if row else None
+
+    def pair_record_import(self, task_id, version, detail):
+        """Pair an attended desktop with precisely one pending record review."""
+        with self._db.write() as conn:
+            task = _task(self._get(conn, task_id))
+            state = task.payload.get("mcp_session", {})
+            old = task.pause_detail or {}
+            if (task.status != "paused" or task.pause_version != version or task.cancel_requested
+                    or old.get("action", {}).get("kind") != "review_record"
+                    or state.get("bundle", {}).get("provider") != "liepin" or state.get("reviewed")
+                    or detail.get("action", {}).get("kind") not in {"sync_attachment", "write_projects", "review_record"}
+                    or detail["action"].get("task") != task_id
+                    or conn.execute("SELECT 1 FROM task_deliveries WHERE task_id=?", (task_id,)).fetchone()):
+                raise TaskConflict("当前任务没有可配对的猎聘简历审核。")
+            return _task(conn.execute("UPDATE tasks SET pause_detail=?,pause_version=pause_version+1,approval=NULL "
+                                      "WHERE task_id=? RETURNING *", (_json(detail), task_id)).fetchone())
+
+    def pair_project_window(self, task_id, version, pairing, *, start=True):
+        """The local owner selects a window. The original specialist does all account work."""
+        if (not re.fullmatch(r"[0-9a-f]{64}", pairing.get("fingerprint", "")) or
+                not isinstance(pairing.get("file"), str) or not pairing["file"]):
+            raise TaskConflict("缺少已配对的猎聘附件。")
+        with self._db.write() as conn:
+            task = _task(self._get(conn, task_id))
+            state = task.payload.get("mcp_session", {})
+            if (task.status != "paused" or task.pause_version != version or task.cancel_requested
+                    or (task.pause_detail or {}).get("action", {}).get("kind") != "review_record"
+                    or state.get("bundle", {}).get("provider") != "liepin" or state.get("reviewed")
+                    or conn.execute("SELECT 1 FROM task_deliveries WHERE task_id=?", (task_id,)).fetchone()):
+                raise TaskConflict("配对时原任务已变化。")
+            payload = {**task.payload, "mcp_session": {**state, "project_desktop": pairing, "prepare_projects": start}}
+            if not start:
+                return _task(conn.execute("UPDATE tasks SET payload=? WHERE task_id=? RETURNING *", (_json(payload), task_id)).fetchone())
+            return _task(conn.execute("UPDATE tasks SET payload=?,status='queued',approval=NULL,pause_detail=NULL "
+                                      "WHERE task_id=? RETURNING *", (_json(payload), task_id)).fetchone())
+
+    def pin_mcp_account(self, lease, revision):
+        root = self._db.path.parent
+        with mcp_task_accounts.account_transaction(self._db, lease.task) as conn:
+            task = _task(self._live_lease(conn, lease, self._clock()))
+            permission = mcp_task_accounts.current_permission(conn, root, task)
+            if task.cancel_requested or not permission or permission["version"] != revision:
+                raise TaskConflict("原账号授权已变化。")
+            grant = conn.execute("SELECT revision,ciphertext FROM task_mcp_grants WHERE task_id=?", (task.task_id,)).fetchone()
+            if grant:
+                if grant["revision"] != revision:
+                    raise TaskConflict("原账号授权版本已变化。")
+                return grant["ciphertext"]
+            if not permission["ciphertext"] or not mcp_task_accounts.before_first_account(conn, task):
+                return None
+            sealed = mcp_task_accounts.task_ciphertext(root, task, permission)
+            conn.execute("INSERT INTO task_mcp_grants VALUES(?,?,?)", (task.task_id, revision, sealed))
+            return sealed
+
+    def authorize_mcp(self, task_id, version, revision, ciphertext, *, shared=None):
+        root = self._db.path.parent
+        with (mcp_task_accounts.account_transaction(self._db, self.get(task_id)) if shared else self._db.write()) as conn:
+            task = _task(self._get(conn, task_id))
+            detail = task.pause_detail or {}
+            if (task.status != "paused" or task.pause_version != version or task.cancel_requested
+                    or detail.get("kind") != "connection_authorization" or detail.get("connector") != "account_mcp"
+                    or task.payload["mcp_session"]["bundle"]["revision"] != revision):
+                raise TaskConflict("本次授权请求已失效。")
+            if shared:
+                permission = mcp_task_accounts.current_permission(conn, root, task)
+                scope = ("id", "version", "bot_id", "binding", "epoch", "generation")
+                if not permission or tuple(permission[k] for k in scope) != shared[1:]:
+                    raise TaskConflict("绑定期间用户的使用授权已变化。")
+                # A newer login may have selected a different account while this form was open.
+                if not mcp_task_accounts.can_refresh_shared(conn, root, task, permission):
+                    shared = None
+            if shared:
+                changed = conn.execute("""UPDATE capability_permissions SET ciphertext=? WHERE id=? AND version=?
+                    AND bot_id=? AND binding=? AND epoch=? AND enabled=1 AND EXISTS(SELECT 1 FROM capability_packages p
+                    WHERE p.id=capability_permissions.id AND p.active=capability_permissions.version AND blocked=0 AND generation=?)""", shared).rowcount
+                if not changed:
+                    raise TaskConflict("绑定期间用户的使用授权已变化。")
+                for row in mcp_task_accounts.waiting_rows(conn, task, permission):
+                    waiting = _task(row)
+                    try:
+                        matching = mcp_task_accounts.current_permission(conn, root, waiting)
+                    except PermissionError:
+                        continue  # Its private-message binding is no longer active.
+                    if matching and mcp_task_accounts.before_first_account(conn, waiting):
+                        conn.execute("UPDATE tasks SET status='queued',pause_detail=NULL,approval=NULL WHERE task_id=?", (waiting.task_id,))
+            conn.execute("INSERT OR REPLACE INTO task_mcp_grants VALUES(?,?,?)", (task_id, revision, ciphertext))
+            return _task(conn.execute("UPDATE tasks SET status='queued',pause_detail=NULL,approval=NULL "
+                                      "WHERE task_id=? RETURNING *", (task_id,)).fetchone())
+
+    def connection_inventory(self, bot_id: str, binding: str) -> list[dict]:
+        """Service counts for the Bot and the verified owner requesting them."""
         with self._db.connect() as conn:
             rows = conn.execute(
-                """SELECT connector, provider, COUNT(*) AS accounts FROM connection_grants
-                   WHERE bot_id=? GROUP BY connector, provider ORDER BY connector, provider""", (bot_id,),
+                """SELECT connector, provider, COUNT(*) AS accounts FROM connection_accounts
+                   WHERE binding=? AND bot_id=? GROUP BY connector, provider ORDER BY connector, provider""",
+                (binding, bot_id),
             )
             return [dict(row) for row in rows]
 
-    def connection_grants(self, bot_id: str, connector: str, provider: str) -> dict[str, bytes]:
+    def connection_grants(self, bot_id: str, connector: str, provider: str, binding: str) -> dict[str, bytes]:
         with self._db.connect() as conn:
             rows = conn.execute(
-                "SELECT account, ciphertext FROM connection_grants WHERE bot_id=? AND connector=? AND provider=?",
-                (bot_id, connector, provider),
+                """SELECT account, ciphertext FROM connection_accounts
+                   WHERE binding=? AND bot_id=? AND connector=? AND provider=?""",
+                (binding, bot_id, connector, provider),
             )
             return {row["account"]: row["ciphertext"] for row in rows}
 
+    def original_notification_grant(self, subscription: str, bot: str, provider: str, account: str) -> bytes | None:
+        from .notifications import Notifications
+        if not Notifications(self._db.path.parent).is_original_mail_subscription(subscription, bot, provider, account):
+            return None
+        with self._db.connect() as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='connection_grants'").fetchone():
+                return None
+            row = conn.execute("""SELECT ciphertext FROM connection_grants
+                WHERE bot_id=? AND connector='imap' AND provider=? AND account=?""", (bot, provider, account)).fetchone()
+            return row[0] if row else None
+
     def finish_connection(self, task_id: str, pause_version: int, *, connector: str, provider: str,
-                          account: str, ciphertext: bytes, result: dict) -> Task:
+                          binding: str, account: str, ciphertext: bytes, result: dict) -> Task:
         """Commit the verified binding and its completion receipt together."""
         with self._db.write() as conn:
             row = self._get(conn, task_id)
             task = _task(row)
+            if task_binding(self._db.path.parent, task) != binding:
+                raise TaskConflict("本次连接的账号归属已变化。")
             detail = task.pause_detail or {}
             if (task.status != "paused" or task.cancel_requested or task.pause_version != pause_version
                     or task.payload.get("kind") != "connection" or detail.get("kind") != "connection_authorization"
                     or detail.get("connector") != connector or detail["plan"]["provider"] != provider):
                 raise TaskConflict("授权请求已失效，请刷新任务。")
             conn.execute(
-                """INSERT INTO connection_grants VALUES (?,?,?,?,?) ON CONFLICT(bot_id,connector,provider,account)
+                """INSERT INTO connection_accounts VALUES (?,?,?,?,?,?) ON CONFLICT(binding,bot_id,connector,provider,account)
                    DO UPDATE SET ciphertext=excluded.ciphertext""",
-                (task.payload["bot_id"], connector, provider, account, ciphertext),
+                (binding, task.payload["bot_id"], connector, provider, account, ciphertext),
             )
             updated = conn.execute(
                 "UPDATE tasks SET status='completed', result=?, pause_detail=NULL WHERE task_id=? RETURNING *",
@@ -1111,7 +1427,7 @@ class TaskQueue:
             return conn.execute("SELECT 1 FROM tasks WHERE dedup_key = ?", (dedup_key,)).fetchone() is not None
 
     def events(self, after: int = 0, *, task_id: str | None = None, limit: int = 100,
-               web_owner: str | None = None) -> tuple[TaskEvent, ...]:
+               web_owner: str | None = None, recent: bool = False) -> tuple[TaskEvent, ...]:
         if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("Event cursor must be nonnegative and page size between 1 and 1000")
         with self._db.connect() as conn:
@@ -1119,10 +1435,11 @@ class TaskQueue:
                 """SELECT * FROM task_events WHERE cursor > ? AND (? IS NULL OR task_id = ?)
                    AND (? IS NULL OR EXISTS (SELECT 1 FROM web_task_scope s WHERE s.task_id=task_events.task_id
                        AND NOT s.mobile AND (s.owner IS NULL OR s.owner=?)))
-                   ORDER BY cursor LIMIT ?""",
+                   ORDER BY cursor """ + ("DESC" if recent else "ASC") + " LIMIT ?",
                 (after, task_id, task_id, web_owner, web_owner, limit),
             )
-            return tuple(_event(row) for row in rows)
+            page = tuple(_event(row) for row in rows)
+            return page[::-1] if recent else page
 
     @staticmethod
     def _get(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row:
@@ -1177,13 +1494,33 @@ class TaskQueue:
         pause_detail: str | None = None,
         steer_version: int | None = None,
         useful_output: bool | None = None,
+        checkpoint: Mapping[str, Any] | None = None,
+        wait_for_account: bool = False,
+        wait_for_registration: bool = False,
     ) -> Task:
-        with self._db.write() as conn:
+        check_grant = wait_for_account or wait_for_registration
+        with (mcp_task_accounts.account_transaction(self._db, lease.task) if check_grant else self._db.write()) as conn:
             current = self._live_lease(conn, lease, self._clock())
             if current["cancel_requested"]:
                 status, result, error, pause_detail = "cancelled", None, None, None
             elif steer_version is not None and current["steer_version"] != steer_version:
                 raise TaskSteered(f"A new steering command arrived for task {lease.task.task_id!r}")
+            elif wait_for_registration and not current["steer_version"]:
+                if mcp_task_accounts.covered_read_registration(conn, self._db.path.parent, _task(current), json.loads(pause_detail)):
+                    status, pause_detail = "queued", None
+            elif wait_for_account:
+                task = _task(current)
+                permission = mcp_task_accounts.current_permission(conn, self._db.path.parent, task)
+                if not permission:
+                    raise TaskConflict("当前账号复用授权已变化。")
+                if mcp_task_accounts.before_first_account(conn, task):
+                    if permission["ciphertext"]:
+                        status, pause_detail = "queued", None
+                    else:
+                        pause_detail = _json({**json.loads(pause_detail), "await_first_shared_account": True})
+            if checkpoint is not None and status == "paused":
+                payload = {**json.loads(current["payload"]), **checkpoint}
+                conn.execute("UPDATE tasks SET payload=? WHERE task_id=?", (_json(payload), lease.task.task_id))
             row = conn.execute(
                 """
                 UPDATE tasks SET status = ?, result = ?, error = ?, pause_detail = ?,

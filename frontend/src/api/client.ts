@@ -7,6 +7,11 @@ import type {
   BotBindingMode,
   BotDetail,
   BotSummary,
+  CapabilityAccess,
+  CapabilityGrant,
+  CapabilityInventory,
+  CommunityRecipe,
+  CommunitySource,
   DiscoveredAcpProvider,
   GcReport,
   HealthInfo,
@@ -68,6 +73,32 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getHealth: () => requestJson<HealthInfo>("/api/v1/health"),
+
+  packageCommunityBot: (body: { bot_id: string; version: number; public_prompt: string; skills: string[]; dependencies: Record<string,string> }) =>
+    requestJson<{issuer: string; package: Record<string, unknown>}>("/api/v1/community/package", {method: "POST", body: JSON.stringify(body)}),
+  verifyCommunityFile: (file: Record<string, unknown>) =>
+    requestJson<{url: string}>("/api/v1/community/file", {method: "POST", body: JSON.stringify({package: file})}),
+  previewCommunityInstall: (ticket: string) =>
+    requestJson<{source: CommunitySource; recipe: CommunityRecipe; installer: string; issuer: string}>("/api/v1/community/preview", {method: "POST", body: JSON.stringify({ticket})}),
+  installCommunityBot: (ticket: string, sha256: string) =>
+    requestJson<{bot_id: string; recorded: boolean; first_sharer: string | null; receipt_error: string | null}>("/api/v1/community/install", {method: "POST", body: JSON.stringify({ticket, sha256})}),
+
+  listCapabilities: (signal?: AbortSignal) => requestJson<CapabilityInventory>("/api/v1/capabilities", { signal }),
+
+  discoverCapabilities: (service: string, requires: CapabilityAccess) =>
+    requestJson<CapabilityInventory>("/api/v1/capabilities/discover", {
+      method: "POST", body: JSON.stringify({ service, requires }),
+    }),
+
+  setCapabilityState: (id: string, version: string, generation: number, status: "registered" | "disabled") =>
+    requestJson<CapabilityInventory>(`/api/v1/capabilities/${encodeURIComponent(id)}/state`, {
+      method: "POST", body: JSON.stringify({ version, generation, status }),
+    }),
+
+  setCapabilityGrant: (id: string, version: string, generation: number, grant: CapabilityGrant, enabled: boolean) =>
+    requestJson<CapabilityInventory>(`/api/v1/capabilities/${encodeURIComponent(id)}/grants`, {
+      method: "POST", body: JSON.stringify({ version, generation, bot_id: grant.bot_id, binding: grant.binding, enabled }),
+    }),
 
   listBots: () => requestJson<BotSummary[]>("/api/v1/bots"),
   getBot: (botId: string) => requestJson<BotDetail>(`/api/v1/bots/${encodeURIComponent(botId)}`),
@@ -137,11 +168,15 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  listTasks: (params?: { status?: string; pool?: string; bot_id?: string }) => {
+  listTasks: (params?: { status?: string; pool?: string; bot_id?: string; dialog_id?: string; ids?: string[]; before?: string; limit?: number }) => {
     const query = new URLSearchParams();
     if (params?.status) query.set("status", params.status);
     if (params?.pool) query.set("pool", params.pool);
     if (params?.bot_id) query.set("bot_id", params.bot_id);
+    if (params?.dialog_id) query.set("dialog_id", params.dialog_id);
+    if (params?.before) query.set("before", params.before);
+    if (params?.limit) query.set("limit", String(params.limit));
+    params?.ids?.forEach(id => query.append("id", id));
     const qs = query.toString();
     return requestJson<TaskSummary[]>(`/api/v1/tasks${qs ? `?${qs}` : ""}`);
   },
@@ -206,13 +241,20 @@ export const api = {
   cancelTask: (taskId: string) =>
     requestJson<TaskDetail>(`/api/v1/tasks/${encodeURIComponent(taskId)}/cancel`, { method: "POST", body: "{}" }),
 
+  requestNotificationLink: (taskId: string) =>
+    requestJson<{ command: string }>(`/api/v1/tasks/${encodeURIComponent(taskId)}/notification-access`, { method: "POST" }),
+
+  notificationStatus: (taskId: string, revoke = false) =>
+    requestJson<{ summary: string; notification_access: { linked: boolean } }>(
+      `/api/v1/tasks/${encodeURIComponent(taskId)}/notification-access`, { method: revoke ? "DELETE" : "GET" }),
+
   resumeTask: (taskId: string, pauseVersion?: number | null, clarification?: string) =>
     requestJson<TaskDetail>(`/api/v1/tasks/${encodeURIComponent(taskId)}/resume`, {
       method: "POST",
       body: JSON.stringify({ pause_version: pauseVersion ?? undefined, clarification }),
     }),
 
-  approveTask: (taskId: string, body: { pause_version: number; action_sha256: string }) =>
+  approveTask: (taskId: string, body: { pause_version: number; action_sha256: string; use_once?: boolean }) =>
     requestJson<TaskDetail>(`/api/v1/tasks/${encodeURIComponent(taskId)}/approve`, {
       method: "POST",
       body: JSON.stringify(body),
@@ -254,9 +296,10 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  listEvents: (params?: { after?: number; task_id?: string; limit?: number }) => {
+  listEvents: (params?: { after?: number; task_id?: string; limit?: number; recent?: boolean }) => {
     const query = new URLSearchParams();
     if (params?.after != null) query.set("after", String(params.after));
+    if (params?.recent) query.set("recent", "1");
     if (params?.task_id) query.set("task_id", params.task_id);
     if (params?.limit != null) query.set("limit", String(params.limit));
     const qs = query.toString();

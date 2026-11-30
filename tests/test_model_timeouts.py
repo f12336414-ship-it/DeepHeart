@@ -9,6 +9,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -17,10 +18,143 @@ import pytest
 from openai import APIStatusError, APITimeoutError
 
 from deepheart.capabilities.assistant.assistance import choose_role
+from deepheart.capabilities.acp_shared import answer_text
+from deepheart.capabilities.assistant import acp_adapter
+from deepheart.capabilities.assistant.acp_adapter import AcpAssistantAdapter
+from deepheart.runtime.acp import AcpBlockedError, AcpExecutionError, AcpTurnTimeout
 from deepheart.runtime.models.client import _ModelBudgetCallback, configured_model
 from deepheart.runtime.models.gateway import _Endpoint, _MODEL_PATH, _ModelHandler, _model_capability
 from deepheart.runtime.models.model_router import BudgetStore, ModelRequest, ModelRouter, ModelSpec, ModelSpend, ModelUnavailable
 from deepheart.runtime.storage.store import EffectStore
+
+
+@pytest.mark.parametrize("interruption", ["shutdown-error", "shutdown-result", "user-cancel"])
+def test_interrupted_tool_selection_survives_worker_restart(tmp_path, monkeypatch, interruption):
+    from deepheart.workflows import connector_selection, worker
+
+    def new_worker(name):
+        return worker.CodingWorker(tmp_path, name, lambda: pytest.fail("unexpected tool execution"), pool="light")
+
+    first = new_worker("before-restart")
+    task = first.queue.submit({"choose_tool": True, "bot_id": "analyst", "request": "Ask a test question"})
+    shutdown = Event()
+    monkeypatch.setattr(worker, "_SHUTDOWN_GRACE_SECONDS", 0)
+    monkeypatch.setattr(worker, "_CONTROL_SECONDS", .01)
+    clarification = {"tool": "clarify", "arguments": {"question": "Which report?"}}
+
+    def interrupted(root, stores, task, cancel, model_factory):
+        if interruption == "user-cancel":
+            first.queue.cancel(task.task_id)
+        else:
+            shutdown.set()
+        assert cancel.wait(3)
+        if interruption == "shutdown-result":
+            return clarification
+        raise AcpExecutionError("planning stopped")
+
+    monkeypatch.setattr(connector_selection, "select_tool", interrupted)
+    result = first.run_once(shutdown=shutdown)
+    assert result.status == ("cancelled" if interruption == "user-cancel" else "queued")
+    assert "tool_call" not in result.payload
+    second = new_worker("after-restart")
+    monkeypatch.setattr(connector_selection, "select_tool", lambda *_: clarification)
+    if interruption == "user-cancel":
+        assert second.run_once() is None
+    else:
+        resumed = second.run_once()
+        assert resumed.task_id == task.task_id and resumed.status == "paused"
+        assert resumed.pause_detail["summary"] == "Which report?"
+        assert second.run_once() is None
+
+
+def test_anonymous_acp_retry_preamble_is_not_a_user_answer_or_a_failed_plan():
+    warning = '⚠ API error (attempt 1): request failed: Post "https://example.invalid/chat": EOF'
+    noisy = warning + "\r\n\r\n" + warning.replace("1", "2") + "\n"
+    assert answer_text(SimpleNamespace(text=noisy + "A-52")) == "A-52"
+    assert not answer_text(SimpleNamespace(text=noisy))
+    quoted = "原始记录\n" + warning
+    assert answer_text(SimpleNamespace(text=quoted)) == quoted
+    response = SimpleNamespace(text=noisy + '{"tool":"conversation"}', stop_reason="end_turn")
+    client = SimpleNamespace(profile=SimpleNamespace(timeout_seconds=60), preflight=lambda: None,
+                             run_turn=lambda *args, **kwargs: response)
+    assert AcpAssistantAdapter(client).select_tool("sys", "question") == {"tool": "conversation"}
+
+
+@pytest.mark.parametrize("fault", ["timeout", "handshake_timeout", "json", "both_timeout", "cancel", "blocked"])
+def test_acp_tool_free_planning_recovers_once_without_repeating_work(fault):
+    attempts, stop = [], Event()
+
+    def run_turn(request, *, permission_handler, cancel_event):
+        assert permission_handler.policy == "deny_all" and cancel_event is stop
+        if attempts:
+            assert 45 < request.timeout_seconds <= 600
+        else:
+            assert 0 < request.timeout_seconds <= 45
+        assert all(previous.cwd != request.cwd for previous in attempts)
+        attempts.append(request)
+        if fault == "blocked":
+            raise AcpBlockedError("authorization required")
+        if fault == "handshake_timeout" and len(attempts) == 1:
+            raise AcpBlockedError("timed out opening session") from TimeoutError()
+        if fault == "cancel":
+            stop.set()
+            raise AcpTurnTimeout("deadline")
+        if fault == "both_timeout" or (fault == "timeout" and len(attempts) == 1):
+            raise AcpTurnTimeout("deadline")
+        text = "{" if fault == "json" and len(attempts) == 1 else '{"tool":"conversation"}'
+        return SimpleNamespace(text=text, stop_reason="end_turn")
+
+    client = SimpleNamespace(profile=SimpleNamespace(timeout_seconds=600), preflight=lambda: None, run_turn=run_turn)
+    adapter = AcpAssistantAdapter(client)
+    if fault == "blocked":
+        with pytest.raises(AcpBlockedError):
+            adapter.select_tool("system", "request", cancel_event=stop)
+        assert len(attempts) == 1
+    elif fault == "cancel":
+        with pytest.raises(AcpExecutionError, match="取消"):
+            adapter.select_tool("system", "request", cancel_event=stop)
+        assert len(attempts) == 1
+    elif fault == "both_timeout":
+        with pytest.raises(AcpTurnTimeout):
+            adapter.select_tool("system", "request", cancel_event=stop)
+        assert len(attempts) == 2
+    else:
+        assert adapter.select_tool("system", "request", cancel_event=stop) == {"tool": "conversation"}
+        assert len(attempts) == 2 and attempts[0].prompt == attempts[1].prompt == "request"
+
+
+def test_planning_retry_honors_callers_remaining_timeout(monkeypatch):
+    now, limits = [10.0], []
+    monkeypatch.setattr(acp_adapter, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def run_turn(request, **kwargs):
+        limits.append(request.timeout_seconds)
+        now[0] += 8
+        return SimpleNamespace(stop_reason="end_turn", text="invalid" if len(limits) == 1 else "{}")
+
+    client = SimpleNamespace(profile=SimpleNamespace(timeout_seconds=600), preflight=lambda: None, run_turn=run_turn)
+    assert AcpAssistantAdapter(client).select_tool("system", "request", timeout_seconds=12) == {}
+    assert limits == [12, 4]
+
+
+def test_tool_selection_shares_one_short_deadline_without_limiting_document_turns(monkeypatch):
+    now, calls = [100.0], []
+    monkeypatch.setattr(acp_adapter, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    def run_turn(request, **kwargs):
+        calls.append(request)
+        if len(calls) == 1:
+            now[0] += request.timeout_seconds
+            raise AcpTurnTimeout("slow route")
+        return SimpleNamespace(stop_reason="end_turn", text="{}")
+
+    client = SimpleNamespace(profile=SimpleNamespace(timeout_seconds=600), preflight=lambda: None, run_turn=run_turn)
+    adapter = AcpAssistantAdapter(client)
+    assert adapter.select_tool("system", "request") == {}
+    assert len(calls) == 2 and sum(call.timeout_seconds for call in calls) <= 60
+    assert all(call.reasoning_effort == "low" for call in calls)
+    assert adapter.structured_reply("system", "draft a report") == {}
+    assert calls[-1].timeout_seconds == 600 and calls[-1].reasoning_effort is None
 
 
 class _UnixClient(http.client.HTTPConnection):

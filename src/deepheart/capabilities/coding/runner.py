@@ -24,7 +24,9 @@ from deepheart.runtime.acp import (
     resolve_bot_execution,
 )
 from deepheart.runtime.models.gateway import _AgentName, _Endpoint, _LAST_CAPABILITY_DIAGNOSTICS, _model_capability
-from deepheart.runtime.models.model_router import BudgetLimit, ModelRouter, ModelUnavailable
+from deepheart.runtime.models.model_router import (
+    BudgetLimit, ModelRequest, ModelRouter, ModelUnavailable, acp_model, role_model_requirements,
+)
 from deepheart.runtime.sandbox import LinuxSandbox, ToolBlockedError, ToolExecutionError
 
 from .acp_adapter import AcpCodingAdapter
@@ -32,7 +34,6 @@ from .types import CodeResult, ReviewResult, TestResult
 
 if TYPE_CHECKING:
     from deepheart.memory.memory import MemoryPrincipal, MemoryStore
-    from deepheart.runtime.models.model_router import ModelRequest
 
 RoleToolName = Literal["codex", "claude", "agy", "acp"]
 
@@ -230,25 +231,23 @@ class ToolRunner:
             raise ToolBlockedError("DeepHeart session directory requires controller ownership and mode 0700")
         return self.state_dir.resolve()
 
-    def _resolve_acp_model(self, routing: ModelRequest | None, fallback_model: str) -> str | None:
-        fallback = fallback_model.strip() or None
-        if routing is None:
-            return fallback
+    def _route_model(self, routing: ModelRequest | None, role: str, protocol: str, *, fallback: str | None = None):
         try:
             router = (self._model_router() if self._model_router is not None
                       else ModelRouter.from_environment(self.state_dir.parent / "models.sqlite"))
+            request = routing or ModelRequest(f"direct-{role}:{uuid.uuid4().hex}", role,
+                                              required=role_model_requirements(role),
+                                              tier="reasoning" if role == "reviewer" else "workhorse")
+            if protocol == "acp":
+                return acp_model(router, request, fallback=fallback), None
             if router is not None:
-                try:
-                    return router.prepare(routing, protocol="acp").spec.name
-                except ModelUnavailable:
-                    if routing.explicit_model is not None:
-                        raise
-                    return fallback
-            if routing.explicit_model is not None:
+                spend = router.prepare(request, protocol=protocol)
+                return spend.spec.name, spend
+            if request.explicit_model is not None:
                 raise ModelUnavailable("The task's explicit model requires DEEPHEART_MODEL_ROUTER_CONFIG")
+            return fallback, None
         except (ValueError, ModelUnavailable, BudgetLimit) as exc:
             raise ToolBlockedError(str(exc)) from exc
-        return fallback
 
     def code(
         self, prompt: str, worktree: Path, inputs: Path | None = None, session_id: str | None = None,
@@ -259,7 +258,7 @@ class ToolRunner:
             if self.acp_coder is None:
                 raise ToolBlockedError("coder tool is configured as acp without an ACP adapter")
             self._preflight_roles(("coder",))
-            model = self._resolve_acp_model(routing, self.coder_model)
+            model, _ = self._route_model(routing, "coder", "acp", fallback=self.coder_model.strip() or None)
             return self.acp_coder.code(
                 prompt,
                 worktree,
@@ -313,7 +312,7 @@ class ToolRunner:
             if self.acp_reviewer is None:
                 raise ToolBlockedError("reviewer tool is configured as acp without an ACP adapter")
             self._preflight_roles(("reviewer",))
-            model = self._resolve_acp_model(routing, self.reviewer_model)
+            model, _ = self._route_model(routing, "reviewer", "acp", fallback=self.reviewer_model.strip() or None)
             return self.acp_reviewer.review(
                 prompt,
                 worktree,
@@ -362,18 +361,7 @@ class ToolRunner:
         name = self.reviewer_tool if review else self.coder_tool
         claude_restricted = name == "claude" and self._claude_restricted
         endpoint = _Endpoint.from_environment(name)
-        spend = None
-        if routing is not None:
-            try:
-                router = (self._model_router() if self._model_router is not None
-                          else ModelRouter.from_environment(self.state_dir.parent / "models.sqlite"))
-                if router is not None:
-                    spend = router.prepare(routing, protocol=name)
-                    model = spend.spec.name
-                elif routing.explicit_model is not None:
-                    raise ModelUnavailable("The task's explicit model requires DEEPHEART_MODEL_ROUTER_CONFIG")
-            except (ValueError, ModelUnavailable, BudgetLimit) as exc:
-                raise ToolBlockedError(str(exc)) from exc
+        model, spend = self._route_model(routing, "reviewer" if review else "coder", name, fallback=model)
         _check_wire_model(name, model)
         _LAST_CAPABILITY_DIAGNOSTICS.value = None
         capability = (_model_capability(endpoint, model, self.agent_timeout, spend=spend) if spend is not None

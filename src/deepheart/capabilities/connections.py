@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import ssl
+import time
 import urllib.error
 import urllib.request
 import urllib.parse
@@ -230,6 +231,30 @@ class IssueLookupError(ValueError):
     """A safe failure to read GitHub issues."""
 
 
+def _github_rejection(error: urllib.error.HTTPError) -> str:
+    headers = error.headers or {}
+    retry = headers.get("Retry-After", "").strip()
+    reset = headers.get("X-RateLimit-Reset", "").strip()
+    exhausted = headers.get("X-RateLimit-Remaining") == "0"
+    seconds = int(retry) if re.fullmatch(r"[0-9]{1,10}", retry) else None
+    limited = error.code == 429 or exhausted or seconds is not None
+    if seconds is None and exhausted and re.fullmatch(r"[0-9]{1,11}", reset):
+        seconds = int(reset) - int(time.time())
+    if not limited:
+        try:
+            body = json.loads(error.read(4096))
+        except (OSError, ValueError):
+            body = {}
+        message = body.get("message") if isinstance(body, dict) else None
+        limited = isinstance(message, str) and any(
+            phrase in message.lower() for phrase in ("secondary rate limit", "api rate limit exceeded")
+        )
+    if limited:
+        wait = f"请在 {seconds} 秒后重试。" if seconds and seconds > 0 else "请稍后重试。"
+        return f"GitHub 已对 issue 查询限流（HTTP {error.code}）。{wait}"
+    return f"GitHub 拒绝了这次 issue 查询（HTTP {error.code}）。"
+
+
 class GitHubConnector:
     name = "github"
     default_provider = "github.com"
@@ -275,6 +300,9 @@ class GitHubConnector:
         try:
             data = json.loads(_get("https://api.github.com/search/issues?" + params, headers))
         except urllib.error.HTTPError as exc:
+            if exc.code in (403, 429):
+                with exc:
+                    raise IssueLookupError(_github_rejection(exc)) from None
             if exc.code in (401, 404, 422) and not secret:
                 raise ConnectionUnavailable("GitHub 未允许公开查询该目标，请检查仓库名称或授权访问。") from None
             raise IssueLookupError(f"GitHub 查询失败（HTTP {exc.code}）。") from None

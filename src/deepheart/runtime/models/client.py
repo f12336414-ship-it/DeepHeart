@@ -55,7 +55,10 @@ class _ModelBudgetCallback(BaseCallbackHandler):
         spend = self._spend
         with self._gate:
             self._sequence += 1
-            request_id = json.dumps([spend.operation_id, "chat", spend.spec.id, self._sequence])
+            identity = [spend.operation_id, "chat", spend.spec.id, self._sequence]
+            if spend.invocation_id is not None:
+                identity.append(spend.invocation_id)
+            request_id = json.dumps(identity)
             reservation = spend.router.budget.reserve(
                 request_id, spend.spec, spend.spec.upper_bound(spend.spec.max_output_tokens),
             )
@@ -176,7 +179,8 @@ def invoke_structured(
 
         matching = router.candidates(routing, protocol="internal")
         chain, *fallbacks = [
-            bind(_init_model(spec.name, ModelSpend(router, spec, routing.operation_id), queue_intake=queue_actions is not None))
+            bind(_init_model(spec.name, ModelSpend(router, spec, routing.operation_id, routing.invocation_id),
+                             queue_intake=queue_actions is not None))
             for spec in matching[:MAX_ASSISTANT_MODEL_CANDIDATES]
         ]
         if fallbacks:

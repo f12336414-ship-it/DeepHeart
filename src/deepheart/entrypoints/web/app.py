@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import ipaddress
 import json
+import logging
+import mimetypes
 import secrets
 import sqlite3
 from pathlib import Path
 from typing import Any, Callable, TypeVar
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import anyio
@@ -18,10 +21,11 @@ from pydantic import BaseModel, ValidationError
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from deepheart.bots.registry import RegistryConflict
+from deepheart.bots import community
 from deepheart.capabilities.coding.runner import ToolBlockedError
 from deepheart.memory.memory import MemoryConflict
 from deepheart.runtime.errors import RelayError, TaskNotFound
@@ -35,9 +39,16 @@ from .schemas import (
     ApproveTaskRequest,
     BrowserContinueRequest,
     CancelTaskRequest,
+    CapabilityGrantRequest,
+    CapabilityStateRequest,
     ConfirmCandidateRequest,
+    CommunityFileRequest,
+    CommunityInstallRequest,
+    CommunityPackageRequest,
+    CommunityTicketRequest,
     CreateBotRequest,
     CreateRuleRequest,
+    DiscoverCapabilityRequest,
     GcRequest,
     ImportRecipeRequest,
     InspectAcpRequest,
@@ -77,6 +88,8 @@ def _set_browser_cookie(response, request, token):
 
 
 def _error_response(exc: BaseException) -> JSONResponse:
+    if isinstance(exc, ConnectionError):
+        return JSONResponse({"error": str(exc)}, status_code=503)
     if isinstance(exc, ValidationError):
         return JSONResponse({"error": "Invalid request payload", "details": exc.errors()}, status_code=422)
     if isinstance(exc, (KeyError, TaskNotFound)):
@@ -174,8 +187,41 @@ def create_app(
 
         return endpoint
 
-    async def api_health(_request: Request) -> dict[str, Any]:
-        return await _run_sync(service.health)
+    async def api_health(request: Request) -> dict[str, Any]:
+        return await _run_sync(service.health, _web_owner(request))
+
+    def local_endpoint(fn, schema=None, *, with_binding=True):
+        async def endpoint(request: Request) -> JSONResponse:
+            try:
+                peer = ipaddress.ip_address(request.client.host) if request.client else None
+            except ValueError:
+                peer = None
+            if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped:
+                peer = peer.ipv4_mapped
+            if not peer or not peer.is_loopback or request.url.hostname not in _LOOPBACK_HOSTS:
+                raise PermissionError("请在本机 DeepHeart 控制台操作。")
+            origin = request.headers.get("origin")
+            if origin and origin != str(request.base_url).rstrip("/") and not (cors_dev and origin in _DEV_ORIGINS):
+                raise PermissionError("请在本机控制台页面操作。")
+            if "X-DeepHeart-Form" in request.headers:
+                raise PermissionError("任务授权页仅可操作对应任务。")
+            token = request.cookies.get("deepheart_browser") or secrets.token_urlsafe(32)
+            args = ["web:" + hashlib.sha256(token.encode()).hexdigest()] if with_binding else []
+            if "entry_id" in request.path_params:
+                args.append(request.path_params["entry_id"])
+            if schema is not None:
+                if request.headers.get("content-type", "").split(";")[0] != "application/json":
+                    raise HTTPException(415, "请使用 JSON 提交能力配置。")
+                args.append(await _parse_json(request, schema))
+            data = await _run_sync(fn, *args)
+            response = JSONResponse(data, headers={"Cache-Control": "no-store"})
+            if not request.cookies.get("deepheart_browser"):
+                _set_browser_cookie(response, request, token)
+            return response
+        return _handle(endpoint)
+
+    async def community_home(_request):
+        return RedirectResponse(community.origin() + "/")
 
     async def api_discover_acp(_request: Request) -> dict[str, Any]:
         return await _run_sync(service.discover_acp_providers)
@@ -287,10 +333,18 @@ def create_app(
         status = request.query_params.get("status") or None
         pool = request.query_params.get("pool") or None
         bot_id = request.query_params.get("bot_id") or None
-        return await _run_sync(service.list_tasks, status=status, pool=pool, bot_id=bot_id, web_owner=_web_owner(request))
+        return await _run_sync(service.list_tasks, status=status, pool=pool, bot_id=bot_id, web_owner=_web_owner(request),
+                               before=request.query_params.get("before"), limit=int(request.query_params.get("limit", 50)),
+                               dialog_id=request.query_params.get("dialog_id"), ids=tuple(request.query_params.getlist("id")))
 
     async def api_get_task(request: Request) -> dict[str, Any]:
         return await _run_sync(service.get_task, request.path_params["task_id"])
+
+    async def api_notification_access(request: Request) -> Response:
+        if request.url.hostname not in _LOOPBACK_HOSTS or "X-DeepHeart-Form" in request.headers:
+            raise PermissionError("请在本机网页的通知查询结果中操作。")
+        result = await _run_sync(service.notification_access, request.path_params["task_id"], _web_owner(request), request.method)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     async def api_submit_readonly(request: Request) -> JSONResponse:
         return await submit_dialog(request, service.submit_readonly)
@@ -372,6 +426,16 @@ def create_app(
     async def api_task_patch(request: Request) -> dict[str, Any]:
         return await _run_sync(service.get_task_patch, request.path_params["task_id"])
 
+    async def api_result_file(request: Request) -> Response:
+        artifact = await _run_sync(service.result_file, request.path_params["task_id"])
+        filename = quote(artifact.filename, safe="")
+        return Response(
+            artifact.content,
+            media_type=mimetypes.guess_type(artifact.filename)[0] or "application/octet-stream",
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
+                     "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
     async def api_task_artifact(request: Request) -> dict[str, Any]:
         return await _run_sync(
             service.read_task_artifact,
@@ -387,10 +451,11 @@ def create_app(
         after = int(request.query_params.get("after", "0"))
         limit = int(request.query_params.get("limit", "100"))
         task_id = request.query_params.get("task_id") or None
-        return await _run_sync(service.list_events, after=after, task_id=task_id, limit=limit, web_owner=_web_owner(request))
+        return await _run_sync(service.list_events, after=after, task_id=task_id, limit=limit, web_owner=_web_owner(request),
+                               recent=request.query_params.get("recent") == "1")
 
     async def api_events_stream(request: Request) -> StreamingResponse:
-        after_raw = request.query_params.get("after") or request.headers.get("last-event-id") or "0"
+        after_raw = request.headers.get("last-event-id") or request.query_params.get("after") or "0"
         cursor = max(0, int(after_raw))
         task_id = request.query_params.get("task_id") or None
 
@@ -491,7 +556,19 @@ def create_app(
         )
 
     routes = [
+        Route("/community", _handle(community_home), methods=["GET"]),
+        Route("/api/v1/community/package", local_endpoint(service.community_package, CommunityPackageRequest), methods=["POST"]),
+        Route("/api/v1/community/file", local_endpoint(lambda req: community.verify_file(req.package), CommunityFileRequest, with_binding=False), methods=["POST"]),
+        Route("/api/v1/community/preview", local_endpoint(lambda req: community.preview(req.ticket), CommunityTicketRequest, with_binding=False), methods=["POST"]),
+        Route("/api/v1/community/install", local_endpoint(service.install_community_bot, CommunityInstallRequest, with_binding=False), methods=["POST"]),
         Route("/api/v1/health", _handle(api_health), methods=["GET"]),
+        Route("/api/v1/capabilities", local_endpoint(service.capability_inventory), methods=["GET"]),
+        Route("/api/v1/capabilities/discover", local_endpoint(service.discover_capabilities, DiscoverCapabilityRequest),
+              methods=["POST"]),
+        Route("/api/v1/capabilities/{entry_id}/state", local_endpoint(service.set_capability_state, CapabilityStateRequest),
+              methods=["POST"]),
+        Route("/api/v1/capabilities/{entry_id}/grants", local_endpoint(service.set_capability_grant, CapabilityGrantRequest),
+              methods=["POST"]),
         Route("/api/v1/acp/discover", _handle(api_discover_acp), methods=["GET"]),
         Route("/api/v1/acp/inspect", _handle(api_inspect_acp), methods=["POST"]),
         Route("/api/v1/acp/setup", _handle(api_quick_setup_acp), methods=["POST"]),
@@ -529,12 +606,14 @@ def create_app(
         Route("/api/v1/tasks/coding", _handle(api_submit_coding), methods=["POST"]),
         Route("/api/v1/tasks/browser", _handle(api_submit_browser), methods=["POST"]),
         Route("/api/v1/tasks/{task_id}", _handle(api_get_task), methods=["GET"]),
+        Route("/api/v1/tasks/{task_id}/notification-access", _handle(api_notification_access), methods=["GET", "POST", "DELETE"]),
         Route("/api/v1/tasks/{task_id}/steer", _handle(api_steer_task), methods=["POST"]),
         Route("/api/v1/tasks/{task_id}/cancel", _handle(api_cancel_task), methods=["POST"]),
         Route("/api/v1/tasks/{task_id}/resume", _handle(api_resume_task), methods=["POST"]),
         Route("/api/v1/tasks/{task_id}/approve", _handle(api_approve_task), methods=["POST"]),
         Route("/api/v1/tasks/{task_id}/browser-continue", _handle(api_browser_continue), methods=["POST"]),
         Route("/api/v1/tasks/{task_id}/patch", _handle(api_task_patch), methods=["GET"]),
+        Route("/api/v1/tasks/{task_id}/result/file", _handle(api_result_file), methods=["GET"]),
         Route("/api/v1/tasks/{task_id}/artifacts/{artifact_id}", _handle(api_task_artifact), methods=["GET"]),
         Route("/api/v1/tasks/{task_id}/publish", _handle(api_publish_task), methods=["POST"]),
         Route("/api/v1/events", _handle(api_events), methods=["GET"]),
@@ -555,9 +634,21 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: Starlette):
+        async def retry_receipts():
+            while True:
+                try:
+                    await _run_sync(service.flush_community_receipts)
+                except sqlite3.OperationalError:
+                    logging.getLogger(__name__).exception("Unable to read or update local community receipts")
+                await asyncio.sleep(60)
+
+        retry = asyncio.create_task(retry_receipts())
         try:
             yield
         finally:
+            retry.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await retry
             service.close()
 
     app = Starlette(

@@ -85,6 +85,15 @@ class SQLiteCheckpointProvider:
         )
         return threads[0] if threads else None
 
+    def existing_threads(self, threads: tuple[str, ...]) -> set[str]:
+        found = set()
+        for start in range(0, len(threads), 500):
+            group = threads[start:start + 500]
+            placeholders = ",".join("?" for _ in group)
+            found.update(self._read_task_threads(f"""SELECT DISTINCT thread_id FROM checkpoints
+                WHERE checkpoint_ns='' AND thread_id IN ({placeholders})""", group))
+        return found
+
     def _read_task_threads(self, query: str, values: tuple[str | int, ...]) -> tuple[str, ...]:
         if not self.has_relay():
             return ()

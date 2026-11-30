@@ -16,11 +16,20 @@ class NotificationQueue:
             local t = redis.call('TIME')
             local micros = t[1]*1000000 + t[2]
             local now = math.floor(micros/1000)
-            if tonumber(ARGV[2]) <= now then return 0 end
+            local expires = tonumber(ARGV[2])
+            if expires <= now then return 0 end
             redis.call('ZREMRANGEBYSCORE',KEYS[2],'-inf',micros-ARGV[3]*1000)
-            redis.call('HSETEX',KEYS[1],'PXAT',ARGV[2],'FIELDS',1,ARGV[1],ARGV[1])
-            redis.call('ZADD',KEYS[2],'NX',micros,ARGV[1])
-            redis.call('PEXPIRE',KEYS[2],ARGV[3])
+            local added = redis.call('HSETEX',KEYS[1],'FNX','PXAT',expires,'FIELDS',1,ARGV[1],ARGV[1])
+            if added == 0 then
+                if redis.call('ZSCORE',KEYS[2],ARGV[1]) then return 1 end
+                expires = redis.call('HPEXPIRETIME',KEYS[1],'FIELDS',1,ARGV[1])[1]
+            end
+            -- Append after the current tail even if the wall clock repeated or moved backward.
+            local tail = redis.call('ZRANGE',KEYS[2],-1,-1,'WITHSCORES')
+            if tail[2] then micros = math.max(micros,tonumber(tail[2])+1) end
+            redis.call('ZADD',KEYS[2],string.format('%.0f',micros),ARGV[1])
+            redis.call('PEXPIREAT',KEYS[2],expires,'NX')
+            redis.call('PEXPIREAT',KEYS[2],expires,'GT')
             return 1
         """)
         self._take = client.register_script("""

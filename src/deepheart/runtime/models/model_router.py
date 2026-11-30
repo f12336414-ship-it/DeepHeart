@@ -58,6 +58,23 @@ class ModelUnavailable(RuntimeError):
     """No enabled model meets the capability, health and scope constraints."""
 
 
+def acp_model(router: ModelRouter | None, request: ModelRequest, *, fallback: str | None = None) -> str | None:
+    """An ACP turn has optional retrospective usage and no enforceable per-turn token ceiling."""
+    if router is not None:
+        if router.budget.daily is not None or router.budget.monthly is not None:
+            raise BudgetLimit("当前 ACP 服务无法在调用前限制费用。启用模型预算时，请为该 Bot 绑定可计费的模型接口。")
+        try:
+            return router.prepare(request, protocol="acp").spec.name
+        except ModelUnavailable:
+            # A catalog of other protocols can coexist with a separately bound ACP account.
+            # Once ACP entries are declared, their health, capabilities and enabled flags govern the call.
+            if request.explicit_model is not None or any(item.protocol == "acp" for item in router.models):
+                raise
+    elif request.explicit_model is not None:
+        raise ModelUnavailable("The task's explicit model requires DEEPHEART_MODEL_ROUTER_CONFIG")
+    return fallback
+
+
 def model_selection(value: Mapping[str, str] | None, roles: Iterable[str]) -> dict[str, dict[str, str]]:
     """Return optional, canonical submission fields without rewriting legacy receipts."""
     if not value:
@@ -188,6 +205,7 @@ class ModelRequest:
     explicit_model: str | None = None
     previous_provider: str | None = None
     min_context: int = 0
+    invocation_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.operation_id or not self.role or self.tier not in MODEL_TIERS or self.priority not in range(4) or self.min_context < 0:
@@ -410,6 +428,7 @@ class ModelSpend:
     router: ModelRouter
     spec: ModelSpec
     operation_id: str
+    invocation_id: str | None = None
 
     def reserve(
         self,
@@ -485,6 +504,8 @@ class ModelRouter:
         if not eligible:
             raise ModelUnavailable(f"No {protocol} model satisfies the {request.role} request")
         budget = self.budget.status()
+        if budget.daily_limit == 0 or budget.monthly_limit == 0:
+            raise BudgetLimit(f"Model requests are disabled by the configured {budget.currency} budget")
         target = "reasoning" if request.rework else request.tier
         if request.priority == 3 and request.explicit_model is None and self._near_limit(budget):
             target = "fast"
@@ -502,7 +523,7 @@ class ModelRouter:
         )))
 
     def prepare(self, request: ModelRequest, *, protocol: str) -> ModelSpend:
-        return ModelSpend(self, self.candidates(request, protocol=protocol)[0], request.operation_id)
+        return ModelSpend(self, self.candidates(request, protocol=protocol)[0], request.operation_id, request.invocation_id)
 
     def provider_for(self, operation_id: str) -> str | None:
         """Find the provider associated with a completed usage receipt for this operation."""

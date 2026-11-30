@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api } from "../api/client";
+import { api, ApiError } from "../api/client";
 import type { TaskSummary } from "../api/types";
 
 export function ConnectionAuthorization({ taskId }: { taskId: string }) {
@@ -8,17 +8,42 @@ export function ConnectionAuthorization({ taskId }: { taskId: string }) {
   const [busy, setBusy] = useState(false);
   const [account, setAccount] = useState("");
   useEffect(() => {
-    api.getTask(taskId).then(setTask).catch(() => setError("无法加载授权任务。"));
-  }, [taskId]);
-  useEffect(() => {
-    if (task?.status !== "queued" && task?.status !== "running") return;
     let active = true;
-    const timer = window.setInterval(() => {
-      api.getTask(taskId).then((next) => { if (active) setTask(next); })
-        .catch(() => { if (active) setError("暂时无法获取发现进度。"); });
-    }, 1500);
-    return () => { active = false; window.clearInterval(timer); };
-  }, [task?.status, taskId]);
+    setTask(null);
+    setError("");
+    api.getTask(taskId).then(next => { if (active) setTask(next); })
+      .catch(() => { if (active) setError("无法加载授权任务。"); });
+    return () => { active = false; };
+  }, [taskId]);
+  const waitingForAccount = task?.status === "paused" && task.pause_detail?.kind === "connection_authorization"
+    && task.pause_detail.connector === "account_mcp";
+  useEffect(() => {
+    if (busy || (!waitingForAccount && task?.status !== "queued" && task?.status !== "running")) return;
+    let active = true;
+    let refreshing = false;
+    const refresh = async () => {
+      if (refreshing || document.hidden) return;
+      refreshing = true;
+      try {
+        const next = await api.getTask(taskId);
+        if (active) setTask(next);
+      } catch (err) {
+        if (active && err instanceof ApiError && err.status === 404) {
+          setTask(null);
+          setError("这张授权页已失效，请回到原对话查看任务进度。");
+        }
+      } finally {
+        refreshing = false;
+      }
+    };
+    const timer = window.setInterval(refresh, waitingForAccount ? 5000 : 1500);
+    window.addEventListener("focus", refresh);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [busy, waitingForAccount, task?.status, taskId]);
   const plan = task?.pause_detail?.plan as Record<string, string> | undefined;
   const authorize = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -54,6 +79,7 @@ export function ConnectionAuthorization({ taskId }: { taskId: string }) {
         </form>
       : task?.status === "paused" && task.pause_detail?.kind === "connection_authorization" && plan ? <>
         <p>服务 <strong>{plan.provider}</strong> · {plan.endpoint} · {plan.scope}</p>
+        {plan.reason && <p role="status">{plan.reason}</p>}
         {plan.authorization_url?.startsWith("https://") && <p><a className="btn"
           href={plan.authorization_url} target="_blank" rel="noreferrer">前往服务方授权</a></p>}
         <form onSubmit={authorize} className="field" autoComplete="off">
@@ -62,10 +88,11 @@ export function ConnectionAuthorization({ taskId }: { taskId: string }) {
               onChange={e => setAccount(e.target.value)} required maxLength={320} /></label>}
           <label>{plan.secret_label}
             <input className="input" name="secret" type="password" autoComplete="off" required maxLength={2048} /></label>
-          <p>验证通过后，DeepHeart 会为当前 Bot 加密保存授权。</p>
+          {task.pause_detail.connector !== "account_mcp" &&
+            <p>验证通过后，只有当前用户和当前 Bot 可以复用这份账号授权。</p>}
           <button className="btn btn-primary" type="submit" disabled={busy}>{busy ? "正在验证…" : "授权并验证连接"}</button>
         </form>
-      </> : <p>{!task ? "正在加载授权任务…" : task.status === "queued" || task.status === "running"
+      </> : <p>{!task ? (error ? null : "正在加载授权任务…") : task.status === "queued" || task.status === "running"
         ? "正在查找服务方的连接方式…" : String(task.pause_detail?.summary ?? "此任务当前没有待处理的账号授权。")}</p>}
     {error && <p role="alert">{error}</p>}
   </main>;

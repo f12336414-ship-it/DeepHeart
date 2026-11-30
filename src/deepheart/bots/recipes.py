@@ -96,13 +96,7 @@ def export_recipe(
     }
 
 
-def import_recipe(
-    registry: BotRegistry,
-    recipe: Mapping[str, Any],
-    *,
-    bot_id: str | None = None,
-) -> BotCard:
-    """Register a quarantined recipe. Imported requests never become effective grants."""
+def validate_recipe(recipe: Mapping[str, Any]) -> None:
     if set(recipe) != {"schema", "blueprint", "manifest", "skills", "env.spec"} or recipe["schema"] != 2:
         raise ValueError("Invalid Bot recipe format")
     blueprint, manifest = recipe["blueprint"], recipe["manifest"]
@@ -112,8 +106,19 @@ def import_recipe(
         raise ValueError("Unsupported bot model tier")
     if blueprint["prompt"] is not None:
         _verify_content(blueprint["prompt"], {"text", "sha256"})
-    if not isinstance(manifest, dict) or set(manifest) != {"tools", "permissions"}:
+    if not isinstance(manifest, dict) or set(manifest) - {"dependencies"} != {"tools", "permissions"}:
         raise ValueError("Invalid Bot recipe capability manifest")
+    dependencies = manifest.get("dependencies", [])
+    if not isinstance(dependencies, list) or len(dependencies) > 32:
+        raise ValueError("Invalid Bot capability dependencies")
+    seen = set()
+    for dep in dependencies:
+        if (not isinstance(dep, dict) or set(dep) != {"id", "version", "kind", "name"}
+                or not all(isinstance(value, str) for value in dep.values())
+                or not _DIGEST.fullmatch(dep["id"]) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", dep["version"])
+                or dep["kind"] not in {"skill", "mcp"} or not 1 <= len(dep["name"]) <= 160 or dep["id"] in seen):
+            raise ValueError("Invalid or duplicate Bot capability dependency")
+        seen.add(dep["id"])
     for field, pattern in (
         (recipe["env.spec"], _ENV_NAME), (manifest["tools"], _NAME), (manifest["permissions"], _NAME),
     ):
@@ -133,6 +138,16 @@ def import_recipe(
         or type(blueprint["version"]) is not int or blueprint["version"] < 1
     ):
         raise ValueError("Invalid Bot blueprint metadata")
+    BotCard(blueprint["bot_id"], blueprint["name"], blueprint["duty"], "")
+
+
+def import_recipe(
+    registry: BotRegistry, recipe: Mapping[str, Any], *, bot_id: str | None = None,
+    community_install: tuple[str, dict, str] | None = None,
+) -> BotCard:
+    """Register a quarantined recipe. Imported requests never become effective grants."""
+    validate_recipe(recipe)
+    blueprint = recipe["blueprint"]
     card = BotCard(bot_id or blueprint["bot_id"], blueprint["name"], blueprint["duty"], "", status="archived")
     serialized = _json(recipe)
     digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
@@ -149,6 +164,19 @@ def import_recipe(
                 "INSERT INTO imported_bot_recipes (bot_id, digest, bundle) VALUES (?, ?, ?)",
                 (card.bot_id, digest, serialized),
             )
+        if community_install is not None:
+            issuer, source, receipt = community_install
+            if source["sha256"] != digest:
+                raise ValueError("社区版本摘要与导入包不一致。")
+            conn.execute(
+                "INSERT INTO community_bot_installs VALUES (?, ?, ?, ?) ON CONFLICT(bot_id) DO NOTHING",
+                (card.bot_id, issuer, _json(source), receipt),
+            )
+            rejected = conn.execute("DELETE FROM community_receipt_errors WHERE bot_id=? AND retry_at IS NULL RETURNING bot_id",
+                                    (card.bot_id,)).fetchone()
+            if rejected:
+                conn.execute("UPDATE community_bot_installs SET source=?, pending_receipt=? WHERE bot_id=? AND issuer=?",
+                             (_json(source), receipt, card.bot_id, issuer))
     return registered
 
 

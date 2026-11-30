@@ -1,4 +1,4 @@
-"""Task-owned snapshots searched with ripgrep and Poppler's PDF text extractor."""
+"""Capture a task-owned document corpus and search its isolated text extractions."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 import stat
+import sys
+import sysconfig
 from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass
@@ -17,11 +19,13 @@ from filelock import FileLock, Timeout
 from deepheart.runtime.sandbox import LinuxSandbox, PopplerMounts, ToolBlockedError, ToolExecutionError
 from deepheart.runtime.storage.store import ArtifactStore, ArtifactWriter
 
+from .office_files import MAX_MATERIAL_CHARS, OOXML_SUFFIXES, OUTPUT_SUFFIXES
+
 _MANIFEST = "document-manifest.json"
 _PREPARED = "document-searchable.json"
 _TEXT = "document.txt"
 _PDF = "document.pdf"
-_EXTENSIONS = {".txt", ".md", ".rst", ".csv", ".tsv", ".log", ".jsonl", ".pdf"}
+_EXTENSIONS = {".txt", ".md", ".rst", ".csv", ".tsv", ".log", ".jsonl"} | OUTPUT_SUFFIXES
 _MAX_FILES = 64
 _MAX_FILE_BYTES = 64 * 1024**2
 _MAX_TOTAL_BYTES = 128 * 1024**2
@@ -94,6 +98,57 @@ def _poppler() -> PopplerMounts:
     return PopplerMounts(Path(os.getenv("DEEPHEART_PDFTOTEXT_BIN", "/usr/bin/pdftotext")), Path(libraries) if libraries else None)
 
 
+def _extracted_bytes(output: Path, filename: str, limit: int) -> bytes:
+    if set(os.listdir(output)) != {_TEXT}:
+        raise DocumentError(f"Extraction produced unexpected output for {filename!r}")
+    if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK"):
+        dir_fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            return _read_file(dir_fd, _TEXT, limit)
+        finally:
+            os.close(dir_fd)
+    text = output / _TEXT
+    if text.is_symlink() or not text.is_file():
+        raise DocumentError(f"Extraction produced unexpected output for {filename!r}")
+    with text.open("rb") as file:
+        raw = file.read(limit + 1)
+    if len(raw) > limit:
+        raise DocumentError(f"Document {filename!r} exceeds the file size limit")
+    return raw
+
+
+def _extract_office(sandbox: LinuxSandbox, data: bytes, filename: str) -> bytes:
+    suffix = PurePosixPath(filename).suffix.lower()
+    if suffix not in OOXML_SUFFIXES:
+        raise DocumentError("unsupported Office document format")
+    paths = sysconfig.get_paths()
+    packages = tuple(dict.fromkeys([Path(__file__).resolve().parents[1],
+                                    *(Path(paths[key]).resolve() for key in ("purelib", "platlib"))]))
+    limit = MAX_MATERIAL_CHARS * 4
+    with TemporaryDirectory(prefix="deepheart-office-read-") as scratch:
+        incoming, output = Path(scratch) / "input", Path(scratch) / "output"
+        incoming.mkdir()
+        output.mkdir()
+        (incoming / ("source" + suffix)).write_bytes(data)
+        command = ["/usr/bin/prlimit", f"--fsize={limit}:{limit}", "--", "/usr/bin/python3", "-I", "-S", "-B", "-c",
+                   Path(__file__).with_name("_office_reader.py").read_text(encoding="utf-8"),
+                   f"{sys.version_info.major}.{sys.version_info.minor}", suffix,
+                   *(f"/opt/deepheart/deps/{i}" for i in range(len(packages)))]
+        try:
+            result = sandbox.run(command, output, inputs=incoming, writable=True, python_packages=packages, timeout=45)
+        except ToolExecutionError as exc:
+            raise DocumentError(f"Office extraction did not complete for {filename!r}: {exc}") from exc
+        if result.returncode == 78:
+            raise ToolBlockedError("Office extraction requires DeepHeart and /usr/bin/python3 to use the same Python version")
+        if result.returncode == 65:
+            lines = result.output.strip().splitlines()
+            reason = lines[-1][:200] if lines else "Office 文件损坏"
+            raise DocumentError(f"{filename!r}：{reason}")
+        if result.returncode:
+            raise DocumentError(f"Could not read {filename!r}; check the Office format, encryption and size limits")
+        return _extracted_bytes(output, filename, limit)
+
+
 def _extract_pdf(sandbox: LinuxSandbox, data: bytes, filename: str) -> tuple[bytes, tuple[int, ...]]:
     with TemporaryDirectory(prefix="deepheart-pdf-") as scratch:
         directory = Path(scratch)
@@ -112,23 +167,7 @@ def _extract_pdf(sandbox: LinuxSandbox, data: bytes, filename: str) -> tuple[byt
             raise ToolBlockedError("Poppler runtime libraries are unavailable in the PDF sandbox")
         if result.returncode != 0:
             raise DocumentError(f"Poppler could not extract {filename!r}; check the PDF and poppler-utils installation")
-        entries = os.listdir(output)
-        if set(entries) != {_TEXT}:
-            raise DocumentError(f"Poppler produced unexpected output for {filename!r}")
-        if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK"):
-            dir_fd = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                raw = _read_file(dir_fd, _TEXT, _MAX_FILE_BYTES)
-            finally:
-                os.close(dir_fd)
-        else:
-            text = output / _TEXT
-            if text.is_symlink() or not text.is_file():
-                raise DocumentError(f"Poppler could not extract {filename!r}; check the PDF and poppler-utils installation")
-            with text.open("rb") as file:
-                raw = file.read(_MAX_FILE_BYTES + 1)
-            if len(raw) > _MAX_FILE_BYTES:
-                raise DocumentError(f"Document {_TEXT!r} exceeds the file or corpus size limit")
+        raw = _extracted_bytes(output, filename, _MAX_FILE_BYTES)
     pages = raw.split(b"\f")
     if pages[-1] == b"":
         pages.pop()
@@ -164,7 +203,8 @@ def capture_documents(artifacts: ArtifactWriter, task_id: str, source: Path, *, 
     for filename, source_data in _selected_files(source):
         digest = hashlib.sha256(source_data).hexdigest()
         asset_id = hashlib.sha256(filename.encode("utf-8") + b"\0" + digest.encode("ascii")).hexdigest()
-        name = _PDF if PurePosixPath(filename).suffix.lower() == ".pdf" else _TEXT
+        suffix = PurePosixPath(filename).suffix.lower()
+        name = "document" + suffix if suffix in OUTPUT_SUFFIXES else _TEXT
         artifact = artifacts.put(task_id, name, source_data, artifact_id=asset_id)
         documents.append(_Document(filename, artifact, digest))
     if not documents:
@@ -236,6 +276,12 @@ class DocumentSearch:
                 data, pages = _extract_pdf(self._sandbox, artifact.content, source.file)
                 if not data:
                     unavailable.append({"file": source.file, "reason": "PDF has no extractable text"})
+                    continue
+            elif PurePosixPath(artifact.filename).suffix in OOXML_SUFFIXES:
+                data = _extract_office(self._sandbox, artifact.content, source.file)
+                pages = ()
+                if not data.strip():
+                    unavailable.append({"file": source.file, "reason": "Office file has no extractable text"})
                     continue
             else:
                 try:

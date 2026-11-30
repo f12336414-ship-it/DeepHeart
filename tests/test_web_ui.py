@@ -48,6 +48,59 @@ def test_web_dialogue_isolates_profiles_resets_phone_and_private_events(tmp_path
         assert a.get("/api/v1/tasks/" + first).status_code == 200
 
 
+def test_generated_office_download_requires_own_completed_result(tmp_path):
+    from io import BytesIO
+    from urllib.parse import unquote
+    from uuid import uuid4
+    from openpyxl import Workbook, load_workbook
+
+    from deepheart.runtime.state import relay_thread
+    from deepheart.scheduling.scheduler import queue_for
+    from deepheart.workflows.runtime_stores import SQLiteRuntimeStores
+
+    queue = queue_for(tmp_path)
+    stores = SQLiteRuntimeStores(tmp_path)
+    workbook = Workbook()
+    workbook.active["A1"] = "11月合计"
+    stream = BytesIO()
+    workbook.save(stream)
+    filename = "十一月 合计.xlsx"
+
+    with TestClient(create_app(tmp_path, stores=stores)) as owner, TestClient(create_app(tmp_path)) as other:
+        room = str(uuid4())
+
+        def new_task(browser=owner, conversation=room):
+            response = browser.post("/api/v1/tasks/dispatch", json={"request": "按我给的数据生成工作簿",
+                                                                     "conversation_id": conversation})
+            assert response.status_code == 201
+            return response.json()["task_id"]
+
+        task = new_task()
+        endpoint = f"/api/v1/tasks/{task}/result/file"
+        assert owner.get(endpoint).status_code == 404
+        artifact = stores.artifacts().put(relay_thread(task), filename, stream.getvalue())
+        queue.finish(queue.claim("test", pool="light"), {"summary": "已生成工作簿", "file_artifact": artifact})
+        response = owner.get(endpoint)
+        assert response.status_code == 200
+        assert response.content == stream.getvalue()
+        assert load_workbook(BytesIO(response.content)).active["A1"].value == "11月合计"
+        assert unquote(response.headers["content-disposition"]) == f"attachment; filename*=UTF-8''{filename}"
+        assert "no-store" in response.headers["cache-control"]
+        assert other.get(endpoint).status_code == 404
+        preview = f"/api/v1/tasks/{task}/artifacts/{artifact}"
+        assert owner.get(preview).json()["is_binary"]
+        assert other.get(preview).status_code == 404
+
+        other_task = new_task(conversation=str(uuid4()))
+        assert queue.last_document_output(other_task, "analyst") is None
+        queue.finish(queue.claim("test", pool="light"), {"file_artifact": artifact})
+        assert owner.get(f"/api/v1/tasks/{other_task}/result/file").status_code == 404
+        assert queue.last_document_output(new_task(other), "analyst") is None
+        followup = new_task()
+        assert queue.last_document_output(followup, "analyst") == (task, artifact)
+        assert queue.last_document_output(followup, "other-bot") is None
+
+
 def test_mobile_authorization_form_opens_only_the_referenced_task(tmp_path):
     from test_conversations import enrolled
     from deepheart.scheduling.scheduler import queue_for
@@ -95,6 +148,51 @@ def test_health_and_origin_security(tmp_path, monkeypatch):
                 json={"bot_id": "x", "name": "X", "duty": "D", "system_prompt": "P"},
             )
             assert rejected.status_code == 403
+
+
+def test_web_pages_keep_owner_and_cursor_and_report_worker_readiness(tmp_path):
+    from deepheart.entrypoints.web.service import WebControlService
+    from deepheart.scheduling.scheduler import queue_for
+
+    service = WebControlService(tmp_path)
+    q = queue_for(tmp_path)
+    try:
+        for i in range(12):
+            q.submit({"kind": "assistance", "bot_id": "analyst",
+                      "web_dialog": {"id": "dialog", "owner": "alice" if i % 2 else "bob"}},
+                     task_id=f"page-{i}")
+        first = service.list_tasks(web_owner="alice", limit=3)
+        assert [t["task_id"] for t in first] == ["page-11", "page-9", "page-7"]
+        next_page = service.list_tasks(web_owner="alice", limit=3, before="page-7", dialog_id="dialog")
+        assert [t["task_id"] for t in next_page] == ["page-5", "page-3", "page-1"]
+        assert service.list_tasks(web_owner="alice", before="page-8") == []
+        batch = service.list_tasks(web_owner="alice", ids=("page-1", "page-2", "page-3"))
+        assert [t["task_id"] for t in batch] == ["page-3", "page-1"]
+        latest = service.list_events(web_owner="alice", recent=True, limit=2)
+        assert [e["task_id"] for e in latest["events"]] == ["page-9", "page-11"]
+        assert service.health("alice")["status"] == "degraded"
+        q.observe_worker("light", "test-worker")
+        info = service.health("alice")
+        pool = info["queue_summary"]["workers"]["light"]
+        assert info["status"] == "ok" and pool["online"] == 1 and pool["queued"] == 12
+        assert pool["oldest_wait_seconds"] is not None
+        q.observe_worker("light", "test-worker", stopped=True)
+        assert service.health("alice")["status"] == "degraded"
+    finally:
+        service.close()
+
+
+def test_worker_crash_with_only_an_expired_lease_is_visible(tmp_path):
+    from deepheart.scheduling.scheduler import TaskQueue
+
+    now = [100.0]
+    q = TaskQueue(tmp_path / "queue.sqlite", clock=lambda: now[0])
+    q.submit({"kind": "assistance"})
+    q.observe_worker("light", "worker")
+    assert q.claim("worker", pool="light", lease_seconds=30)
+    now[0] += 62
+    pool = q.queue_summary("")["workers"]["light"]
+    assert (pool["online"], pool["queued"], pool["expired_leases"]) == (0, 0, 1)
 
 
 def test_bots_crud_avatars_versions_and_recipes(tmp_path):

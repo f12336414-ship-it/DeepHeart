@@ -4,6 +4,7 @@ import { api } from "./api/client";
 import type { BotSummary } from "./api/types";
 import { AcpWorkspace } from "./components/AcpWorkspace";
 import { BotAvatar } from "./components/BotAvatar";
+import { CapabilityWorkspace } from "./components/CapabilityWorkspace";
 import { CreateBotDialog } from "./components/CreateBotDialog";
 import { ImportRecipeDialog } from "./components/ImportRecipeDialog";
 import { InspectorPane } from "./components/InspectorPane";
@@ -14,19 +15,6 @@ import { TaskCard } from "./components/TaskCard";
 import { TaskComposer } from "./components/TaskComposer";
 import { useThemePreference } from "./state/theme";
 import { useConsoleState } from "./state/useConsoleState";
-
-function matchesBot(botId: string, task: { payload: Record<string, unknown>; relay: { next_role: string | null; trace: { role: string }[] } | null }): boolean {
-  if (task.relay) {
-    if (task.relay.next_role === botId) return true;
-    if (task.relay.trace.some((hop) => hop.role === botId)) return true;
-  }
-  const kind = task.payload?.kind;
-  if (kind === "coding") return botId === "coder" || botId === "reviewer";
-  if (kind === "assistance" || kind === "browser" || kind === "connection") {
-    return botId === (task.payload.bot_id ?? "analyst") || botId === task.payload.routed_from;
-  }
-  return false;
-}
 
 export function App() {
   const {
@@ -48,6 +36,7 @@ export function App() {
     error,
     setError,
     approvalCount,
+    hasMore, loadMore, focused, setFocused,
     refreshCore,
     selectTask,
     selectBot,
@@ -58,6 +47,13 @@ export function App() {
   const [createBotOpen, setCreateBotOpen] = useState(false);
   const [importRecipeOpen, setImportRecipeOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  useEffect(() => {
+    const params = new URLSearchParams(location.search);
+    const bot = params.get("bot");
+    const view = params.get("view");
+    if (bot) void selectBot(bot, true).catch(e => setError(e.message));
+    else if (view === "approvals" || view === "memory" || view === "acp" || view === "capabilities") setCenterView({kind: view});
+  }, [selectBot, setCenterView, setError]);
 
   // Global keyboard shortcuts: Ctrl/Cmd+N (new bot), Ctrl/Cmd+, (settings)
   useEffect(() => {
@@ -100,24 +96,14 @@ export function App() {
     }
   };
 
-  const scope = centerView.kind === "bot" ? "bot." + centerView.botId : "team";
-  const [focusedDialogs, setFocusedDialogs] = useState<Record<string, string | null>>({});
-  const focused = scope in focusedDialogs ? focusedDialogs[scope] : sessionStorage.getItem("deepheart.dialog." + scope);
-  const visibleTasks = tasks.filter((task) => {
-    if (centerView.kind === "approvals") {
-      return task.status === "paused" && (task.pending_approval !== null || Boolean(task.pause_detail));
-    }
-    if (focused) return (task.payload.web_dialog as {id?: string} | undefined)?.id === focused;
-    if (centerView.kind === "bot") {
-      return matchesBot(centerView.botId, task);
-    }
-    return true;
-  });
+  const visibleTasks = centerView.kind === "approvals"
+    ? tasks.filter(task => task.pending_approval || task.pause_detail) : tasks;
 
   const activeBotSummary = centerView.kind === "bot" ? bots.find((b) => b.bot_id === centerView.botId) ?? null : null;
+  const showInspector = inspectorOpen && centerView.kind !== "capabilities";
 
   return (
-    <div className={`app-shell${inspectorOpen ? "" : " inspector-collapsed"}`}>
+    <div className={`app-shell${showInspector ? "" : " inspector-collapsed"}`}>
       <Sidebar
         bots={bots}
         health={health}
@@ -175,6 +161,8 @@ export function App() {
                   管理核心投影规则、检索长期沉淀事实并审核候选记忆
                 </div>
               </div>
+            ) : centerView.kind === "capabilities" ? (
+              <h1 className="registry-title">技能与 MCP 注册中心</h1>
             ) : centerView.kind === "acp" ? (
               <div>
                 <div style={{ fontWeight: 700, fontSize: "0.98rem" }}>ACP 外部账号与 Bot 执行绑定</div>
@@ -204,10 +192,12 @@ export function App() {
                 配置与版本
               </button>
             ) : null}
-            <button type="button" className="btn btn-icon" title="立即刷新" aria-label="刷新状态" onClick={() => void refreshCore()}>
-              <RefreshCw size={15} aria-hidden="true" />
-            </button>
-            {!inspectorOpen ? (
+            {centerView.kind !== "capabilities" && (
+              <button type="button" className="btn btn-icon" title="立即刷新" aria-label="刷新状态" onClick={() => void refreshCore()}>
+                <RefreshCw size={15} aria-hidden="true" />
+              </button>
+            )}
+            {!inspectorOpen && centerView.kind !== "capabilities" ? (
               <button
                 type="button"
                 className="btn"
@@ -231,7 +221,9 @@ export function App() {
             </div>
           ) : null}
 
-          {centerView.kind === "memory" ? (
+          {centerView.kind === "capabilities" ? (
+            <CapabilityWorkspace bots={bots} />
+          ) : centerView.kind === "memory" ? (
             <MemoryWorkspace bots={bots} onError={setError} />
           ) : centerView.kind === "acp" ? (
             <AcpWorkspace bots={bots} initialStatus={health?.acp ?? null} onChanged={refreshCore} onError={setError} />
@@ -259,6 +251,7 @@ export function App() {
                   />
                 ))
               )}
+              {hasMore && <button type="button" className="btn" onClick={() => void loadMore()}>加载更早的任务</button>}
             </div>
           )}
         </div>
@@ -269,31 +262,33 @@ export function App() {
             : activeBotSummary?.bot_id === "reviewer"
               ? "Reviewer 会在编码任务产生候选改动后接手复审。"
               : "该 Bot 当前没有可直接派发的任务入口。"}</div>
-        ) : centerView.kind !== "memory" && centerView.kind !== "acp" ? (
+        ) : centerView.kind !== "memory" && centerView.kind !== "acp" && centerView.kind !== "capabilities" ? (
           <TaskComposer
-            key={activeBotSummary ? `bot:${activeBotSummary.bot_id}:${activeBotSummary.direct_task_mode}` : "team"}
+            key={activeBotSummary ? `bot:${activeBotSummary.bot_id}:${activeBotSummary.direct_task_mode}` : centerView.kind}
             recipient={activeBotSummary}
             defaultBotId={bots.find(bot => bot.ui_profile.primary)?.bot_id}
             health={health}
             onError={setError}
             focused={Boolean(focused)}
-            onConversation={(id) => setFocusedDialogs(prev => ({...prev, [scope]: id}))}
+            onConversation={setFocused}
             onSubmitted={async (createdTaskId) => {
-              await refreshCore();
-              await selectTask(createdTaskId);
+              setError(null);
+              await Promise.all([selectTask(createdTaskId), refreshCore()]);
             }}
           />
         ) : null}
       </main>
 
       <InspectorPane
-        open={inspectorOpen}
+        key={JSON.stringify([centerView, focused])}
+        open={showInspector}
         tab={inspectorTab}
         onChangeTab={setInspectorTab}
         onClose={() => setInspectorOpen(false)}
-        events={focused ? events.filter(event => visibleTasks.some(task => task.task_id === event.task_id)) : events}
+        events={focused || centerView.kind === "bot" || centerView.kind === "approvals"
+          ? events.filter(event => visibleTasks.some(task => task.task_id === event.task_id)) : events}
         liveState={liveState}
-        task={focused && !visibleTasks.some(task => task.task_id === selectedTaskDetail?.task_id) ? null : selectedTaskDetail}
+        task={visibleTasks.some(task => task.task_id === selectedTaskDetail?.task_id) ? selectedTaskDetail : null}
         bot={botDetail}
         acp={health?.acp ?? null}
         onOpenAcpWorkspace={() => setCenterView({ kind: "acp" })}

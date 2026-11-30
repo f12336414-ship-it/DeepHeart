@@ -13,10 +13,10 @@ from deepheart.workflows.runtime_stores import SQLiteRuntimeStores
 def test_self_delivery_requires_opt_in_and_reconciles_uncertain_send(tmp_path, monkeypatch):
     address = "123456789@qq.com"
     key = sha256(address.encode()).hexdigest()
-    sealed = GrantCipher(tmp_path).seal("mail", "imap", "qq.com", key, ["imap.qq.com", address, "example-code"])
+    sealed = GrantCipher(tmp_path).seal_account("mail", "imap", "qq.com", "local", key, ["imap.qq.com", address, "example-code"])
     stores = SQLiteRuntimeStores(tmp_path)
     with stores.queue()._db.write() as con:
-        con.execute("INSERT INTO connection_grants VALUES(?,?,?,?,?)", ("mail", "imap", "qq.com", key, sealed))
+        con.execute("INSERT INTO connection_accounts VALUES(?,?,?,?,?,?)", ("local", "mail", "imap", "qq.com", key, sealed))
     marker = "DH-0123456789AB"
     received = {"messages": []}
     def read_inbox(_connector, _plan, _address, _secret, query):

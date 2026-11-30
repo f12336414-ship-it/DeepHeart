@@ -23,7 +23,9 @@ from deepheart.bots.recipes import _SKILL_NAME, _reviewed_skill
 from deepheart.bots.registry import BotCard, BotRegistry, RegistryConflict
 from deepheart.runtime.sandbox import LinuxSandbox, SandboxLimits, ToolBlockedError
 from deepheart.runtime.storage.store import _json, _SQLite
+from deepheart.scheduling.capability_grants import CapabilityGrants
 
+SKILLS_REPO = "https://api.github.com/repos/anthropics/skills"
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS scoped_skill_bindings (
     task_id TEXT NOT NULL,
@@ -74,6 +76,7 @@ class SkillCatalog:
         self, state_dir: Path, manifest: Path | None = None, *,
         timeout: float = 8, smoke: Callable[..., None] | None = None,
     ):
+        self._root = state_dir
         self._path = manifest
         self._db = _SQLite(state_dir / "skills.sqlite", _SCHEMA)
         self._timeout = timeout
@@ -90,7 +93,15 @@ class SkillCatalog:
             row = conn.execute(
                 "SELECT record FROM scoped_skill_bindings WHERE task_id = ? AND bot_id = ?", (scope, bot_id),
             ).fetchone()
-        return ReadOnlySkill(**json.loads(row["record"])) if row is not None else None
+        if row is None:
+            return None
+        skill = ReadOnlySkill(**json.loads(row["record"]))
+        if skill.source.startswith(SKILLS_REPO + "/git/blobs/"):
+            reference = {"kind": "document", "provider": "Anthropic", "name": skill.name, "revision": skill.approval_ref}
+        else:
+            reference = {"kind": "local_document", "source": skill.source, "name": skill.name, "revision": skill.sha256}
+        CapabilityGrants(self._root).check(task_id.removeprefix("queue:"), reference, bot_id)
+        return skill
 
     def list_bindings(self, *, bot_id: str | None = None, limit: int = 50) -> list[dict]:
         """List persisted skill bindings, optionally filtered by bot ID."""
@@ -121,6 +132,27 @@ class SkillCatalog:
                 "SELECT record FROM scoped_skill_bindings WHERE task_id = ? AND bot_id = ?", (scope, bot_id),
             ).fetchone()
         return ReadOnlySkill(**json.loads(row["record"]))
+
+    def reviewed_documents(self) -> list[ReadOnlySkill]:
+        if self._path is None:
+            return []
+        documents = []
+        for root, source, name, approval in _entries(self._snapshot()):
+            try:
+                documents.append(_approve(root, source, name, approval, frozenset()))
+            except (OSError, ValueError, yaml.YAMLError):
+                continue
+        return documents
+
+    def enable_document(self, task_id, bot_id, skill, cancel):
+        if not task_id or reusable_skill_id(bot_id) or _SCOPED_ID.fullmatch(bot_id):
+            raise ValueError("需为当前任务的普通 Bot 启用技能。")
+        if (hashlib.sha256(skill.body.encode()).hexdigest() != skill.sha256
+                or documentation_skill_metadata(skill.body) != (skill.name, skill.description)):
+            raise ValueError("技能版本或元数据已变化。")
+        self._smoke(skill, cancel=cancel, timeout=self._timeout)
+        if self._pin(task_id, bot_id, skill) != skill:
+            raise PermissionError("任务已绑定其他版本的技能。")
 
     def release_task_bindings(self, task_id: str) -> None:
         if not task_id:
@@ -357,7 +389,7 @@ def approved_skill_for(
         return catalog.binding(task_id, card.bot_id)
     digest = _scoped_skill_digest(registry, task_id, card.bot_id)
     if digest is None:
-        return None
+        return catalog.binding(task_id, card.bot_id) if catalog and task_id and card.lifecycle == "persistent" else None
     skill = catalog.binding(task_id, card.bot_id) if catalog is not None else None
     if skill is None or skill.sha256 != digest or not _is_readonly_ephemeral(card):
         raise PermissionError("The task-scoped documentation role has no matching reviewed binding")

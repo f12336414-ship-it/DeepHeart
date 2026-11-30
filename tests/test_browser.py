@@ -283,7 +283,7 @@ document.querySelector('input').addEventListener('input', (e) => {
             service.live_command(expired["task_id"], expired["version"], "view")
 
 
-def test_validate_worker_payload_and_egress_closed_gateway(tmp_path):
+def test_validate_worker_payload_and_egress_closed_gateway():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     from deepheart.capabilities.browser.browser import AuthorizedOrigin, _MAX_WORKER_TEXT_BYTES, _OriginGateway, _socket_gateway, _validate_worker_payload
@@ -318,7 +318,7 @@ def test_validate_worker_payload_and_egress_closed_gateway(tmp_path):
                 target = AuthorizedOrigin.resolve(f"http://127.0.0.1:{server.server_port}/", allow_loopback=True)
                 closed = threading.Event()
                 closed.set()
-                with _socket_gateway("egress-test-", lambda sock: _OriginGateway(sock, target, closed), scratch=tmp_path) as sock_path:
+                with _socket_gateway("egress-test-", lambda sock: _OriginGateway(sock, target, closed)) as sock_path:
                     with socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM) as conn:
                         conn.connect(str(sock_path))
                         conn.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")

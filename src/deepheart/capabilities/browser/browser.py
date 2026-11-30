@@ -25,7 +25,7 @@ from http.server import BaseHTTPRequestHandler
 from importlib.resources import files
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from filelock import FileLock, Timeout
 
@@ -91,53 +91,135 @@ def browser_path(executable: Path | None) -> Path:
     return executable
 
 
-def search_csdn(state_dir: Path, query: str, executable: Path | None) -> dict:
+def _run_site_reader(state_dir: Path, executable: Path | None, script_name: str, arguments: dict,
+                     seconds: int, *, cancelled: Callable[[], bool] | None = None) -> dict:
+    """Run a fixed Playwright reader in its own temporary, supervised Chromium profile."""
     from .attended_runtime import AttendedRuntime, launch_browser_process
 
-    query = query.strip()
-    if not 1 <= len(query) <= 256 or any(ord(character) < 32 for character in query):
-        raise ValueError("Use a single CSDN search query of 1–256 characters")
     node = shutil.which("node")
     if node is None:
-        raise ValueError("CSDN search requires Node.js on PATH")
+        raise ValueError("The browser reader requires Node.js on PATH")
     package = playwright_package(Path(os.getenv("DEEPHEART_PLAYWRIGHT_DIR", "/opt/deepheart/playwright-core")))
     executable = browser_path(executable)
 
     def prepare(runtime: AttendedRuntime) -> tuple[list[str], Path]:
         root = runtime.directory
-        script = root / "csdn_search.cjs"
-        script.write_bytes(files(__package__).joinpath(script.name).read_bytes())
+        script = root / script_name
+        script.write_bytes(files(__package__).joinpath(script_name).read_bytes())
         config = root / "launch.json"
         artifacts = root / "artifacts"
         artifacts.mkdir()
         config.write_text(_json({
-            "query": query, "browser": str(executable), "driver": str(package), "profile": str(root / "profile"),
+            **arguments, "browser": str(executable), "driver": str(package), "profile": str(root / "profile"),
             "artifacts": str(artifacts), "stop": str(runtime.stop_request),
         }), encoding="utf-8")
         return [node, str(script), str(config)], config
 
-    expires_at = time.time() + _CSDN_RUN_SECONDS
-    deadline = time.monotonic() + _CSDN_RUN_SECONDS
-    expired = {"status": "expired", "query": query, "error": "CSDN search timed out"}
+    expires_at = time.time() + seconds
+    deadline = time.monotonic() + seconds
     pending = []
     with launch_browser_process(state_dir, expires_at, pending.append, prepare, graceful=True,
                                 stop_with_controller=True, stdout=subprocess.PIPE) as (process, _):
-        try:
-            output, _ = process.communicate(timeout=max(0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            result = expired
-        else:
+        while True:
+            if cancelled and cancelled():
+                result = {"status": "cancelled", "error": "本次读取已取消。"}
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                result = {"status": "expired", "error": "浏览器读取超时。"}
+                break
+            try:
+                output, _ = process.communicate(timeout=min(1, remaining) if cancelled else remaining)
+            except subprocess.TimeoutExpired:
+                continue
             try:
                 result = json.loads(output)
             except ValueError:
                 result = None
-            if time.monotonic() >= deadline:
-                result = expired
-            elif process.returncode != 0 or not isinstance(result, dict) or result.get("query") != query:
-                result = {"status": "unavailable", "query": query,
-                          "error": "The CSDN browser driver exited without a result"}
+            if process.returncode != 0 or not isinstance(result, dict):
+                result = {"status": "unavailable", "error": "浏览器进程没有返回读取结果。"}
+            break
     if pending:
         result["cleanup_pending"] = str(pending[0])
+    return result
+
+
+def search_csdn(state_dir: Path, query: str, executable: Path | None) -> dict:
+    query = query.strip()
+    if not 1 <= len(query) <= 256 or any(ord(character) < 32 for character in query):
+        raise ValueError("Use a single CSDN search query of 1–256 characters")
+    result = _run_site_reader(state_dir, executable, "csdn_search.cjs", {"query": query}, _CSDN_RUN_SECONDS)
+    if result["status"] == "expired":
+        result.update(query=query, error="CSDN search timed out")
+    elif result.get("query") != query:
+        result.update(status="unavailable", query=query, error="The CSDN browser driver exited without a result")
+    return result
+
+
+def verified_xiaohongshu_card(result: dict) -> dict | None:
+    """Keep the visible card and its normal official navigation parameters."""
+    if not isinstance(result, dict):
+        return None
+    title = result.get("title")
+    url = result.get("url")
+    if (not isinstance(title, str) or not title.strip()
+            or len(title) > 500 or not isinstance(url, str) or len(url) > 4096
+            or any(ord(char) < 32 for char in title + url)):
+        return None
+    try:
+        target = urlsplit(url)
+    except ValueError:
+        return None
+    if target.scheme != "https" or target.netloc != "www.xiaohongshu.com" or not re.fullmatch(
+        r"/(?:explore|discovery/item)/[a-fA-F0-9]{24}/?", target.path
+    ):
+        return None
+    query = urlencode([(key, value) for key, value in parse_qsl(target.query)
+                       if key in ("xsec_token", "xsec_source")])
+    return {"title": title.strip(), "url": urlunsplit((*target[:3], query, ""))}
+
+
+def verified_xiaohongshu_note(result: dict) -> dict:
+    card = verified_xiaohongshu_card(result)
+    if not card or result.get("status") != "completed" or result.get("detail_status") != "opened":
+        raise ValueError("未在官方详情页核对同一笔记的标题和链接。")
+    return {"status": "completed", "detail_status": "opened", **card}
+
+
+def verified_xiaohongshu_cards(result: dict, limit: int) -> list[dict]:
+    entries = result.get("cards")
+    if result.get("status") != "completed" or not isinstance(entries, list) or not 1 <= len(entries) <= limit:
+        raise ValueError("小红书推荐页没有返回可核验的可见卡片。")
+    cards = []
+    seen = set()
+    for entry in entries:
+        card = verified_xiaohongshu_card(entry)
+        if not card:
+            raise ValueError("小红书推荐卡片缺少有效的标题或官方链接。")
+        note_id = urlsplit(card["url"]).path.rstrip("/").rsplit("/", 1)[-1].lower()
+        if note_id not in seen:
+            seen.add(note_id)
+            cards.append(card)
+    return cards
+
+
+def read_xiaohongshu_note(state_dir: Path, executable: Path | None = None, *, headed: bool = False,
+                          login_timeout: int | None = None, cancelled: Callable[[], bool] | None = None,
+                          feed_limit: int | None = None) -> dict:
+    login_timeout = (240 if headed else 0) if login_timeout is None else login_timeout
+    if not 0 <= login_timeout <= 600 or (login_timeout and not headed):
+        raise ValueError("手动授权等待时间必须在可见窗口的 0 至 600 秒内。")
+    if feed_limit is not None and (type(feed_limit) is not int or not 1 <= feed_limit <= 5):
+        raise ValueError("每次可列出 1 至 5 张可见推荐卡片。")
+    result = _run_site_reader(state_dir, executable, "xiaohongshu_feed.cjs",
+                              {"headed": headed, "login_timeout": login_timeout, "feed_limit": feed_limit},
+                              45 + login_timeout, cancelled=cancelled)
+    if result.get("status") == "completed":
+        if feed_limit is not None:
+            return {"status": "completed", "cards": verified_xiaohongshu_cards(result, feed_limit)}
+        return verified_xiaohongshu_note(result)
+    if card := verified_xiaohongshu_card(result.pop("observed_card", None)):
+        result["observed_card"] = card
     return result
 
 

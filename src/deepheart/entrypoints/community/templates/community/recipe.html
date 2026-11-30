@@ -1,0 +1,6 @@
+<section><h2>包内内容</h2><dl><dt>请求的工具</dt><dd>{{ recipe.manifest.tools|join:"、"|default:"无" }}</dd>
+<dt>请求的权限</dt><dd>{{ recipe.manifest.permissions|join:"、"|default:"无" }}</dd></dl>
+<details><summary>公开指令</summary><pre>{{ recipe.blueprint.prompt.text }}</pre></details>
+{% for dep in recipe.manifest.dependencies %}<p>{{ dep.kind|upper }} · {{ dep.name }} · <code>{{ dep.version }}</code></p>{% endfor %}
+{% for skill in recipe.skills %}<details><summary>Skill · {{ skill.name }}</summary><pre>{{ skill.text }}</pre></details>{% endfor %}
+{% if env_names %}<p>环境变量名称 {{ env_names|join:"、" }}</p>{% endif %}</section>

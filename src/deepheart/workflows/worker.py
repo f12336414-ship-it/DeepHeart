@@ -19,14 +19,16 @@ from deepheart.capabilities.browser.browser import BrowserJobNotFound, BrowserSe
 from deepheart.capabilities.coding.publication import publication_destination
 from deepheart.capabilities.coding.runner import ToolBlockedError, ToolExecutionError, ToolRunner
 from deepheart.memory.memory_harvest import harvest_finalized_coding
+from deepheart.runtime.acp import AcpTurnTimeout
 from deepheart.runtime.contracts import authentication_needed
 from deepheart.runtime.errors import LeaseLost, RelayCancelled, RelayError, TaskNotFound
-from deepheart.runtime.models.model_router import CODING_MODEL_ROLES, model_selection
+from deepheart.runtime.models.model_router import CODING_MODEL_ROLES, BudgetLimit, ModelUnavailable, model_selection
 from deepheart.runtime.risk_policy import ApprovalNeeded, PublicationApproval, RiskDenied, publication_approval
 from deepheart.runtime.state import private_state_directory, relay_thread, task_lock
 from deepheart.runtime.storage.store import ArtifactLimit, EffectConflict, EffectNotStarted, IndeterminateEffect, _json, submission_digest
 from deepheart.runtime.workspace import WorkspaceError, repository_head, repository_root
 from deepheart.scheduling.scheduler import DeliveryCancelled, Task, TaskConflict, TaskControl, TaskLease, TaskQueue, TaskSteered, queue_for
+from deepheart.scheduling.task_ownership import task_binding
 from .engine import RelayEngine, RelayReport, validate_submission_models
 from .reflection import observe_relay_result, recover_reflection_submissions
 from .runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
@@ -188,10 +190,17 @@ class CodingWorker:
         self.pool = pool
         self.browser_factory = browser_factory or (lambda: BrowserService.from_environment(self.state_dir))
         self._next_reflection_sweep = 0.0
+        self._next_presence = 0.0
+
+    def mark_stopped(self) -> None:
+        self.queue.observe_worker(self.pool, self.worker_id, stopped=True)
 
     def run_once(self, *, shutdown: Event | None = None) -> Task | None:
         if shutdown is not None and shutdown.is_set():
             return None
+        if time.monotonic() >= self._next_presence:
+            self.queue.observe_worker(self.pool, self.worker_id)
+            self._next_presence = time.monotonic() + _HEARTBEAT_SECONDS
         if self.pool == "light" and time.monotonic() >= self._next_reflection_sweep:
             recover_reflection_submissions(self.state_dir, stores=self._stores)
             self._next_reflection_sweep = time.monotonic() + 5
@@ -260,6 +269,8 @@ class CodingWorker:
             from .connector_selection import select_tool
             try:
                 call = select_tool(self.state_dir, self._stores, task, cancel, self.assistant_model_factory)
+                if cancel.is_set():
+                    return self.queue.interrupt_planning(lease)
                 if task.payload.get("kind") == "connection" and call["tool"] == "conversation":
                     raise ValueError("未选中连接器。")
                 lease = self.queue.pin_tool_call(lease, call)
@@ -267,28 +278,53 @@ class CodingWorker:
             except LeaseLost:
                 raise
             except Exception as exc:
+                if cancel.is_set():
+                    return self.queue.interrupt_planning(lease)
+                if isinstance(exc, (BudgetLimit, ModelUnavailable)):
+                    return self.queue.fail(lease, str(exc), public_summary="当前模型预算或配置无法选择工具。")
+                if isinstance(exc, (AcpTurnTimeout, TimeoutError)):
+                    return self.queue.fail(lease, str(exc), public_summary="模型未在时限内选好工具，本次没有执行业务操作。请重试。")
                 return self.queue.fail(lease, f"未能选择可执行的工具（{type(exc).__name__}），请重试或补充查询目标。")
             if task.cancel_requested:
                 return self.queue.fail(lease, "任务已取消。")
         call = task.payload.get("tool_call") or {}
         if "recipient" in call:
-            from .connector_selection import Recipient, can_assign, resolve_recipient
-            if not can_assign(task.payload):
-                return self.queue.fail(lease, "此任务不能变更接单 Bot。")
+            from .specialists import assign_or_propose
             try:
-                bot_id = resolve_recipient(self._stores.registry(), Recipient.model_validate(call["recipient"]))
-                lease = self.queue.assign_recipient(lease, bot_id)
+                assigned = assign_or_propose(self.state_dir, self._stores.registry(), self.queue, lease)
+                if isinstance(assigned, Task):
+                    return assigned
+                lease = assigned
                 task = lease.task
             except (ValueError, KeyError) as exc:
                 return self.queue.fail(lease, str(exc))
             if task.cancel_requested:
                 return self.queue.fail(lease, "任务已取消。")
-        if call.get("tool") == "clarify":
+        from .connector_selection import BUILTIN_TOOLS
+        declaration = BUILTIN_TOOLS.get(call.get("tool"))
+        executor = declaration.executor if declaration else "connection"
+        if executor == "clarify":
             return self.queue.pause(lease, {"kind": "clarification", "summary": call["arguments"]["question"],
                                            "bot_id": task.payload.get("bot_id", "analyst")})
+        if task.payload.get("kind") == "connection" and executor == "discovery":
+            from .capability_discovery import run_discovery
+            return run_discovery(self.state_dir, self._stores, self.queue, lease, cancel)
+        if task.payload.get("kind") == "connection" and executor == "office":
+            from .office_documents import OfficeTaskError, office_task
+            try:
+                return office_task(self.state_dir, self._stores, self.queue, lease, cancel)
+            except (LeaseLost, TaskConflict):
+                raise
+            except OfficeTaskError as exc:
+                return self.queue.fail(lease, str(exc), public_summary=str(exc))
+            except (BudgetLimit, ModelUnavailable) as exc:
+                return self.queue.fail(lease, str(exc), public_summary="当前模型预算或配置无法生成文件，原材料仍在当前对话中。")
+            except Exception as exc:
+                reason = "这次没有完成文件处理，原材料仍在当前对话中。"
+                return self.queue.fail(lease, f"{reason} ({type(exc).__name__})", public_summary=reason)
         if task.payload.get("kind") == "connection":
             from .connections import run_connection
-            return run_connection(self.queue, lease, self.state_dir)
+            return run_connection(self.queue, lease, self.state_dir, cancelled=cancel.is_set)
         if task.payload.get("kind") == "git_publication":
             return self._publish_queued_request(lease)
         if task.payload.get("kind") == "reflection":
@@ -412,6 +448,10 @@ class CodingWorker:
     def _browse(self, lease: TaskLease, cancel: Event, control: Callable[[], TaskControl]) -> Task:
         task = lease.task
         payload = task.payload
+        if ctx := payload.get("chat_context"):
+            from deepheart.scheduling.conversations import Conversations
+            if ctx["inbound"] != task.task_id or not Conversations(self.state_dir).authorized(task.task_id, payload["bot_id"]):
+                return self.queue.fail(lease, "此对话的网页读取授权已变化。")
         if payload.get("attended"):
             if not task.approval:
                 if payload.get("chat_check"):
@@ -484,6 +524,11 @@ class CodingWorker:
                 break
             cancel.wait(_CONTROL_SECONDS)
 
+        if ((payload.get("tool_call") or {}).get("tool") == "browser.read_page"
+                and snapshot["status"] in {"awaiting_operator", "interrupted"}):
+            service.cancel(browser_id, snapshot["version"], queue_owner=task.task_id)
+            reason = "这个网页需要登录或交互，当前公开页面读取没有取得正文。"
+            return self.queue.fail(lease, reason, public_summary=reason)
         if snapshot["status"] == "awaiting_operator" and authentication_needed(snapshot):
             return pause(snapshot)
         if snapshot["status"] in {"awaiting_operator", "interrupted"}:
@@ -613,6 +658,25 @@ class CodingWorker:
                 from .dialogue import prior_turns
                 turns = prior_turns(self.state_dir, self.queue, task)
                 context = {"completed_prerequisites": upstream} if upstream else {}
+                if (payload.get("tool_call") or {}).get("tool") == "conversation":
+                    from deepheart.capabilities.connections import installed_connectors
+                    from deepheart.capabilities.documents.office_files import CHAT_FILE_CHANNELS
+                    from .connector_selection import catalog
+                    from deepheart.scheduling.conversations import Conversations
+                    channel = Conversations(self.state_dir).channel_for(task.task_id) if payload.get("chat_context") else None
+                    office = bool(payload.get("web_dialog") or channel in CHAT_FILE_CHANNELS)
+                    operations = [name for name in catalog(installed_connectors(), office=office) if "." in name]
+                    if office:
+                        context["channel_formats"] = CHAT_FILE_CHANNELS.get(channel, "网页支持读取授权文件并下载生成的文件。") + " 可生成 Word、Excel、PowerPoint 和 PDF。"
+                    if "imap.read_inbox" in operations:
+                        operations.append("imap.read_message (from a previously listed or referenced email)")
+                    context["controller_operations"] = operations
+                    context["controller_scope"] = (
+                        "General knowledge, reasoning about supplied facts and drafting text can be answered directly. "
+                        "These operations describe access to external services and files. "
+                        "They describe support, not account authorization or proof of execution. "
+                        "If the requested operation is absent, say so directly without promising to run it."
+                    )
                 if "browser_capture" in payload:
                     context["authorized_browser_snapshot"] = payload["browser_capture"]
                 if turns:
@@ -626,6 +690,7 @@ class CodingWorker:
                     upstream_summary=json.dumps(context, ensure_ascii=False) if context else "",
                     document_manifest_id=payload.get("document_manifest_id"),
                     bot_id=payload.get("bot_id", "analyst"),
+                    account_binding=task_binding(self.state_dir, task),
                     **selection,
                 )
             return engine.start(

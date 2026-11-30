@@ -4,6 +4,39 @@ export type ModelTier = "fast" | "workhorse" | "reasoning" | "vision";
 export type TaskStatus = "queued" | "running" | "paused" | "completed" | "failed" | "cancelled";
 export type PoolKind = "code" | "light" | "browser";
 
+export interface CapabilityGrant {
+  bot_id: string;
+  binding: string;
+}
+
+export interface CapabilityTarget extends CapabilityGrant {
+  channel: "web" | "local" | "qq" | "weixin";
+}
+
+export interface CapabilityEntry {
+  id: string;
+  kind: "skill" | "mcp";
+  provider: string;
+  name: string;
+  source: string;
+  version: string;
+  generation: number;
+  permission: string;
+  status: "discovered" | "registered" | "disabled";
+  grants: CapabilityGrant[];
+  tools: string[];
+  runtime: string;
+  dependencies?: string[];
+}
+
+export interface CapabilityInventory {
+  entries: CapabilityEntry[];
+  sources: { id: string; name: string; kind: CapabilityEntry["kind"] }[];
+  targets: CapabilityTarget[];
+}
+
+export type CapabilityAccess = "read" | "write" | "guidance";
+
 export interface UiProfile {
   shape: AvatarShape;
   color: AvatarColor;
@@ -95,10 +128,27 @@ export interface BotSummary {
 }
 
 export interface BotDetail extends BotSummary {
+  community_source?: (CommunitySource & { issuer: string }) | null;
   versions: BotVersionInfo[];
   performance: PerformanceSample[];
   optimization_trials: OptimizationTrial[];
   skills: SkillBinding[];
+}
+
+export interface CommunitySource {
+  publisher: string;
+  sharer: string;
+  publication_id: string;
+  release_id: string;
+  share_id: string;
+  version: number;
+  sha256: string;
+}
+
+export interface CommunityRecipe {
+  blueprint: { name: string; duty: string; prompt: { text: string } };
+  manifest: { tools: string[]; permissions: string[]; dependencies?: Pick<CapabilityEntry, "id" | "version" | "name" | "kind">[] };
+  skills: { name: string; text: string }[];
 }
 
 export interface PendingApproval {
@@ -205,6 +255,8 @@ export interface HealthInfo {
     by_status: Record<string, number>;
     by_pool: Record<string, number>;
     latest_cursor: number;
+    approvals: number;
+    workers: Record<string, { online: number; last_seen: number | null; queued: number; expired_leases: number; oldest_wait_seconds: number | null }>;
   };
   known_spaces: string[];
   avatar_options: {

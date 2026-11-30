@@ -1,0 +1,17 @@
+:root{font-family:Inter,"Microsoft YaHei",system-ui,sans-serif;color:#172c31;background:#f6f8f6;line-height:1.55}
+*{box-sizing:border-box}body{margin:0}header{border-bottom:1px solid #dce4df;background:white}nav,main{max-width:960px;margin:auto;padding:0 24px}
+nav,.actions,.heading,.search,.copy,.item{display:flex;align-items:center;gap:14px}nav,.heading,.item{justify-content:space-between}
+nav{min-height:68px}.brand{font:700 20px/1.4 Inter,system-ui;color:#123f39}.brand span{margin-left:6px;font-size:14px}
+a{color:#176453;text-decoration:none}a:hover{text-decoration:underline}main{padding-top:42px;padding-bottom:72px}
+h1{font-size:clamp(26px,4vw,41px);letter-spacing:-.04em;margin:0 0 8px}h2{font-size:19px;margin:10px 0}p{color:#476058;margin:6px 0 15px}
+.lead{font-size:18px}.eyebrow,small,.version{color:#536760;font-size:13px}.eyebrow{margin-bottom:14px}
+section,.list{margin:24px 0}.list,.narrow{border:1px solid #dbe3de;border-radius:12px;background:white;overflow:hidden}
+.narrow{max-width:570px;margin:0 auto;padding:30px}.item,.empty{padding:18px 22px}.item{border-bottom:1px solid #e2e9e5;color:inherit}
+.item:last-child{border-bottom:0}.item:hover{background:#eff5f1;text-decoration:none}.item h2,.item p{margin:0 0 4px}.item strong{white-space:nowrap;font-size:14px}
+.stack,label{display:grid;gap:8px}.stack{gap:15px}.actions{flex-wrap:wrap}.actions form,nav form{margin:0}
+button,.button,input{font:inherit;border:1px solid #bdcdc4;border-radius:6px;background:white;color:#173e32;padding:8px 12px}
+button,.button{cursor:pointer;font-weight:600;display:inline-block}.primary{background:#185b48;border-color:#185b48;color:white}.primary:hover{background:#124937}
+.quiet{border:0;font-size:14px}.copy{max-width:700px;margin:8px 0}.copy input{flex:1;min-width:0}.copy button{flex:none}
+dl{display:grid;grid-template-columns:max-content 1fr;gap:7px 22px}dt{color:#586962}dd{margin:0;overflow-wrap:anywhere}details{background:white;border:1px solid #dce5df;border-radius:6px;padding:10px 14px;margin:12px 0}
+summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere}code{overflow-wrap:anywhere}.errorlist,[role=alert]{color:#9b301e}input:focus-visible,a:focus-visible,button:focus-visible{outline:2px solid #28775f;outline-offset:2px}
+@media(max-width:620px){nav,main{padding-left:14px;padding-right:14px}nav{gap:6px}.actions{gap:9px}.brand span{display:block;margin:0}.heading,.item{align-items:flex-start;flex-direction:column}.narrow{padding:18px}.search input{min-width:0;width:100%}dl{gap:7px 12px}.item{gap:4px}}

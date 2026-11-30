@@ -35,6 +35,13 @@ class ApprovalRequest:
     action_sha256: str
     action: dict
 
+    @classmethod
+    def from_task(cls, task: Task) -> ApprovalRequest | None:
+        detail = task.pause_detail
+        if task.status == "paused" and isinstance(detail, dict) and detail.get("kind") == "approval_required":
+            return cls(task.task_id, task.pause_version, detail["action_sha256"], detail["action"])
+        return None
+
 
 class TaskChannel(Protocol):
     def submit_connection(
@@ -75,7 +82,7 @@ class TaskChannel(Protocol):
 class ApprovalChannel(Protocol):
     def pending_approval(self, task_id: str) -> ApprovalRequest | None: ...
 
-    def approve(self, task_id: str, *, pause_version: int, action_sha256: str) -> Task: ...
+    def approve(self, task_id: str, *, pause_version: int, action_sha256: str, use_once: bool = False) -> Task: ...
 
     def continue_browser(
         self, task_id: str, *, pause_version: int, browser_version: int,
@@ -278,18 +285,23 @@ class LocalChannels:
         return task
 
     def resume(self, task_id: str, *, pause_version: int | None = None) -> Task:
-        version = self.queue.get(task_id).pause_version if pause_version is None else pause_version
+        task = self.queue.get(task_id)
+        if (isinstance(task.pause_detail, dict) and task.pause_detail.get("kind") == "xiaohongshu_login"
+                or isinstance(task.approval, dict) and task.approval.get("kind") == "xiaohongshu_attended"):
+            if pause_version is None:
+                raise TaskConflict("请确认当前小红书登录请求的版本。")
+            return self.queue.resume(task_id, {"kind": "xiaohongshu_attended", "pause_version": pause_version},
+                                     pause_version=pause_version)
+        version = task.pause_version if pause_version is None else pause_version
         return self.queue.resume(task_id, {"action": "retry"}, pause_version=version)
 
     def pending_approval(self, task_id: str) -> ApprovalRequest | None:
-        task = self.queue.get(task_id)
-        detail = task.pause_detail
-        if task.status != "paused" or not isinstance(detail, dict) or detail.get("kind") != "approval_required":
-            return None
-        return ApprovalRequest(task_id, task.pause_version, detail["action_sha256"], detail["action"])
+        return ApprovalRequest.from_task(self.queue.get(task_id))
 
-    def approve(self, task_id: str, *, pause_version: int, action_sha256: str) -> Task:
+    def approve(self, task_id: str, *, pause_version: int, action_sha256: str, use_once: bool = False) -> Task:
         approval = {"kind": "action_approval", "action_sha256": action_sha256, "pause_version": pause_version}
+        if use_once:
+            approval["use_once"] = True
         return self.queue.resume(task_id, approval, pause_version=pause_version)
 
     def continue_browser(

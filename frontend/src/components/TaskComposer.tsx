@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ChevronDown, ChevronUp, Send } from "lucide-react";
 import { api } from "../api/client";
 import type { BotSummary, HealthInfo } from "../api/types";
@@ -17,11 +17,11 @@ interface TaskComposerProps {
 
 export function TaskComposer({ health, recipient, defaultBotId = "analyst", onSubmitted, onError, onConversation, focused }: TaskComposerProps) {
   const storageKey = "deepheart.dialog." + (recipient ? "bot." + recipient.bot_id : "team");
-  function conversation(fresh = false) {
-    const id = (!fresh && sessionStorage.getItem(storageKey)) || crypto.randomUUID();
-    sessionStorage.setItem(storageKey, id);
-    return id;
-  }
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const [teamMode, setMode] = useState<TaskMode>("readonly");
   const mode = recipient?.direct_task_mode ?? teamMode;
   const modelRole = mode === "readonly" ? recipient?.bot_id ?? defaultBotId : "analyst";
@@ -57,11 +57,24 @@ export function TaskComposer({ health, recipient, defaultBotId = "analyst", onSu
   const [analystModel, setAnalystModel] = useState("");
 
   const [submitting, setSubmitting] = useState(false);
+  const inFlight = useRef(false);
+  const retrySubmission = useRef<{ body: string; id: string } | null>(null);
+  const pendingDialog = useRef<string | null>(null);
+
+  function withTaskId<T extends object>(body: T) {
+    if (taskId.trim()) return { ...body, task_id: taskId.trim() };
+    const snapshot = JSON.stringify([mode, body]);
+    if (retrySubmission.current?.body !== snapshot) {
+      retrySubmission.current = { body: snapshot, id: crypto.randomUUID() };
+    }
+    return { ...body, task_id: retrySubmission.current.id };
+  }
 
   const models = health?.models ?? [];
 
   const handleSubmit = async (e?: FormEvent) => {
     e?.preventDefault();
+    if (inFlight.current) return;
     if (!request.trim()) {
       onError("请填写任务需求内容");
       return;
@@ -73,6 +86,7 @@ export function TaskComposer({ health, recipient, defaultBotId = "analyst", onSu
     if (mode !== "coding" && analystModel) overrides[modelRole] = analystModel;
     const modelOverrides = Object.keys(overrides).length > 0 ? overrides : undefined;
 
+    inFlight.current = true;
     setSubmitting(true);
     try {
       let createdTaskId = "";
@@ -81,19 +95,20 @@ export function TaskComposer({ health, recipient, defaultBotId = "analyst", onSu
           .split(/\r?\n/)
           .map((line) => line.trim())
           .filter(Boolean);
-        const id = conversation();
-        const created = await api.submitReadonly({
+        const id = sessionStorage.getItem(storageKey) || (pendingDialog.current ??= crypto.randomUUID());
+        const created = await api.submitReadonly(withTaskId({
           request: request.trim(),
           conversation_id: id,
           bot_id: recipient?.bot_id,
           inputs,
           documents: documentsPath.trim() || null,
           memory_repo: memoryRepo.trim() || null,
-          task_id: taskId.trim() || null,
           max_hops: maxHops,
           priority,
           model_overrides: modelOverrides,
-        }, true);
+        }), true);
+        if (!mounted.current) return;
+        pendingDialog.current = null;
         onConversation?.(id);
         createdTaskId = created.task_id;
       } else if (mode === "coding") {
@@ -102,11 +117,10 @@ export function TaskComposer({ health, recipient, defaultBotId = "analyst", onSu
           throw new Error("编码任务必须提供 Git 源仓库路径和测试命令");
         }
         const argv = testCmd.trim().split(/\s+/).filter(Boolean);
-        const created = await api.submitCoding({
+        const created = await api.submitCoding(withTaskId({
           repo: repo.trim(),
           request: request.trim(),
           test_command: argv,
-          task_id: taskId.trim() || null,
           max_hops: maxHops,
           priority,
           follow_up: followUp.trim() || null,
@@ -114,35 +128,37 @@ export function TaskComposer({ health, recipient, defaultBotId = "analyst", onSu
           publish_branch: publishBranch.trim() || null,
           require_publish_approval: requirePublishApproval,
           model_overrides: modelOverrides,
-        });
+        }));
         createdTaskId = created.task_id;
       } else {
         if (!attended && !url.trim()) {
           setExpanded(true);
           throw new Error("网页研究任务请提供目标 URL 或勾选人工接管 DeepSeek");
         }
-        const created = await api.submitBrowser({
+        const created = await api.submitBrowser(withTaskId({
           request: request.trim(),
           url: url.trim() || null,
           attended,
           login_only: loginOnly,
           chat_check: chatCheck,
           allow_loopback: allowLoopback,
-          task_id: taskId.trim() || null,
           max_hops: maxHops,
           priority,
           model_overrides: modelOverrides,
-        });
+        }));
         createdTaskId = created.task_id;
       }
-      setRequest("");
-      setTaskId("");
+      if (!mounted.current) return;
+      retrySubmission.current = null;
+      setRequest(current => current === request ? "" : current);
+      setTaskId(current => current === taskId ? "" : current);
       if (mode !== "readonly") onConversation?.(null);
       await onSubmitted(createdTaskId);
     } catch (err) {
-      onError(err instanceof Error ? err.message : String(err));
+      if (mounted.current) onError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSubmitting(false);
+      inFlight.current = false;
+      if (mounted.current) setSubmitting(false);
     }
   };
 
@@ -176,7 +192,7 @@ export function TaskComposer({ health, recipient, defaultBotId = "analyst", onSu
             </button>
           </div>}
           {mode === "readonly" && <button type="button" className="btn" disabled={submitting}
-            onClick={() => { setRequest(""); setTaskId(""); onConversation?.(conversation(true)); }}>新对话</button>}
+            onClick={() => { setRequest(""); setTaskId(""); onConversation?.(crypto.randomUUID()); }}>新对话</button>}
           {focused && <button type="button" className="btn" onClick={() => onConversation?.(null)}>查看任务流</button>}
           <button type="button" className="btn" onClick={() => setExpanded((v) => !v)}>
             {expanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronUp size={14} aria-hidden="true" />}

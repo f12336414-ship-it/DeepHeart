@@ -32,7 +32,7 @@ from deepheart.runtime.acp import resolve_bot_execution
 from deepheart.runtime.errors import LeaseLost, RelayCancelled, RelayError, TaskNotFound
 from deepheart.runtime.models.client import configured_model
 from deepheart.runtime.models.model_router import (CODING_MODEL_ROLES, BudgetLimit, ModelRequest, ModelRouter,
-                           ModelUnavailable, model_selection, role_model_requirements)
+                           ModelUnavailable, acp_model, model_selection, role_model_requirements)
 from .parallel import ForkExecution, LaneResult, run_fork
 from deepheart.bots.lifecycle.performance import enqueue_reflection
 from deepheart.capabilities.coding.publication import publication_destination, publish_tree
@@ -381,6 +381,7 @@ class RelayEngine:
         document_manifest_id: str | None = None,
         model_overrides: Mapping[str, str] | None = None,
         bot_id: str = "analyst",
+        account_binding: str = "local",
     ) -> RelayReport:
         _limit(max_hops, "Maximum hop count")
         _limit(hops, "Hop count")
@@ -445,7 +446,7 @@ class RelayEngine:
                 initial["document_manifest_id"] = document_manifest_id
             if self._stores.has_queue():
                 inventory = getattr(self._stores.queue(), "connection_inventory", None)
-                if inventory and (connections := inventory(bot_id)):
+                if inventory and (connections := inventory(bot_id, account_binding)):
                     initial["saved_connections"] = connections
             report = self._drive(graph, config, initial, hops)
             if has_intake:
@@ -496,6 +497,23 @@ class RelayEngine:
             snapshot = graph.get_state({"configurable": {"thread_id": task_id}})
             self._state(snapshot, task_id)
             return self._report(snapshot)
+
+    def statuses(self, thread_ids: Sequence[str]) -> dict[str, RelayReport]:
+        checkpoints = self._stores.checkpoints
+        if not thread_ids or not checkpoints.has_relay():
+            return {}
+        threads = tuple(dict.fromkeys(thread_ids))
+        lookup = getattr(checkpoints, "existing_threads", None)
+        existing = lookup(threads) if lookup else threads
+        if not existing:
+            return {}
+        reports = {}
+        with self._graph() as graph:
+            for thread in existing:
+                snapshot = graph.get_state({"configurable": {"thread_id": thread}})
+                if snapshot.values:
+                    reports[thread] = self._report(snapshot)
+        return reports
 
     def completed_assistance_workflow(self, task_id: str) -> AssistanceWorkflow:
         """Read workflow facts without exposing private task content to skill authoring."""
@@ -1087,19 +1105,8 @@ class RelayEngine:
             raise EffectNotStarted(str(exc)) from exc
 
     def _resolve_assistant_acp_model(self, state: RelayState, card: BotCard, operation: str) -> str | None:
-        explicit = state.get("model_overrides", {}).get(card.bot_id)
         router = self._model_router
-        if router is not None:
-            routing = self._route_assistant_model(state, card, operation)
-            try:
-                return router.prepare(routing, protocol="acp").spec.name
-            except ModelUnavailable:
-                if explicit is not None:
-                    raise
-                return None
-        if explicit is not None:
-            raise EffectNotStarted("The task's explicit model requires DEEPHEART_MODEL_ROUTER_CONFIG")
-        return None
+        return acp_model(router, self._route_assistant_model(state, card, operation))
 
     def _assistant_peers(self, task_id: str, *, current_bot_id: str) -> tuple[dict[str, str], ...]:
         peers: list[dict[str, str]] = []

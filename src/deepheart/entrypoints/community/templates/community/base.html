@@ -1,0 +1,8 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="same-origin"><title>{% block title %}Bot 社区{% endblock %} · DeepHeart</title>
+<link rel="stylesheet" href="/assets/community.css"><script src="/assets/publish.js" defer></script></head>
+<body><header><nav><a class="brand" href="/">DeepHeart <span>Bot 社区</span></a><div class="actions">
+{% if user.is_authenticated %}<a href="/publish/">发布 Bot</a><a href="/mine/">我的社区</a>
+<form action="/logout/" method="post">{% csrf_token %}<input type="hidden" name="next" value="{{ request.path }}"><button class="quiet" title="退出 {{ user.username }}">退出</button></form>
+{% else %}<a href="/login/?next={{ next|default:request.path|urlencode }}">登录</a><a class="button secondary" href="/register/?next={{ next|default:request.path|urlencode }}">注册</a>{% endif %}
+</div></nav></header><main>{% block body %}{% endblock %}</main></body></html>

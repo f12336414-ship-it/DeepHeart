@@ -1,0 +1,6 @@
+{% extends "community/base.html" %}{% block body %}<h1>我的社区</h1><p>@{{ user.username }}</p>
+<section><h2>我的分享</h2><div class="list">{% for share in shares %}<a class="item" href="/s/{{ share.pk }}/"><div><b>{{ share.release.name }} · v{{ share.release.number }}</b>
+<p>发布者 @{{ share.release.publication.publisher.username }}{% if share.total_people != None %} · Bot 累计 {{ share.total_people }} 人安装{% endif %}</p></div>
+<strong>本链接 {{ share.people }} 人</strong></a>{% empty %}<p>还没有发布或转发过 Bot。</p>{% endfor %}</div></section>
+<section><h2>我的首次安装</h2>{% for entry in installed %}<a class="item" href="/s/{{ entry.share_id }}/"><b>{{ entry.share.release.name }}</b>
+<span>发布者 @{{ entry.publication.publisher.username }} · 分享者 @{{ entry.share.sharer.username }}</span></a>{% empty %}<p>本机确认安装后，来源会显示在这里。</p>{% endfor %}</section>{% endblock %}

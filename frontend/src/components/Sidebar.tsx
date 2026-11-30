@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Archive, ArchiveRestore, Brain, Inbox, Layers, Plug, Plus, Settings, Star } from "lucide-react";
+import { Archive, ArchiveRestore, Blocks, Brain, Inbox, Layers, Plug, Plus, Settings, Star, Users } from "lucide-react";
 import type { BotSummary, HealthInfo } from "../api/types";
 import type { CenterView, LiveConnectionState } from "../state/useConsoleState";
 import { BotAvatar, type AvatarStateTone } from "./BotAvatar";
@@ -188,6 +188,9 @@ export function Sidebar({
               </span>
               {health ? <span className="badge">{health.queue_summary.total}</span> : null}
             </button>
+            <a className="nav-pill" href="/community" target="_blank" rel="noreferrer">
+              <span className="nav-pill-inner"><Users size={15} aria-hidden="true" />Bot 社区</span>
+            </a>
             <button
               type="button"
               className={`nav-pill${centerView.kind === "approvals" ? " active" : ""}`}
@@ -214,6 +217,17 @@ export function Sidebar({
                 <Brain size={15} aria-hidden="true" />
                 <span>统一记忆中枢</span>
               </span>
+            </button>
+            <button
+              type="button"
+              className={`nav-pill${centerView.kind === "capabilities" ? " active" : ""}`}
+              aria-current={centerView.kind === "capabilities" ? "page" : undefined}
+              onClick={() => {
+                onSelectView({ kind: "capabilities" });
+                onCloseMobile();
+              }}
+            >
+              <span className="nav-pill-inner"><Blocks size={15} aria-hidden="true" />技能与 MCP</span>
             </button>
             <button
               type="button"
@@ -250,6 +264,9 @@ export function Sidebar({
             {health?.preflight.ok ? "Sandbox OK" : "控制面模式"}
           </span>
         </div>
+        {health?.status === "degraded" && <button className="nav-pill" onClick={onOpenSettings}>
+          有任务等待执行器
+        </button>}
         <button type="button" className="nav-pill" onClick={onOpenSettings}>
           <span className="nav-pill-inner">
             <Settings size={15} aria-hidden="true" />

@@ -4,15 +4,30 @@ DeepHeart 用独立角色接力完成编码和只读分析任务。编码任务�
 
 [源码目录与职责](docs/architecture.md#代码目录骨架python)
 
+## Bot 社区
+
+本机控制台侧栏的「Bot 社区」打开独立的社区网站。运行 `uv run --extra community deepheart-community` 后，可在 [本机社区](http://localhost:8766/) 注册。社区使用 Django 的账号、会话和 CSRF 保护，单独保存账号和发布记录。Linux 用户服务示例位于 `deploy/systemd/deepheart-community.service`。
+
+1. 在助手配置中点「打包为社区 Bot」，核对可以公开的指令、要附带的助手级 Skill 文档，以及要声明的 Skill/MCP 版本。点「到社区预览发布」，登录社区后确认。也可以下载待发布包，在社区选择该文件。包携带公开配方、选定的文档、依赖版本、工具和权限名称。安装者在自己的能力注册中心授权所需依赖。
+2. 首次发布时，服务器把助手的稳定来源 ID 绑定到登录账号，并分配永久社区 Bot ID。改名或发布新版本继续沿用它。已认领的来源不能被其他账号再次认领。分享页钉住具体版本，页面和可转发的 `.bot.json` 包都保留发布者及本链接分享者。
+3. 收到链接的人可以安装，也可以登录后点「生成我的分享链接」。原样转发已有链接时，仍归签发该链接的人。安装者在电脑打开分享页，或在本机「导入」中选择社区 Bot 包，核对来源后导入隔离区，再单独审核启用和连接自己的账号。
+4. 「我的社区」展示本人的分享人数、本人发布的 Bot 累计人数和自己的首次安装来源。按社区账号与社区 Bot 去重，首个确认导入的回执决定归属。浏览、下载、重复安装和升级都不会增加人数。回执发送失败时留在本机，控制台启动后自动重试。作者和转发者看不到安装者名单、聊天或执行记录。
+
+跨设备分享时，服务端和每台 DeepHeart 控制台都配置同一个 `DEEPHEART_COMMUNITY_URL`（独立 HTTPS 域名）。只把社区服务接到反向代理，操作者控制台保持在本机。社区数据库和签名密钥位于 `~/.local/state/deepheart-community`，可用 `DEEPHEART_COMMUNITY_STATE` 指定其他私有目录。手机上的分享链接可以转到装有 DeepHeart 的电脑继续。
+
 ## 控制台自动派单
 
-未指定收件 Bot 的对话先进入花名册里带星的默认 Bot，初始为 Analyst。它可以自己回答，也可以按需要转交给专用 Bot。控制台团队对话支持在缺少合适角色时自动创建只读 Bot。手动选中某个 Bot 后发出的对话直接由所选 Bot 接单。比如在团队页输入“我想让你帮我操作 CSDN”，接单的 Bot 会询问具体目标，在原任务里补充主题即可继续。
+未指定收件 Bot 的对话先进入带星的默认 Bot，初始为 Analyst。它可以直接回答或转交给已有权限的专用 Bot。缺少助手时，网页、QQ 和微信都会先显示创建申请。确认后才创建助手并在原任务内查询所需的技能或 MCP。安装和对外写入分别确认，私聊里按提示回复本次编号即可。手动选择 Bot 的任务直接交给所选 Bot。
+
+在团队对话里说“看看小红书现在推荐什么，列两个标题和链接”，小红书 Bot 会读取官网推荐页当前可见的卡片，每次最多五条。说“点开一篇推荐笔记，核对详情页的标题和链接”，Bot 会进入详情页核对。若官网要求登录，可在原任务上点击「打开小红书登录窗口」，在运行 worker 的电脑上扫码。若官网限制访问，任务会报告官网提示和已经读到的卡片信息。Linux 图形环境下可用 `DEEPHEART_ATTENDED_DISPLAY` 指定登录窗口使用的显示器。
 
 新 Bot 从空账号授权开始。带有私有材料、指定模型或 QQ 私聊绑定的任务沿原授权范围派发。
 
 在网页、QQ 或微信里接着问，默认 Bot 可以引用本次对话中最近 8 条已经返回的问答，包括专用 Bot 的答复。网页点击「新对话」，QQ 或微信私聊发送 `新对话` 或 `/new`，即可从空白上下文开始。网页按浏览器资料和对话编号区分会话，手机渠道按已验证的私聊绑定区分。网页团队对话和直接选择某个 Bot 的对话各自独立。
 
 手机私聊需要补充账号授权时，DeepHeart 会把该任务的授权链接发回原私聊。请在运行 DeepHeart 的电脑上打开。链接使用控制台默认端口 8765，自定义端口的部署可在打开前替换端口。
+
+同一个 Bot 可以服务多个人。网页通过浏览器资料识别授权人，QQ 和微信通过已验证的私聊绑定识别。两个人共用一台电脑时，请使用各自的浏览器资料。每个人分别绑定自己的邮箱。升级前仅记录在 Bot 名下的邮箱授权，使用者第一次在网页或私聊查信时需要重新绑定。已经启用的收件提醒可以继续按原订阅读取。
 
 ## 在自己的账号上操作网页和邮件
 
@@ -45,13 +60,23 @@ deepheart --state-dir ~/.local/state/deepheart notify pair-qq --bot BOT_ID --pro
 deepheart --state-dir ~/.local/state/deepheart notify status --bot BOT_ID
 ```
 
-收件箱约每 30 秒检查一次。每个渠道分别领取投递，取走即出队，未领取最多保留 15 天。进程重启后可从已记录的游标和待发送记录恢复。渠道回执记为 `accepted`，请求发出后结果无法确定则记为 `unknown`，可用通知编号在手机核对。停订命令为 `notify stop --bot BOT_ID --subscription SUBSCRIPTION_ID`。
+收件箱约每 30 秒检查一次。每个渠道分别领取投递，取走即出队，未领取最多保留 15 天。进程在准备消息或上传附件时重启，准备租约到期后会自动重试。开始向聊天发送后，取得平台回执记为 `accepted`，发送结果待核对记为 `unknown`。用 `notify status --bot BOT_ID` 查看最近的通知和私聊回复，按回执或通知编号到手机核对。停订命令为 `notify stop --bot BOT_ID --subscription SUBSCRIPTION_ID`。
 
 ## 通过 QQ 或个人微信私聊派任务
 
 将 `deploy/systemd/deepheart-chat@.service` 及同目录的 `deepheart-chat@chat-worker.service.d/` 安装到 systemd 用户单元目录。已有 QQ 绑定可直接启用聊天。仅需私聊时，可运行 `notify pair-qq --bot BOT_ID --chat-only` 扫码绑定。
 
 个人微信运行 `deepheart --state-dir ~/.local/state/deepheart notify pair-weixin`，在手机上扫描终端里的二维码并确认。若微信显示配对数字，在该终端输入。绑定后，在微信的 ClawBot 对话中发文字即可收到 DeepHeart 回复。首次绑定只授权当前默认 Bot，回复使用这条入站消息的微信会话凭据。QQ 和微信各自保留对话记录。
+
+查看微信的发送结果可运行 `deepheart notify status --bot BOT_ID`。平台明确返回成功才记为 `accepted`。平台拒收时保留返回码，例如 `weixin_rejected_-2`。结果不明确时记为 `unknown`，避免重发。验证个人微信近期能否收发，可以在原私聊的下一条新消息上核对回复和回执。[腾讯 iLink 消息协议](https://github.com/Tencent/openclaw-weixin/blob/main/docs/protocol.md#sendmessage)
+
+在 QQ、微信或网页对默认 Bot 说明要什么即可。问 Excel 公式时，它直接在聊天里回答。要求“把北仓 186 件、南仓 72 件整理成 Excel 附件”时，它会生成可编辑的 `.xlsx`。同一对话里可以继续说“把刚才的表做成两页汇报 PPT”或“转成适合打印的 PDF”。网页从任务卡下载，QQ 和微信在原私聊收到文件。
+
+QQ 私聊可以直接发文字作为材料。Bot 会把生成的办公文件上传给腾讯，再发给当前绑定的 QQ 用户。后续在同一私聊可以引用它已经发来的文件。
+
+微信可以分次发工作照片、Word（DOCX、DOC）、Excel（XLSX）、PowerPoint（PPTX）、带文本层的 PDF 和 UTF-8 文本。Bot 能回答关于材料的问题，也可以整理成 Word、Excel、PPT 或 PDF。产物和参考材料按用户、Bot 和对话隔离。发送 `/new` 开始另一轮。
+
+在运行微信监听服务的 Ubuntu 主机上，安装 `bubblewrap poppler-utils tesseract-ocr tesseract-ocr-chi-sim tesseract-ocr-eng antiword python3-pil fonts-wqy-zenhei`。图中文字由本地 OCR 提取。无文字照片经隔离处理、去除元数据后，可在成稿时交给该 Bot 配置的视觉模型；画面识别失败时需要用户补充说明。中文 PDF 会嵌入字体，也可用 `DEEPHEART_PDF_FONT` 指向本机中文 TrueType 字体。单份微信输入文件最多 12 MiB，每条消息最多处理 8 份附件。生成文件的交付上限为 8 MiB。
 
 ```bash
 systemctl --user daemon-reload
@@ -149,6 +174,8 @@ uv run deepheart submit-assist --request '总结项目笔记' --input ./notes.md
 
 自然语言接单和控制默认使用 Responses API。兼容服务若通过 Chat Completions 提供 JSON Schema 结构化输出，可在 `internal` 模型的 `capabilities` 中同时声明 `structured` 和 `intake_chat_completions`。该标记仅用于 `deepheart request` 的意图判定。
 
+网页、QQ、微信选工具，MCP 规划与核验，以及文档生成共用模型目录和预算。结构化决策需要 `structured`，照片识别需要 `vision`。使用本地 ACP 账号且未设置日、月限额时可以沿用该账号绑定的模型。配置了 ACP 目录条目时，DeepHeart 会核对型号、能力和可用状态。ACP 当前只提供可选的事后用量，无法事先强制执行费用上限。有日、月限额的部署应使用可计量的模型接口，DeepHeart 会在启动 ACP 模型调用前提示配置问题。
+
 省略选择时，内置编码、审核和分析角色分别偏好 `workhorse`、`reasoning` 和 `fast` 档。可通过 `bot propose --model-tier` 为新版本指定偏好，按现有流程评估并晋升。返工、跨供应商审核及后台任务接近预算时继续遵循路由策略。
 
 对于支持 `tool_choice="required"` 的分析模型，可在模型目录的 `capabilities` 中同时声明 `tools` 和 `tool_choice`。一棒的所有候选模型均声明该能力时，DeepHeart 要求模型通过原生工具调用读取资料或交付答案，任务仍会校验证据引用。混合路由中有候选仅支持 `tools` 时，模型继续自动选工具。进行中的任务沿用开始时记录的选择。
@@ -194,9 +221,36 @@ uv run deepheart batch-status reports
 
 `model_breakdown` 按账单上的模型 ID 列出已结算调用次数、实际费用和未结预留。费用单位为账单币种的百万分之一。一次接力用到多个模型时，各模型分别记账，该棒的结果计入 `unattributed_model_hops`。灰度评估只有在两组样本都具备完整费用证据且币种一致时才比较平均费用，缺账时仍可按成功率和返工率判断。对旧任务再次运行 `bot reflect` 可补全能与原回执核对的模型明细。
 
-### 把已完成任务的方法整理成技能
+### 管理 Skill 与 MCP
 
-找不到适用技能时，当前只读角色用已有工具继续交付。任务完成后，操作者可用 `deepheart /skillify`（也可写作 `deepheart skillify`）生成一份可编辑的草稿。例如，`csdn-title` 是已完成的任务 ID，`method.md` 是操作者希望复用的方法。
+默认 Bot 会先尝试已有工具，包括读取用户给出的公开网页。遇到缺少的能力，DeepHeart 会查本地已审核技能、Anthropic 的公开文档技能或相关 MCP 目录。单问能否做到时，回复会说明查到什么以及哪些能力已经验证。
+
+在控制台侧栏打开「技能与 MCP」，可以查看来源、版本、工具、运行位置和依赖，登记版本、停用能力，或撤销指定 Bot 和用户绑定的使用授权。随包的猎聘项目经历 Skill 依赖个人账号 MCP 和本任务配对的 Windows 简历窗口。worker 会在读取附件和执行已确认的写入前核对这两项依赖。
+
+执行任务缺少能力时，DeepHeart 在原任务列出权限和版本。回复 `仅本次 <编号>`，授权随任务结束。选「以后允许」并登录后，同一用户在同一入口可复用该 Bot 的同一版本。真实私聊、后台模拟、网页和本机控制台各自保存授权。若多个任务都在等同一账号首次登录，登录一次即可继续。中途改绑另一个账号，已有任务仍使用原账号，新任务使用新绑定。换用户、换 Bot 或更换能力版本需要单独授权。外部写操作逐次核对目标和参数。若 QQ 同时显示多个待审项，复制所选行的完整指令，或引用要授权的安装消息回复。
+
+聊天和网页沿用同一条任务。缺少专用助手时先确认创建。遇到要登录的 MCP，用户在本机表单完成账号绑定。单纯查看简历的任务在取得实际资料后回复并结束。猎聘求职先读取当前简历，在原会话展示经历和审核意见。用户可要求修改建议，或修改线上资料后重新读取。确认的简历版本仍与线上一致时才进入岗位匹配。投递前逐岗确认，预约面试另外核验。服务缺少后续工具时，任务保留已取得的回执。
+
+猎聘项目导入使用已登录的 Windows「我的简历」窗口。在原任务等待简历审核时，桌面操作员可运行 `deepheart operator liepin-attachment --task TASK_ID --pause-version VERSION --section projects`，将该窗口和选中的附件配对到本任务。猎聘 Bot 的 worker 从官方预览逐页读 PDF，使用个人 MCP 对照账号记录，再打开项目卡片的编辑框核对字段。原私聊可以继续指出缺项，Bot 会沿用此次配对。持有人明确要求拟定缺失月份时可加 `--estimate-months`，估算会写明在草稿和线上描述中。
+
+原 QQ 的「查看资料」可以翻看拟写入的卡片、职责和成果。确认后，worker 通过个人 MCP 保存，重新载入该账号的猎聘页面，逐项验证编辑框和卡片可见内容。仅有接口回执时，任务继续等待网页核验。
+
+内置来源包括微软 Learn 的只读 MCP 和猎聘的账号 MCP。其他已核验端点可登记在私有状态目录的 `capability_sources.json`。下面示例使用绑定范围的写权限。`write_tools` 指定从成功响应提取回执编号的 JMESPath 表达式。需要单独登录的服务可加 `session`，指定显示名称 `name`、服务方授权页 `authorization_url`、凭证请求头 `header` 和用于验证账号的只读工具 `probe` 及其 `probe_arguments`。选择「仅本次」时，凭证加密保存在任务范围，结束时清除。选择「以后允许」并完成绑定后，账号凭证按当前用户、Bot 和版本单独加密保存；撤销授权会清除可复用凭证。
+
+```json
+{
+  "example": {
+    "aliases": ["example-docs"],
+    "source": "https://example.org/docs",
+    "endpoint": "https://example.org/mcp",
+    "tools": ["search"],
+    "write_tools": {"add_comment": "success && comment.id"},
+    "write_bindings": ["已授权的私聊绑定ID"]
+  }
+}
+```
+
+任务完成后，操作者可用 `deepheart /skillify`（也可写作 `deepheart skillify`）生成一份可编辑的草稿。例如，`csdn-title` 是已完成的任务 ID，`method.md` 是操作者希望复用的方法。
 
 ```bash
 deepheart /skillify csdn-title --name csdn-title-link --description '从 CSDN 搜索回执中提取文章标题和对应链接' --method method.md --output ./drafts
@@ -249,9 +303,9 @@ deepheart assist --request '找出交付期限并引用原文' --documents /abso
 deepheart submit-assist --request '找出交付期限并引用原文' --documents /absolute/path/to/handbook.pdf
 ```
 
-`--documents` 显式授权单个文件或目录。程序为本任务保存不可变快照，续跑、排队和并行分支共用该快照。本地目录中的普通 UTF-8 文本和带文本层的 PDF 支持字面检索和文件过滤。结果最多 20 条，每条带文件、行号和原文件哈希，PDF 另标物理页码。目录最多 64 个文件，单文件 64 MiB，语料总计 128 MiB。仅含图片层的 PDF 需要另行 OCR。
+`--documents` 显式授权单个文件或目录。程序为本任务保存不可变快照，续跑、排队和并行分支共用该快照。本地目录中的 UTF-8 文本、带文本层的 PDF、Word（DOCX）、Excel（XLSX）和 PowerPoint（PPTX）均支持字面检索和文件过滤。结果最多 20 条，每条带文件、行号和原文件哈希，PDF 另标物理页码。目录最多 64 个文件，单文件 64 MiB，语料总计 128 MiB。仅含图片层的 PDF 需要另行 OCR。
 
-PDF 提交时只保存原始快照。读取正文由工作进程准备，重复查询或重启可复用同一份解析回执。文档正文、检索词和摘录保存在任务自己的证据链里。常规自动复盘继续记录角色、步数和终态等结构化指标。
+PDF 和 Office 文件在提交时保存原始快照。读取正文由工作进程准备，重复查询或重启可复用同一份解析回执。文档正文、检索词和摘录保存在任务自己的证据链里。常规自动复盘继续记录角色、步数和终态等结构化指标。
 
 ### 本机只读 PDF 窗口
 
@@ -343,6 +397,8 @@ deepheart status chat-check
 
 以控制账号登录后，复制 `deploy/systemd/` 下的单元和环境样本。将实际配置写入 `~/.config/deepheart/controller.env`，保留 `0600` 权限。凭据只供控制进程与其代理使用。
 
+在控制台设置中可以查看每个池的在线 worker 数、最久排队时间和过期租约。有排队任务或过期租约且没有在线 worker 时，健康状态显示异常。遇到这种情况，先看对应单元的启动日志，检查 `DEEPHEART_BWRAP_BIN` 指向的程序在重启后是否仍可执行。
+
 ```bash
 install -d -m 700 ~/.config/systemd/user ~/.config/deepheart
 test -e ~/.config/deepheart/controller.env || install -m 600 deploy/systemd/controller.env.example ~/.config/deepheart/controller.env
@@ -356,3 +412,20 @@ systemctl --user enable --now deepheart-worker@code.service deepheart-worker@lig
 ## 验证范围
 
 用 `uv run --locked pytest` 执行本地测试。原生客户端、隔离执行、固定模型响应、真实模型范围及待长期观察项见 [验证记录](docs/verification.md)。完整设计见 [架构文档](docs/architecture.md)。
+
+### 多角色真人流程回归
+
+在配置好真实 ACP 模型的 worker 环境中运行：
+
+```bash
+DEEPHEART_PERSONA_ACP_CONFIG="$HOME/.local/state/deepheart/acp_config.json" \
+  uv run --locked pytest -v tests/test_live_personas.py
+```
+
+这组用例模拟门店、仓储、财务、销售、客服、人事、教学、产品、研发、社区运营、办公室、云运维、项目管理、采购、测试和编辑等角色。它们从网页派单接口、QQ 事件和微信消息进入，经过实际路由、worker 和回复流程。断言核对用户拿到的答案、外部查询结果、授权状态以及后续消息所属的会话。运行时使用临时状态目录和模拟的手机收发，外部只读查询会访问真实服务。配置 `DEEPHEART_TEST_NOTIFY_REDIS=1` 和通知服务的 Redis 连接即可将入站、回复队列切到真实 Redis，各场景使用独立键空间。
+
+设置 `DEEPHEART_PERSONA_SEED=2` 可以更换基础业务题的数据，设置 `DEEPHEART_PERSONA_PARAPHRASE=1` 会让模型扮演这八类基础业务用户，重新组织提问。断言仍使用原始业务数据计算答案。用 `-k cloud_operator` 等 pytest 参数可单独复测一个场景。
+
+`-k generated_profession` 让用户模型自行选择职业、编写工作情境。在同一个网页对话里，它先按交期和价格选供应方，再改为交付速度优先。测试程序独立生成报价、核算两次选择。也可以通过 `DEEPHEART_PERSONA_ROLE` 指定新职业，使用 `pytest -s` 查看抽到的职业。需要保留本轮结果时，在命令末尾加上 `--junitxml=persona-results.xml`。
+
+两个故障场景分别模拟第一次派单超时、模型服务把重试日志夹在答复前。前者核对 GitHub 查询只执行一次，后者核对微信只收到用户要求的工单号。首次 ACP 派单等待模型答复的上限为 45 秒。遇到超时或无效 JSON，控制器可用原配置的剩余时间重新派单一次。

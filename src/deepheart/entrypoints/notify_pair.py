@@ -5,6 +5,7 @@ import io
 import logging
 import secrets
 import threading
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -16,6 +17,7 @@ from deepheart.capabilities.notifications.mail import baseline
 from deepheart.capabilities.connections import ConnectionUnavailable
 from deepheart.runtime.connection_grants import GrantCipher
 from deepheart.scheduling.notifications import Notifications, identity
+from deepheart.scheduling.scheduler import queue_for
 
 
 def _verified_binding(root, bot, result):
@@ -28,9 +30,10 @@ def _verified_binding(root, bot, result):
     return binding,sealed
 
 
-def bind(root, bot, provider, account, plan, cursor, result):
+def bind(root, bot, provider, account, plan, cursor, result, *, account_binding="local"):
     binding,sealed=_verified_binding(root,bot,result)
-    return Notifications(root).subscribe(bot, provider, account, plan, cursor, "qq", binding, sealed)
+    return Notifications(root).subscribe(bot, provider, account, plan, cursor, "qq", binding, sealed,
+                                         account_binding=account_binding)
 
 
 async def pair(root, bot, provider, port=0, *, chat_only=False):
@@ -42,8 +45,6 @@ async def pair(root, bot, provider, port=0, *, chat_only=False):
         card=SQLiteRuntimeStores(root).registry().get(bot)
         if not card.is_readonly_role or card.status!="active":
             raise ValueError("请选择已启用的只读 Bot。")
-    else:
-        account, plan, _ = await asyncio.to_thread(baseline, root, bot, provider)
     path = "/pair/" + secrets.token_urlsafe(24)
     view = {"state": "正在连接 QQ", "image": b"", "done": False}
 
@@ -67,7 +68,7 @@ async def pair(root, bot, provider, port=0, *, chat_only=False):
                 body = (f'<!doctype html><html lang="zh"><meta charset="utf-8">{refresh}'
                         '<meta name="viewport" content="width=device-width,initial-scale=1">'
                         '<title>DeepHeart · QQ 授权</title><main><h1>DeepHeart QQ 授权</h1>'
-                        f'<p>{state["state"]}</p>{img}</main></html>').encode()
+                        f'<p>{escape(state["state"])}</p>{img}</main></html>').encode()
                 mime = "text/html; charset=utf-8"
             self.send_response(200)
             for header, val in {"Content-Type": mime, "Content-Length": str(len(body)),
@@ -103,22 +104,29 @@ async def pair(root, bot, provider, port=0, *, chat_only=False):
                 store=Conversations(root)
                 store.configure(binding,result.app_id,result.user_openid,[bot],new_binding=(bot,sealed))
             else:
+                qq_binding, _ = _verified_binding(root, bot, result)
+                queue = queue_for(root)
+                if queue.connection_grants(bot, "imap", provider, qq_binding):
+                    account_binding = qq_binding
+                elif queue.connection_grants(bot, "imap", provider, "local"):
+                    account_binding = "local"
+                else:
+                    raise ConnectionUnavailable("请先在接收提醒的 QQ 私聊或本机任务中授权这个邮箱，再开启通知。")
                 for attempt in range(4):
                     try:
-                        current_account, current_plan, cursor = await asyncio.to_thread(baseline, root, bot, provider)
+                        account, plan, cursor = await asyncio.to_thread(baseline, root, bot, provider, account_binding)
                         break
                     except ConnectionUnavailable:
                         if attempt == 3:
                             raise
                         await asyncio.sleep(3 * (attempt + 1))
-                if current_account != account or current_plan.endpoint != plan.endpoint:
-                    raise ValueError("邮箱授权已变更。")
-                bind(root, bot, provider, account, current_plan, cursor, result)
+                bind(root, bot, provider, account, plan, cursor, result, account_binding=account_binding)
         view.update(state="已开启 QQ 私聊派单。" if chat_only else "已绑定扫码的 QQ。从现在开始监听新邮件。", done=True)
         print("subscription_active", flush=True)
         await asyncio.sleep(30)
     except Exception as exc:
-        view.update(state="授权未完成，请重新发起绑定。", image=b"", done=True)
+        message = str(exc) if isinstance(exc, ConnectionUnavailable) else "授权未完成，请重新发起绑定。"
+        view.update(state=message, image=b"", done=True)
         print(f"pairing_failed {type(exc).__name__}", flush=True)
         await asyncio.sleep(10)
         return 1

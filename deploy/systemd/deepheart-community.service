@@ -1,0 +1,23 @@
+[Unit]
+Description=DeepHeart Bot community
+After=network.target
+
+[Service]
+WorkingDirectory=%h/deepheart
+StateDirectory=deepheart-community
+StateDirectoryMode=0700
+Environment=DEEPHEART_COMMUNITY_STATE=%S/deepheart-community
+UMask=0077
+EnvironmentFile=-%h/.config/deepheart/community.env
+ExecStart=%h/deepheart/.venv/bin/python -m deepheart.entrypoints.community.server
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=%h/deepheart
+BindPaths=%S/deepheart-community
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

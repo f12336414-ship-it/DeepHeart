@@ -46,6 +46,18 @@ from deepheart.runtime.acp import (
     validate_acp_session_id,
 )
 from deepheart.runtime.acp.sdk_client import _acp_wire_path, _parse_sdk_auth_methods
+
+
+def test_final_message_keeps_same_id_chunks_and_excludes_previous_status():
+    from acp.schema import AgentMessageChunk, TextContentBlock
+    from deepheart.runtime.acp.sdk_client import _SdkClientBridge
+
+    bridge = _SdkClientBridge(permission_handler=StaticPermissionPolicy("deny_all"), event_handler=None)
+    for mid, text in [(None, "opening"), ("status", "provider notice"), ("answer", "A-"), ("answer", "52")]:
+        chunk = AgentMessageChunk(message_id=mid, content=TextContentBlock(type="text", text=text))
+        asyncio.run(bridge.session_update("session", chunk))
+    assert bridge.final_message == "A-52"
+    assert bridge.text == "openingprovider noticeA-52"
 from deepheart.workflows.engine import RelayEngine
 
 
@@ -134,7 +146,9 @@ _FIXTURE_AGENT_SCRIPT = textwrap.dedent(
                 "token": os.environ.get("FIXTURE_API_TOKEN", ""),
             }
             self._save_persisted()
-            return NewSessionResponse(session_id=session_id)
+            options = [{"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+                        "currentValue": "high", "options": [{"name": v, "value": v} for v in ("low", "high")]}]
+            return NewSessionResponse(session_id=session_id, config_options=options)
 
         async def load_session(self, cwd: str, session_id: str, mcp_servers=None, additional_directories=None, **kwargs):
             self._store_path = Path(cwd) / ".fixture_acp_sessions.json"
@@ -235,12 +249,21 @@ _FIXTURE_AGENT_SCRIPT = textwrap.dedent(
                     }
                 )
 
+            review_turn = "[REVIEW_FENCED]" in text or "[INVALID_REVIEW]" in text
+            if review_turn:
+                await self._conn.session_update(
+                    session_id,
+                    AgentMessageChunk(message_id="progress", content=TextContentBlock(
+                        text='{"decision":"approve","summary":"unverified progress"}',
+                    )),
+                )
             mid = max(1, len(reply) // 2)
             for part in (reply[:mid], reply[mid:]):
                 if part:
                     await self._conn.session_update(
                         session_id,
-                        AgentMessageChunk(content=TextContentBlock(text=part)),
+                        AgentMessageChunk(message_id="final" if review_turn else None,
+                                          content=TextContentBlock(text=part)),
                     )
 
             return PromptResponse(
@@ -259,6 +282,15 @@ def _write_fixture_agent(tmp_path: Path) -> Path:
     script = tmp_path / "fixture_acp_agent.py"
     script.write_text(_FIXTURE_AGENT_SCRIPT, encoding="utf-8")
     return script
+
+
+@pytest.mark.parametrize(("requested", "model", "expected"), [("low", None, "low"), (None, None, None), ("low", "another", None)])
+def test_sdk_negotiates_effort_only_when_advertised_by_selected_model(tmp_path, requested, model, expected):
+    agent = _write_fixture_agent(tmp_path)
+    client = SdkAcpClient(AcpAgentProfile(agent_id="fixture", name="Fixture", command=(sys.executable, str(agent))))
+    answer = client.run_turn(AcpSessionRequest(cwd=tmp_path, prompt="hello", model=model, reasoning_effort=requested))
+    state = json.loads((tmp_path / ".fixture_acp_sessions.json").read_text())[answer.session_id]
+    assert state.get("effort") == expected
 
 
 def test_acp_profile_env_expansion_and_secret_safety(monkeypatch):

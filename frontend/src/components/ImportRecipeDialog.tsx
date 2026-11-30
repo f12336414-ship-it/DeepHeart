@@ -32,6 +32,14 @@ export function ImportRecipeDialog({ open, onClose, onImported, onError }: Impor
     }
     setSubmitting(true);
     try {
+      if (parsed.format === "deepheart.community.bot/1") {
+        const {url} = await api.verifyCommunityFile(parsed);
+        window.location.assign(url);
+        return;
+      }
+      if (parsed.format === "deepheart.bot/1") {
+        throw new Error("这是待发布包。请先去「Bot 社区」确认发布，再从分享页下载带归属的 Bot 包。");
+      }
       const created = await api.importBotRecipe({
         recipe: parsed,
         bot_id: botId.trim() || null,
@@ -64,6 +72,14 @@ export function ImportRecipeDialog({ open, onClose, onImported, onError }: Impor
       }
     >
       <form id={formId} onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+        <label className="field">选择 Bot 包文件
+          <input type="file" accept=".json,application/json" onChange={async e => {
+            const file = e.currentTarget.files?.[0];
+            if (!file) return;
+            if (file.size > 2 * 1024 * 1024) { onError("Bot 包超过 2 MiB。"); return; }
+            try { setRecipeJson(await file.text()); } catch { onError("读取 Bot 包失败。"); }
+          }} />
+        </label>
         <FormField
           label="指定覆盖 Bot ID（可选）"
           hint="留空则使用配方 blueprint.bot_id；导入后默认处于 archived 状态"

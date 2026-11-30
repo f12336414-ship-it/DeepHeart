@@ -16,6 +16,16 @@ from deepheart.runtime.storage.store import _json, _SQLite
 
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS community_bot_sources (
+    bot_id TEXT PRIMARY KEY NOT NULL, source_id TEXT UNIQUE NOT NULL
+);
+CREATE TABLE IF NOT EXISTS community_bot_installs (
+    bot_id TEXT PRIMARY KEY NOT NULL, issuer TEXT NOT NULL, source TEXT NOT NULL,
+    pending_receipt TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS community_receipt_errors (
+    bot_id TEXT PRIMARY KEY REFERENCES community_bot_installs(bot_id), reason TEXT NOT NULL, retry_at REAL
+);
 CREATE TABLE IF NOT EXISTS bot_registry (
     task_scope TEXT NOT NULL,
     bot_id TEXT NOT NULL,
@@ -199,6 +209,11 @@ class BotRegistry:
             ).fetchone()
             if installed is None:
                 self._register_in_tx(conn, card, operation_id=operation_id)
+
+    def registered_by(self, bot_id: str, operation_id: str) -> bool:
+        with self._db.connect() as conn:
+            return conn.execute("SELECT 1 FROM bot_registry WHERE task_scope='' AND bot_id=? AND operation_id=?",
+                                (bot_id, operation_id)).fetchone() is not None
 
     def register(
         self,

@@ -1,4 +1,4 @@
-"""Encrypted, bot- and provider-scoped credentials for verified connectors."""
+"""Encrypted credentials bound to their intended account and controller context."""
 
 import json
 import os
@@ -24,11 +24,17 @@ class GrantCipher:
                 os.replace(temp.name, path)
             self.cipher = Fernet(path.read_bytes())
 
-    def seal(self, bot: str, connector: str, provider: str, account: str, credentials: list[str]) -> bytes:
+    def seal(self, bot: str, connector: str, provider: str, account: str | list[str], credentials: list[str]) -> bytes:
         return self.cipher.encrypt(json.dumps([bot, connector, provider, account, credentials]).encode())
 
-    def open(self, bot: str, connector: str, provider: str, account: str, ciphertext: bytes) -> list[str]:
+    def open(self, bot: str, connector: str, provider: str, account: str | list[str], ciphertext: bytes) -> list[str]:
         *scope, credentials = json.loads(self.cipher.decrypt(ciphertext))
         if scope != [bot, connector, provider, account]:
             raise ValueError("授权绑定与当前账号不匹配。")
         return credentials
+
+    def seal_account(self, bot, connector, provider, binding, account, credentials):
+        return self.seal(bot, connector, provider, [binding, account], credentials)
+
+    def open_account(self, bot, connector, provider, binding, account, ciphertext):
+        return self.open(bot, connector, provider, [binding, account], ciphertext)

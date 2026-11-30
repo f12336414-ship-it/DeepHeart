@@ -58,6 +58,10 @@ class AcpExecutionError(ToolExecutionError, AcpError):
     """An ACP turn failed, timed out, was canceled, or returned invalid output."""
 
 
+class AcpTurnTimeout(AcpExecutionError):
+    """The prompt exceeded its deadline after the session started."""
+
+
 def validate_acp_agent_id(agent_id: str) -> str:
     """Validate and return a safe ACP agent identifier."""
     if not isinstance(agent_id, str) or not ACP_AGENT_ID_PATTERN.fullmatch(agent_id) or ".." in agent_id:
@@ -410,8 +414,13 @@ class AcpSessionRequest:
     model: str | None = None
     system_context: str | None = None
     timeout_seconds: float | None = None
+    image_jpeg: bytes | None = field(default=None, repr=False)
+    reasoning_effort: Literal["low"] | None = None
 
     def __post_init__(self) -> None:
+        if self.image_jpeg is not None and (not isinstance(self.image_jpeg, bytes)
+                or not self.image_jpeg.startswith(b"\xff\xd8") or len(self.image_jpeg) > 1024 * 1024):
+            raise AcpBlockedError("Expected one normalized JPEG of at most 1 MiB")
         object.__setattr__(self, "cwd", Path(self.cwd))
         object.__setattr__(self, "additional_directories", tuple(Path(p) for p in self.additional_directories))
         object.__setattr__(self, "mcp_servers", tuple(self.mcp_servers))
@@ -438,6 +447,7 @@ class AcpTurnResult:
     agent_version: str | None = None
     updates: tuple[AcpUpdateEvent, ...] = ()
     usage: dict[str, Any] | None = None
+    final_message: str | None = None
 
 
 @runtime_checkable

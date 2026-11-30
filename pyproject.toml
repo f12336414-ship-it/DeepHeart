@@ -7,6 +7,7 @@ dependencies = [
     "agent-client-protocol>=1.0,<2",
     "cryptography>=46",
     "deepagents>=0.7.40,<0.8",
+    "defusedxml>=0.7.1,<1",
     "filelock>=3.18,<4",
     "imapclient>=4.3,<5",
     "jmespath>=1,<2",
@@ -16,17 +17,25 @@ dependencies = [
     "langgraph-checkpoint-sqlite>=3,<4",
     "langmem>=0.0.30,<0.1",
     "mcp>=1.26,<2",
+    "openpyxl>=3.1.5,<4",
     "pydantic>=2,<3",
+    "python-docx>=1.2,<2",
+    "python-pptx>=1.0,<2",
     "pyyaml>=6,<7",
     "qqbot-agent-sdk==1.2.2",
     "redis>=6,<9",
+    "reportlab>=4.4,<5",
     "segno>=1.6,<2",
     "tzdata>=2025.2; sys_platform == 'win32'",
     "weixin-channel-sdk==0.2.0",
 ]
 
+[project.optional-dependencies]
+community = ["Django>=5.2.8,<5.3"]
+
 [project.scripts]
 deepheart = "deepheart.entrypoints.cli:main"
+deepheart-community = "deepheart.entrypoints.community.server:main"
 
 [dependency-groups]
 dev = ["pytest>=8.4,<10"]
@@ -44,5 +53,7 @@ include = ["deepheart", "deepheart.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"deepheart.capabilities.browser" = ["browser_worker.cjs", "attended_chat.cjs", "csdn_search.cjs", "attended_extension/*"]
+"deepheart.capabilities" = ["skills/*/SKILL.md"]
+"deepheart.capabilities.browser" = ["browser_worker.cjs", "attended_chat.cjs", "csdn_search.cjs", "xiaohongshu_feed.cjs", "liepin_record.ps1", "liepin_preview.ps1", "liepin_project_view.ps1", "attended_extension/*"]
 "deepheart.entrypoints.web" = ["static/*", "static/assets/*"]
+"deepheart.entrypoints.community" = ["templates/community/*.html", "assets/*"]

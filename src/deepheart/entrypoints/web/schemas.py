@@ -11,6 +11,25 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class DiscoverCapabilityRequest(_StrictModel):
+    service: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,47}$")
+    requires: Literal["guidance", "read", "write"]
+
+
+class CapabilityStateRequest(_StrictModel):
+    version: str = Field(min_length=1, max_length=128)
+    generation: int = Field(ge=0, strict=True)
+    status: Literal["registered", "disabled"]
+
+
+class CapabilityGrantRequest(_StrictModel):
+    version: str = Field(min_length=1, max_length=128)
+    generation: int = Field(ge=0, strict=True)
+    bot_id: str = Field(min_length=1, max_length=64)
+    binding: str = Field(min_length=1, max_length=128)
+    enabled: bool = Field(strict=True)
+
+
 class UiProfilePatch(_StrictModel):
     shape: str | None = None
     color: str | None = None
@@ -48,6 +67,26 @@ class VersionActionRequest(_StrictModel):
 class ImportRecipeRequest(_StrictModel):
     recipe: dict[str, Any]
     bot_id: str | None = None
+
+
+class CommunityPackageRequest(_StrictModel):
+    bot_id: str = Field(min_length=1, max_length=64)
+    version: int = Field(ge=1)
+    public_prompt: str = Field(min_length=1, max_length=20_000)
+    skills: list[str] = Field(default_factory=list, max_length=20)
+    dependencies: dict[str, str] = Field(default_factory=dict, max_length=32)
+
+
+class CommunityFileRequest(_StrictModel):
+    package: dict[str, Any]
+
+
+class CommunityTicketRequest(_StrictModel):
+    ticket: str = Field(min_length=1, max_length=2048)
+
+
+class CommunityInstallRequest(CommunityTicketRequest):
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class ApproveImportRequest(_StrictModel):
@@ -115,6 +154,7 @@ class ResumeTaskRequest(_StrictModel):
 class ApproveTaskRequest(_StrictModel):
     pause_version: int = Field(ge=0)
     action_sha256: str = Field(min_length=64, max_length=64)
+    use_once: bool = Field(default=False, strict=True)
 
 
 class BrowserContinueRequest(_StrictModel):

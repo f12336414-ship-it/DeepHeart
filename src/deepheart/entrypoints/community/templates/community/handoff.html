@@ -1,0 +1,2 @@
+{% extends "community/base.html" %}{% block body %}<h1>预览本机助手</h1>
+{{ package|json_script:"local-package" }}<p>正在打开发布预览…</p><noscript>请在本机下载 Bot 包，再到 <a href="/publish/">发布页</a> 选择该文件。</noscript>{% endblock %}

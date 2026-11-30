@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING
 
-from deepheart.capabilities.acp_shared import extract_json_object, memory_mcp_servers, read_rules_text
+from deepheart.capabilities.acp_shared import answer_text, extract_json_object, memory_mcp_servers, read_rules_text
 from deepheart.runtime.acp import (
     AcpAgentClient,
     AcpBlockedError,
@@ -27,7 +27,12 @@ _MAX_SUMMARY_CHARS = 32_000
 _MAX_REVIEW_CHARS = 8_000
 _REVIEW_PREFIX = (
     "Review the candidate in the working tree against the task and any read-only inputs. "
-    "Inspect the actual changes and test evidence. Approve only if requirements are satisfied. "
+    "Use read-only file tools to inspect the provided candidate.patch, test-result.json and relevant "
+    "source files. The controller has already computed the Git diff and executed the tests on that "
+    "tree. Shell, terminal, git commands, test execution and file edits are not available to this "
+    "reviewer. Once the read-only evidence has been inspected, give your final decision directly. "
+    "Approve only if requirements are satisfied. If essential evidence cannot be read, reject and "
+    "identify the missing evidence in the summary. "
     "Reject with concrete findings and actionable corrections when changes are needed. "
     'Return a JSON object with only the keys "decision" ("approve" or "reject") and "summary" (text).\n\n'
 )
@@ -103,7 +108,7 @@ class AcpCodingAdapter:
             raise AcpExecutionError(f"ACP coding agent stopped cleanly without end_turn: {result.stop_reason}")
         if session_id is not None and result.session_id != session_id:
             raise AcpExecutionError("ACP coding agent resumed a different session than requested")
-        summary = result.text.strip()
+        summary = answer_text(result)
         if not summary:
             raise AcpExecutionError("ACP coding agent returned an empty summary")
         if len(summary) > _MAX_SUMMARY_CHARS:
@@ -145,7 +150,7 @@ class AcpCodingAdapter:
         if result.stop_reason != "end_turn":
             raise AcpExecutionError(f"ACP review agent stopped without end_turn: {result.stop_reason}")
         try:
-            report = _extract_review_json(result.text)
+            report = _extract_review_json(answer_text(result))
         except (ValueError, TypeError) as exc:
             raise AcpExecutionError("the review agent did not return a valid decision and summary") from exc
         return ReviewResult(

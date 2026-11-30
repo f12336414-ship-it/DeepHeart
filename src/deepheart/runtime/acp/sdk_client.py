@@ -7,6 +7,7 @@ decoupled from upstream SDK types and wire changes.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import re
 import subprocess
@@ -31,6 +32,7 @@ from acp.schema import (
     EnvVariable,
     FileSystemCapabilities,
     Implementation,
+    ImageContentBlock,
     McpServerStdio,
     PermissionOption,
     RequestPermissionResponse,
@@ -51,6 +53,7 @@ from .protocol import (
     AcpError,
     AcpEventHandler,
     AcpExecutionError,
+    AcpTurnTimeout,
     AcpPermissionHandler,
     AcpPermissionOption,
     AcpPermissionRequest,
@@ -294,6 +297,8 @@ class _SdkClientBridge(Client):
         self._permission_handler = permission_handler
         self._event_handler = event_handler
         self._text_parts: list[str] = []
+        self._message_id: str | None = None
+        self._message_start = 0
         self._text_bytes = 0
         self.overflow_error: str | None = None
         self.updates: list[AcpUpdateEvent] = []
@@ -302,6 +307,10 @@ class _SdkClientBridge(Client):
     @property
     def text(self) -> str:
         return "".join(self._text_parts)
+
+    @property
+    def final_message(self) -> str | None:
+        return "".join(self._text_parts[self._message_start:]) if self._message_id is not None else None
 
     def on_connect(self, conn: Any) -> None:
         return None
@@ -312,6 +321,9 @@ class _SdkClientBridge(Client):
         if isinstance(update, AgentMessageChunk):
             chunk_text = update.content.text if isinstance(update.content, TextContentBlock) else ""
             if chunk_text:
+                if update.message_id is not None and update.message_id != self._message_id:
+                    self._message_id = update.message_id
+                    self._message_start = len(self._text_parts)
                 encoded_len = len(chunk_text.encode("utf-8", errors="replace"))
                 if self._text_bytes + encoded_len > _MAX_ACCUMULATED_TEXT:
                     self.overflow_error = "ACP agent message output exceeded 256 KiB limit"
@@ -816,6 +828,7 @@ class SdkAcpClient:
     ) -> AcpTurnResult:
         prompt_started = False
         timeout = request.timeout_seconds if request.timeout_seconds is not None else self._profile.timeout_seconds
+        deadline = time.monotonic() + timeout
         try:
             async def handshake_and_open_session() -> tuple[Any, str]:
                 init_res = await conn.initialize(
@@ -842,6 +855,7 @@ class SdkAcpClient:
                 add_dirs = [
                     _acp_wire_path(path, executable) for path in request.additional_directories
                 ] or None
+                config_options = []
 
                 if request.session_id is not None:
                     caps = init_res.agent_capabilities
@@ -874,6 +888,7 @@ class SdkAcpClient:
                         mcp_servers=sdk_mcp,
                         additional_directories=add_dirs,
                     )
+                    config_options = getattr(new_sess, "config_options", None) or []
                     try:
                         sid = validate_acp_session_id(new_sess.session_id)
                     except ValueError as exc:
@@ -885,11 +900,25 @@ class SdkAcpClient:
 
                 effective_model = request.model or self._profile.model
                 if effective_model:
-                    await conn.set_config_option(config_id="model", session_id=sid, value=effective_model)
+                    selected = await conn.set_config_option(config_id="model", session_id=sid, value=effective_model)
+                    config_options = getattr(selected, "config_options", None) or []
+                if request.reasoning_effort and request.session_id is None:
+                    for option in config_options:
+                        if getattr(option, "category", None) != "thought_level" or option.current_value == request.reasoning_effort:
+                            continue
+                        values = (item.value for group in getattr(option, "options", ())
+                                  for item in getattr(group, "options", (group,)))
+                        if request.reasoning_effort in values:
+                            await conn.set_config_option(config_id=option.id, session_id=sid, value=request.reasoning_effort)
+                            break
                 return init_res, sid
 
             init_res, session_id = await asyncio.wait_for(handshake_and_open_session(), timeout=timeout)
 
+            if request.image_jpeg:
+                caps = init_res.agent_capabilities.prompt_capabilities if init_res.agent_capabilities else None
+                if not caps or not caps.image:
+                    raise AcpBlockedError("The configured agent does not accept images")
             full_prompt = request.prompt
             if request.system_context and request.system_context.strip():
                 full_prompt = (
@@ -897,12 +926,16 @@ class SdkAcpClient:
                     f"Task instructions:\n{request.prompt}"
                 )
 
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AcpTurnTimeout("ACP session setup exhausted the turn deadline")
             prompt_started = True
             prompt_res = await self._await_prompt_with_cancel(
                 conn=conn,
                 session_id=session_id,
                 prompt=full_prompt,
-                timeout=timeout,
+                **({"image_jpeg":request.image_jpeg} if request.image_jpeg else {}),
+                timeout=remaining,
                 cancel_event=cancel_event,
             )
         except AcpError:
@@ -932,6 +965,7 @@ class SdkAcpClient:
         return AcpTurnResult(
             session_id=session_id,
             text=bridge.text,
+            final_message=bridge.final_message,
             stop_reason=prompt_res.stop_reason,
             agent_name=agent_info.name if agent_info is not None else None,
             agent_version=agent_info.version if agent_info is not None else None,
@@ -947,9 +981,13 @@ class SdkAcpClient:
         prompt: str,
         timeout: float,
         cancel_event: threading.Event | None,
+        image_jpeg: bytes | None = None,
     ) -> Any:
+        blocks = [TextContentBlock(text=prompt)]
+        if image_jpeg:
+            blocks.append(ImageContentBlock(data=base64.b64encode(image_jpeg).decode("ascii"), mime_type="image/jpeg"))
         prompt_task = asyncio.create_task(
-            conn.prompt(session_id=session_id, prompt=[TextContentBlock(text=prompt)])
+            conn.prompt(session_id=session_id, prompt=blocks)
         )
         deadline = time.monotonic() + timeout
 
@@ -969,7 +1007,7 @@ class SdkAcpClient:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     await _send_cancel()
-                    raise AcpExecutionError(f"ACP turn timed out after {timeout:.1f}s")
+                    raise AcpTurnTimeout(f"ACP turn timed out after {timeout:.1f}s")
                 wait_slice = min(remaining, _CANCEL_POLL_SECONDS) if cancel_event is not None else remaining
                 try:
                     return await asyncio.wait_for(asyncio.shield(prompt_task), timeout=wait_slice)

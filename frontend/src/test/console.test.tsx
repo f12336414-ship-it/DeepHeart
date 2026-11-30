@@ -6,9 +6,122 @@ import { AcpWorkspace } from "../components/AcpWorkspace";
 import { BotAvatar } from "../components/BotAvatar";
 import { ModalDialog } from "../components/primitives/ModalDialog";
 import { TaskCard } from "../components/TaskCard";
+import { NotificationStatus } from "../components/NotificationStatus";
 import { TaskComposer } from "../components/TaskComposer";
 import { ConnectionAuthorization } from "../components/ConnectionAuthorization";
 import { applyThemePreference, readStoredTheme } from "../state/theme";
+
+it("submits once while Enter repeats, and preserves the draft for an explicit retry after failure", async () => {
+  let rejectPost!: (reason: Error) => void;
+  const dispatch = vi.spyOn(api, "submitReadonly").mockImplementation(
+    () => new Promise((_resolve, reject) => { rejectPost = reject; }),
+  );
+  const onError = vi.fn();
+  try {
+    render(<TaskComposer health={null} onSubmitted={vi.fn()} onError={onError} />);
+    const input = screen.getByRole("textbox", { name: "任务需求输入" });
+    fireEvent.change(input, { target: { value: "总结刚才的任务" } });
+    const submit = () => fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    submit();
+    submit();
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "派发中..." })).toBeDisabled();
+    rejectPost(new Error("暂时离线"));
+    await waitFor(() => expect(onError).toHaveBeenCalledWith("暂时离线"));
+    expect(input).toHaveValue("总结刚才的任务");
+    submit();
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect(dispatch.mock.calls[1]).toEqual(dispatch.mock.calls[0]);
+    expect(dispatch.mock.calls[1][0].task_id).toBeTruthy();
+    rejectPost(new Error("暂时离线"));
+    await waitFor(() => expect(onError).toHaveBeenCalledTimes(2));
+  } finally {
+    dispatch.mockRestore();
+  }
+});
+
+it("refreshes notification status after a private approval and allows the browser to revoke it", async () => {
+  vi.spyOn(api, "requestNotificationLink").mockResolvedValue({ command: "确认共享通知记录 demo" });
+  const status = vi.spyOn(api, "notificationStatus")
+    .mockResolvedValueOnce({ summary: "查信成功，本次未发现新邮件", notification_access: { linked: true } })
+    .mockResolvedValueOnce({ summary: "没有可见订阅", notification_access: { linked: false } });
+  render(<NotificationStatus taskId="mail-task" summary="没有可见订阅" linked={false} onError={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "关联接收提醒的私聊" }));
+  expect(await screen.findByText("确认共享通知记录 demo")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "刷新通知状态" }));
+  expect(await screen.findByText("查信成功，本次未发现新邮件")).toBeVisible();
+  expect(screen.queryByText("确认共享通知记录 demo")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "解除本网页的通知关联" }));
+  expect(await screen.findByText("没有可见订阅")).toBeVisible();
+  expect(status).toHaveBeenLastCalledWith("mail-task", true);
+});
+
+it("shows tool selection only while a running task is still choosing", () => {
+  const task: TaskSummary = {
+    task_id: "route", status: "running", payload: { request: "推送了吗", choose_tool: true },
+    priority: 1, pool: "light", resource_key: null, result: null, error: null, pause_version: 0,
+    pause_detail: null, approval: null, cancel_requested: false, pending_approval: null, relay: null,
+    control: { cancel_requested: false, steer_version: 0, steer_payload: null },
+  };
+  const props = { selected: false, onSelect: vi.fn(), onUpdated: vi.fn(), onError: vi.fn() };
+  const { rerender } = render(<TaskCard {...props} task={task} />);
+  expect(screen.getByRole("status")).toHaveTextContent("正在选择处理工具");
+  rerender(<TaskCard {...props} task={{ ...task, payload: { ...task.payload, tool_call: { tool: "notifications.status" } } }} />);
+  expect(screen.queryByText("正在选择处理工具…")).toBeNull();
+  rerender(<TaskCard {...props} task={{ ...task, status: "failed", error: "adapter timeout", result: { public_error: "选工具超时，尚未执行查询。" } }} />);
+  expect(screen.getByText("选工具超时，尚未执行查询。")).toBeVisible();
+  expect(screen.queryByText("adapter timeout")).toBeNull();
+});
+
+it("offers the task result download only when a completed reply has a file", () => {
+  const task: TaskSummary = {
+    task_id: "office-task", payload: { request: "做一份工作簿" }, priority: 1, pool: "light", resource_key: null,
+    status: "completed", result: { summary: "已生成工作簿", file_artifact: "artifact-id" }, error: null, pause_version: 0,
+    pause_detail: null, approval: null, cancel_requested: false, pending_approval: null, relay: null,
+    control: { cancel_requested: false, steer_version: 0, steer_payload: null },
+  };
+  const props = { selected: false, onSelect: vi.fn(), onUpdated: vi.fn(), onError: vi.fn() };
+  const { rerender } = render(<TaskCard {...props} task={task} />);
+  const download = screen.getByRole("link", { name: "下载生成的文件" });
+  expect(download).toHaveAttribute("href", "/api/v1/tasks/office-task/result/file");
+  expect(download).toHaveAttribute("download");
+  rerender(<TaskCard {...props} task={{ ...task, result: { summary: "已回复" } }} />);
+  expect(screen.queryByRole("link", { name: "下载生成的文件" })).toBeNull();
+});
+
+it("opens the Xiaohongshu login window only for the displayed pause and reports a rejected resume", async () => {
+  const task: TaskSummary = {
+    task_id: "xhs-feed", payload: { request: "从推荐页读一篇笔记" }, status: "paused",
+    pause_detail: { kind: "xiaohongshu_login", summary: "请在这台电脑上扫码登录。" }, pause_version: 3,
+    result: null, error: null, approval: null, pending_approval: null, relay: null,
+    priority: 1, pool: "light", resource_key: null, cancel_requested: false,
+    control: { cancel_requested: false, steer_version: 0, steer_payload: null },
+  };
+  const props = { selected: false, onSelect: vi.fn(), onUpdated: vi.fn(), onError: vi.fn() };
+  const fetch = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(new Response('{"error":"找不到该任务"}', { status: 404 }))
+    .mockResolvedValueOnce(new Response("{}"));
+  try {
+    const { rerender } = render(<TaskCard {...props} task={task} />);
+    expect(fetch).not.toHaveBeenCalled();
+    const button = screen.getByRole("button", { name: "打开小红书登录窗口" });
+    expect(screen.queryByRole("button", { name: /恢复|Resume/ })).toBeNull();
+    fireEvent.click(button);
+    await waitFor(() => expect(props.onError).toHaveBeenCalledWith("找不到该任务"));
+    expect(props.onUpdated).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    await waitFor(() => expect(props.onUpdated).toHaveBeenCalledOnce());
+    for (const [url, options] of fetch.mock.calls) {
+      expect(url).toBe("/api/v1/tasks/xhs-feed/resume");
+      expect(options?.method).toBe("POST");
+      expect(JSON.parse(String(options?.body))).toEqual({ pause_version: 3 });
+    }
+    rerender(<TaskCard {...props} task={{ ...task, status: "running" }} />);
+    expect(screen.queryByRole("button", { name: "打开小红书登录窗口" })).toBeNull();
+  } finally {
+    fetch.mockRestore();
+  }
+});
 
 it("answers the assigned specialist on the same task and pause version", async () => {
   const task: TaskSummary = {
@@ -74,6 +187,42 @@ it("keeps the authorization form open after a rejected grant and displays the ve
     fireEvent.click(screen.getByRole("button", { name: "授权并验证连接" }));
     expect(await screen.findByRole("status")).toHaveTextContent("EXAMINE INBOX 返回 OK");
     expect(screen.queryByLabelText("应用授权码")).toBeNull();
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it.each(["此账号可由当前 Bot 在相同用户的后续任务复用。", "凭证仅用于此任务。"])(
+  "shows the controller's account authorization scope: %s", async (scope) => {
+    const task = { task_id: "account", payload: { bot_id: "reader" }, status: "paused",
+      pause_detail: { kind: "connection_authorization", connector: "account_mcp",
+        plan: { provider: "example.org", endpoint: "mcp.example.org", scope, reason: "服务方已拒绝原凭据。", secret_label: "授权凭证" } } };
+    const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json(task));
+    try {
+      render(<ConnectionAuthorization taskId="account" />);
+      expect(await screen.findByText(scope, { exact: false })).toBeInTheDocument();
+      expect(screen.getByRole("status")).toHaveTextContent("服务方已拒绝原凭据。");
+      expect(screen.queryByText(/授权仅用于本次任务，加密保存/)).toBeNull();
+    } finally {
+      fetch.mockRestore();
+    }
+  }
+);
+
+it("closes the account form when another task has already supplied the shared authorization", async () => {
+  const task = { task_id: "waiting", payload: { bot_id: "reader" }, status: "paused",
+    pause_detail: { kind: "connection_authorization", connector: "account_mcp",
+      plan: { provider: "example.org", scope: "只读", secret_label: "授权凭证" } } };
+  const fetch = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json(task))
+    .mockResolvedValueOnce(Response.json({ ...task, status: "completed", result: { summary: "已读回" } }));
+  try {
+    render(<ConnectionAuthorization taskId="waiting" />);
+    expect(await screen.findByLabelText("授权凭证")).toBeInTheDocument();
+    fireEvent.focus(window);
+    expect(await screen.findByRole("status")).toHaveTextContent("已读回");
+    expect(screen.queryByLabelText("授权凭证")).toBeNull();
+    expect(fetch.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(true);
   } finally {
     fetch.mockRestore();
   }

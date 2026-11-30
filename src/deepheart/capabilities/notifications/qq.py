@@ -1,9 +1,14 @@
-"""Send a single proactive C2C message to the QQ identity proven by onboarding."""
+"""Deliver text or a task-owned file to the QQ contact proven by onboarding."""
 
+from dataclasses import replace
 import logging
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import httpx
-from qqbot_agent_sdk import MessageToCreate, QQApiClient
+from qqbot_agent_sdk import MEDIA_TYPE_FILE, MediaInfo, MediaUploader, MessageToCreate, QQApiClient, QQMessageType
+
+from deepheart.capabilities.documents.office_files import MAX_DELIVERABLE_BYTES, OUTPUT_SUFFIXES
 
 
 class SendFailure(Exception):
@@ -23,7 +28,26 @@ class QQReceipt(str):
         return result
 
 
-async def send_qq(credentials, content, *, reply_to=None, sequence=1):
+async def _upload_document(api, client, recipient, document):
+    if (Path(document.filename).suffix.lower() not in OUTPUT_SUFFIXES
+            or not 0 < len(document.content) <= MAX_DELIVERABLE_BYTES):
+        raise SendFailure("failed", "invalid_qq_document")
+    try:
+        with TemporaryDirectory(prefix="deepheart-qq-file-") as work:
+            source = Path(work) / "attachment"
+            source.write_bytes(document.content)
+            uploader = MediaUploader(api_client=api, http_client=client)
+            return await uploader.upload("c2c", recipient, str(source), MEDIA_TYPE_FILE, file_name=document.filename)
+    except SendFailure as exc:
+        # Upload never posts a chat message, even when the provider response is lost.
+        if exc.state == "unknown":
+            raise SendFailure("pending", str(exc)) from exc
+        raise
+    except (OSError, httpx.HTTPError, RuntimeError, ValueError) as exc:
+        raise SendFailure("pending", "qq_file_upload_unavailable") from exc
+
+
+async def send_qq(credentials, content, *, reply_to=None, sequence=1, document=None, before_send=None):
     app_id, secret, recipient = credentials
     logging.getLogger("qqbot_agent_sdk.api_client").disabled = True
     api = QQApiClient(app_id, secret)
@@ -56,12 +80,20 @@ async def send_qq(credentials, content, *, reply_to=None, sequence=1):
         api.setup(client)
         try:
             message = MessageToCreate(content=content, msg_id=reply_to or "", msg_seq=sequence if reply_to else 0)
+            if document is not None:
+                file_info = await _upload_document(api, client, recipient, document)
+                message = replace(message, content=" ", msg_type=QQMessageType.RICH_MEDIA,
+                                  media=MediaInfo(file_info=file_info))
             try:
+                if before_send is not None:
+                    before_send()
                 result = await api.post_c2c_message(recipient, message)
             except ReplyExpired:
                 if not reply_to:
                     raise
-                result = await api.post_c2c_message(recipient, MessageToCreate(content=content))
+                if before_send is not None:
+                    before_send(after_rejection=True)
+                result = await api.post_c2c_message(recipient, replace(message, msg_id="", msg_seq=0))
         except SendFailure:
             raise
         except Exception as exc:

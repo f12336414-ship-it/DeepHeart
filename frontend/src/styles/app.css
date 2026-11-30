@@ -327,6 +327,31 @@ button {
   gap: 14px;
 }
 
+.registry-title { margin: 0; font-size: 1rem; }
+.registry h3 { margin: 0 0 3px; font-size: 0.95rem; overflow-wrap: anywhere; }
+.registry-kind, .registry-status, .registry-meta dt { font-size: 0.77rem; color: var(--text-muted); }
+.registry-form, .registry-list-header {
+  display: flex; flex-wrap: wrap; align-items: end; gap: 10px;
+}
+.registry-form > .field { flex: 1 1 145px; min-width: 0; }
+.registry-list-header > .field { flex: 1 1 200px; min-width: 0; }
+.registry .card-header .badge { flex-shrink: 0; }
+.registry-permission { margin: 10px 0; font-size: 0.84rem; overflow-wrap: anywhere; }
+.registry-meta {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px;
+  margin: 10px 0; font-size: 0.79rem;
+}
+.registry-meta dd { margin: 0; overflow-wrap: anywhere; }
+.registry-meta a { color: var(--brand); }
+.registry-meta code { font-size: 0.75rem; }
+.registry-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.registry-actions small { color: var(--text-muted); }
+.registry-grants { border-top: 1px solid var(--border); margin-top: 12px; padding-top: 10px; font-size: 0.82rem; }
+.registry-grants summary { cursor: pointer; font-weight: 600; }
+.registry-grants[open] summary { margin-bottom: 10px; }
+.registry-grants ul { list-style: none; padding: 0; margin: 6px 0 12px; }
+.registry-grants li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; }
+
 /* Task & Modular Cards */
 .card {
   background: var(--bg-card);

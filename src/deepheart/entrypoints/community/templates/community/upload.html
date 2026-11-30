@@ -1,0 +1,5 @@
+{% extends "community/base.html" %}{% block body %}<section class="narrow"><h1>发布 Bot</h1><p>从本机助手的「打包为社区 Bot」导出文件，预览后即可发布。</p>
+{% if error %}<p role="alert">{{ error }}</p>{% endif %}
+<form method="post" enctype="multipart/form-data" class="stack" id="upload-package">{% csrf_token %}
+<input type="hidden" name="package" id="draft-content"><label>Bot 包文件<input type="file" name="file" accept=".json,application/json" id="draft-file"></label>
+<span id="draft-name"></span><button class="primary">预览 Bot 包</button></form></section>{% endblock %}

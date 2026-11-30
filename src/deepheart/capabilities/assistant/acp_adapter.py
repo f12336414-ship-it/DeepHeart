@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from threading import Event
@@ -14,14 +15,16 @@ from pydantic import ValidationError
 
 from deepheart.bots.registry import BotCard
 from deepheart.bots.skills.skill_catalog import ReadOnlySkill
-from deepheart.capabilities.acp_shared import extract_json_object, memory_mcp_servers, read_rules_text
+from deepheart.capabilities.acp_shared import answer_text, extract_json_object, memory_mcp_servers, read_rules_text
 from deepheart.capabilities.documents.documents import DocumentSearch
 from deepheart.runtime.acp import (
     AcpAgentClient,
     AcpAgentRegistry,
+    AcpError,
     AcpEventHandler,
     AcpExecutionError,
     AcpSessionRequest,
+    AcpTurnTimeout,
     SdkAcpClient,
     StaticPermissionPolicy,
     resolve_bot_execution,
@@ -36,6 +39,8 @@ if TYPE_CHECKING:
 
 _MAX_HANDOFF_BYTES = 9 * 1024**2
 _MAX_SUMMARY_CHARS = 8_000
+_SELECTION_SECONDS = 60
+_FIRST_SELECTION_SECONDS = 30
 
 
 def _build_assistant_context(
@@ -151,18 +156,60 @@ class AcpAssistantAdapter:
     def preflight(self) -> None:
         self._client.preflight()
 
-    def select_tool(self, system: str, prompt: str, *, model=None, cancel_event=None, timeout_seconds=None) -> dict:
-        self.preflight()
-        with tempfile.TemporaryDirectory(prefix="deepheart-tool-choice-") as dirname:
-            result = self._client.run_turn(
-                AcpSessionRequest(cwd=Path(dirname), prompt=prompt, system_context=system, model=model,
-                                  timeout_seconds=min(timeout_seconds,self._client.profile.timeout_seconds)
-                                  if timeout_seconds is not None else None),
-                permission_handler=StaticPermissionPolicy("deny_all"), cancel_event=cancel_event,
-            )
+    def describe_photo(self, image: bytes, instruction: str, *, cancel_event=None, model=None) -> str:
+        with tempfile.TemporaryDirectory(prefix="deepheart-photo-") as work:
+            request = AcpSessionRequest(cwd=Path(work), prompt=instruction, image_jpeg=image, model=model)
+            result = self._client.run_turn(request, permission_handler=StaticPermissionPolicy("deny_all"),
+                                           cancel_event=cancel_event)
         if result.stop_reason != "end_turn":
-            raise AcpExecutionError("工具选择未完成。")
-        return extract_json_object(result.text)
+            raise AcpExecutionError("Photo description did not finish")
+        return answer_text(result)
+
+    def select_tool(self, system: str, prompt: str, *, model=None, cancel_event=None, timeout_seconds=None) -> dict:
+        budget = _SELECTION_SECONDS if timeout_seconds is None else min(timeout_seconds, _SELECTION_SECONDS)
+        return self.structured_reply(system, prompt, model=model, cancel_event=cancel_event,
+                                     timeout_seconds=budget, first_attempt_seconds=_FIRST_SELECTION_SECONDS)
+
+    def structured_reply(self, system: str, prompt: str, *, model=None, cancel_event=None, timeout_seconds=None,
+                         first_attempt_seconds=None) -> dict:
+        """Generate JSON without tools. Long-form responses may use the full configured turn budget."""
+        self.preflight()
+        budget = self._client.profile.timeout_seconds
+        if timeout_seconds is not None:
+            budget = min(timeout_seconds, budget)
+        deadline = time.monotonic() + budget
+        # A retry cannot repeat external work because tools are denied on both turns.
+        for attempt in range(2):
+            if cancel_event is not None and cancel_event.is_set():
+                raise AcpExecutionError("模型回复已取消。")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AcpTurnTimeout("模型回复超时。")
+            turn_budget = min(remaining, first_attempt_seconds) if not attempt and first_attempt_seconds else remaining
+            with tempfile.TemporaryDirectory(prefix="deepheart-structured-") as dirname:
+                request = AcpSessionRequest(cwd=Path(dirname), prompt=prompt, system_context=system, model=model,
+                                            timeout_seconds=turn_budget, reasoning_effort="low" if first_attempt_seconds else None)
+                try:
+                    result = self._client.run_turn(request, permission_handler=StaticPermissionPolicy("deny_all"),
+                                                   cancel_event=cancel_event)
+                except (AcpError, TimeoutError) as exc:
+                    timed_out = isinstance(exc, (AcpTurnTimeout, TimeoutError)) or isinstance(exc.__cause__, TimeoutError)
+                    if not timed_out:
+                        raise
+                    if attempt:
+                        raise AcpTurnTimeout("模型回复超时。") from exc
+                    system += (" The previous turn timed out. Use only the supplied context. "
+                               "Return the requested JSON directly without investigating or executing the request.")
+                    continue
+            if result.stop_reason != "end_turn":
+                raise AcpExecutionError("模型回复未完成。")
+            try:
+                return extract_json_object(answer_text(result))
+            except ValueError:
+                if attempt:
+                    raise
+                system += " Return exactly one valid JSON object using the requested fields."
+        raise AcpExecutionError("模型回复未完成。")
 
     def assist(
         self,
@@ -233,10 +280,11 @@ class AcpAssistantAdapter:
 
         if result.stop_reason != "end_turn":
             raise AcpExecutionError(f"ACP assistant stopped without end_turn: {result.stop_reason}")
-        if not result.text.strip():
+        answer = answer_text(result)
+        if not answer:
             raise AcpExecutionError("ACP assistant returned an empty response")
         return _parse_decision(
-            result.text,
+            answer,
             allowed_artifacts=allowed_artifacts,
             allowed_peers=allowed_peers,
             final_only=final_only,

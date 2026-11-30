@@ -1,0 +1,5 @@
+{% extends "community/base.html" %}{% block body %}<h1>核对发布内容</h1><p>将以 <strong>@{{ user.username }}</strong> 的名义公开以下内容。</p>
+<h2>{{ recipe.blueprint.name }}</h2><p>{{ recipe.blueprint.duty }}</p>{% include "community/recipe.html" %}
+<details><summary>查看完整包和 SHA-256</summary><code>{{ digest }}</code><pre>{{ package }}</pre></details>
+<form method="post">{% csrf_token %}<input type="hidden" name="action" value="publish"><input type="hidden" name="proof" value="{{ proof }}">
+<textarea hidden name="package">{{ package }}</textarea><button class="primary">确认发布</button></form>{% endblock %}

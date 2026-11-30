@@ -95,6 +95,14 @@ export function SettingsDialog({
             {health.preflight.detail ? (
               <div style={{ fontSize: "0.76rem", color: "var(--warn-fg)" }}>{health.preflight.detail}</div>
             ) : null}
+            {Object.entries(health.queue_summary.workers ?? {}).map(([pool, worker]) => (
+              <div key={pool} className="mono" style={{ fontSize: "0.76rem" }}>
+                {pool} · 在线 {worker.online} · 排队 {worker.queued}
+                {worker.expired_leases > 0 && ` · 待接管 ${worker.expired_leases}`}
+                {worker.oldest_wait_seconds !== null && ` · 最长等待 ${worker.oldest_wait_seconds} 秒`}
+                {` · 最近心跳 ${worker.last_seen ? new Date(worker.last_seen * 1000).toLocaleTimeString() : "尚未收到"}`}
+              </div>
+            ))}
           </>
         ) : (
           <div style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>尚未读取到健康状态。</div>

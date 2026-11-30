@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
+import time
 from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
+from deepheart.capabilities.documents.office_files import MAX_DELIVERABLE_BYTES
+from deepheart.capabilities.registry import CapabilityRegistry
 from deepheart.bots.recipes import approve_import, export_recipe, import_recipe, inspect_import
 from deepheart.bots.registry import BotCard, BotRegistry
+from deepheart.bots import community
 from deepheart.capabilities.coding.runner import (
     ToolBlockedError,
     role_tool_overridden_by_env,
 )
-from deepheart.entrypoints.channels import LocalChannels
+from deepheart.entrypoints.channels import ApprovalRequest, LocalChannels
 from deepheart.memory.memory import MemoryPrincipal, MemoryStore
 from deepheart.runtime.acp import (
     AcpAgentProfile,
@@ -33,13 +39,15 @@ from deepheart.runtime.acp import (
     resolve_bot_execution,
 )
 from deepheart.runtime.contracts import DEEPSEEK_RESEARCH_URL
-from deepheart.runtime.errors import RelayError, TaskNotFound
+from deepheart.runtime.errors import RelayError
 from deepheart.runtime.redaction import redact
 from deepheart.runtime.risk_policy import ApprovalNeeded
 from deepheart.runtime.sandbox import LinuxSandbox
+from deepheart.runtime.storage.store import Artifact
 from deepheart.runtime.state import private_state_directory, relay_thread
 from deepheart.runtime.workspace import repository_root
-from deepheart.scheduling.scheduler import Task, TaskEvent, queue_for
+from deepheart.scheduling.scheduler import Task, TaskEvent
+from deepheart.scheduling.conversations import Conversations
 from deepheart.workflows.engine import RelayEngine, direct_task_mode
 from deepheart.workflows.runtime_gc import collect_runtime
 from deepheart.workflows.runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
@@ -50,9 +58,12 @@ from .schemas import (
     ApproveTaskRequest,
     BrowserContinueRequest,
     CancelTaskRequest,
+    CapabilityGrantRequest,
+    CapabilityStateRequest,
     ConfirmCandidateRequest,
     CreateBotRequest,
     CreateRuleRequest,
+    DiscoverCapabilityRequest,
     GcRequest,
     ImportRecipeRequest,
     InspectAcpRequest,
@@ -149,25 +160,64 @@ class WebControlService:
         self._engine = RelayEngine(self.state_dir, stores=self._stores)
         self._profiles = UiProfileStore(self.state_dir)
         self._acp_auth = AcpAuthSessionManager(self.state_dir)
+        self._preflight_lock = Lock()
+        self._preflight_until = 0.0
+        self._preflight_result = {}
 
     def close(self) -> None:
         self._acp_auth.close()
 
     def _queue(self):
-        return queue_for(self.state_dir, stores=self._stores)
+        return self._channels.queue
 
     def _registry(self) -> BotRegistry:
         return self._engine._registry
 
-    def _safe_relay_status(self, task_id: str) -> dict[str, Any] | None:
-        if not self._stores.checkpoints.has_relay():
-            return None
-        for thread_id in (relay_thread(task_id), task_id):
-            try:
-                return self._engine.status(thread_id)
-            except TaskNotFound:
-                continue
-        return None
+    def _capability_targets(self, web_binding: str) -> list[dict[str, str]]:
+        bots = {card.bot_id for card in self._registry().list_all()
+                if card.status == "active" and card.is_readonly_role}
+        targets = [(bot, "local", "local") for bot in bots]
+        targets.extend((bot, web_binding, "web") for bot in bots)
+        for endpoint in Conversations(self.state_dir).bindings():
+            if endpoint["channel"] in {"qq", "weixin"}:
+                targets.extend((bot, endpoint["id"], endpoint["channel"])
+                               for bot in bots.intersection(json.loads(endpoint["bots"])))
+        return [{"bot_id": bot, "binding": binding, "channel": channel}
+                for bot, binding, channel in sorted(targets)]
+
+    def capability_inventory(self, web_binding: str) -> dict:
+        data = CapabilityRegistry(self.state_dir).inventory()
+        entries = [
+            {**entry, "grants": [grant for grant in entry["grants"]
+                                 if not grant["binding"].startswith("web:") or grant["binding"] == web_binding]}
+            for entry in data["entries"]
+        ]
+        return {**data, "entries": entries, "targets": self._capability_targets(web_binding)}
+
+    def discover_capabilities(self, web_binding: str, req: DiscoverCapabilityRequest) -> dict:
+        CapabilityRegistry(self.state_dir).discover(req.service, req.requires)
+        return self.capability_inventory(web_binding)
+
+    def set_capability_state(self, web_binding: str, entry_id: str, req: CapabilityStateRequest) -> dict:
+        CapabilityRegistry(self.state_dir).set_state(entry_id, req.version, req.status, generation=req.generation)
+        return self.capability_inventory(web_binding)
+
+    def set_capability_grant(self, web_binding: str, entry_id: str, req: CapabilityGrantRequest) -> dict:
+        if req.binding.startswith("web:") and req.binding != web_binding:
+            raise PermissionError("只能管理当前网页用户的授权。")
+        if req.enabled and not any(
+            target["bot_id"] == req.bot_id and target["binding"] == req.binding
+            for target in self._capability_targets(web_binding)
+        ):
+            raise PermissionError("当前 Bot 与此渠道没有有效绑定，或 Bot 已停用。")
+        CapabilityRegistry(self.state_dir).set_grant(entry_id, req.version, req.bot_id, req.binding, req.enabled,
+                                                    generation=req.generation)
+        return self.capability_inventory(web_binding)
+
+    def _relay_reports(self, tasks):
+        candidates = {task.task_id: (relay_thread(task.task_id), task.task_id) for task in tasks}
+        reports = self._engine.statuses([thread for options in candidates.values() for thread in options])
+        return {key: reports.get(scoped) or reports.get(raw) for key, (scoped, raw) in candidates.items()}
 
     def _bot_summary(self, card: BotCard, registry: BotRegistry, profile: UiProfile, task_counts: Counter[str]) -> dict[str, Any]:
         usage = registry.usage(card.bot_id)
@@ -715,13 +765,21 @@ class WebControlService:
         probe = self.probe_acp_agent(agent_req.agent_id, handshake=req.verify_handshake)
         return {"status": self.acp_status(), "probe": probe}
 
-    def health(self) -> dict[str, Any]:
-        bwrap = Path(os.getenv("DEEPHEART_BWRAP_BIN", "/usr/bin/bwrap"))
-        try:
-            LinuxSandbox(bwrap=bwrap).preflight()
-            preflight = {"ok": True, "bubblewrap": str(bwrap), "cgroup": "v2", "detail": None}
-        except (ToolBlockedError, OSError, ValueError) as exc:
-            preflight = {"ok": False, "bubblewrap": str(bwrap), "cgroup": None, "detail": str(exc)}
+    def _sandbox_health(self):
+        with self._preflight_lock:
+            if time.monotonic() >= self._preflight_until:
+                bwrap = Path(os.getenv("DEEPHEART_BWRAP_BIN", "/usr/bin/bwrap"))
+                try:
+                    LinuxSandbox(bwrap=bwrap).preflight()
+                    detail = None
+                except (ToolBlockedError, OSError, ValueError) as exc:
+                    detail = str(exc)
+                self._preflight_result = {"ok": detail is None, "bubblewrap": str(bwrap),
+                                          "cgroup": "v2" if detail is None else None, "detail": detail}
+                self._preflight_until = time.monotonic() + 30
+            return self._preflight_result
+
+    def health(self, web_owner: str = "") -> dict[str, Any]:
 
         router = self._extensions.model_router()
         models = [
@@ -738,33 +796,17 @@ class WebControlService:
             for spec in (router.models if router is not None else ())
         ]
 
-        tasks = self._queue().list_tasks()
-        by_status = Counter(task.status for task in tasks)
-        by_pool = Counter(task.pool for task in tasks)
+        queue = self._queue().queue_summary(web_owner)
         spaces = self._stores.memory().list_spaces() if self._stores.has_memory() else []
-        events = self._channels.events(0, limit=1)
-        latest_cursor = 0
-        if events:
-            page = self._channels.events(0, limit=1000)
-            while len(page) == 1000:
-                latest_cursor = page[-1].cursor
-                page = self._channels.events(latest_cursor, limit=1000)
-            if page:
-                latest_cursor = page[-1].cursor
-
         return {
-            "status": "ok",
+            "status": "degraded" if any((p["queued"] or p["expired_leases"]) and not p["online"]
+                                       for p in queue["workers"].values()) else "ok",
             "state_dir": str(self.state_dir),
             "platform": sys.platform,
-            "preflight": preflight,
+            "preflight": self._sandbox_health(),
             "models_configured": router is not None,
             "models": models,
-            "queue_summary": {
-                "total": len(tasks),
-                "by_status": dict(by_status),
-                "by_pool": dict(by_pool),
-                "latest_cursor": latest_cursor,
-            },
+            "queue_summary": queue,
             "known_spaces": spaces,
             "avatar_options": {"shapes": list(AVATAR_SHAPES), "colors": list(AVATAR_COLORS)},
             "acp": self.acp_status(),
@@ -775,10 +817,10 @@ class WebControlService:
         cards = registry.list_all()
         profiles = self._profiles.resolve_map(cards)
         active_counts: Counter[str] = Counter()
-        for task in self._queue().list_tasks():
-            if task.status not in {"queued", "running", "paused"}:
-                continue
-            report = self._safe_relay_status(task.task_id)
+        tasks = self._queue().active_tasks()
+        reports = self._relay_reports(tasks)
+        for task in tasks:
+            report = reports[task.task_id]
             if report and isinstance(report.get("next_role"), str):
                 active_counts[report["next_role"]] += 1
             elif isinstance(task.payload, dict):
@@ -797,10 +839,10 @@ class WebControlService:
         card = registry.get(bot_id)
         profile = self._profiles.resolve_map(registry.list_all())[bot_id]
         active_counts: Counter[str] = Counter()
-        for task in self._queue().list_tasks():
-            if task.status in {"queued", "running", "paused"} and _involves_bot(
-                bot_id, task, self._safe_relay_status(task.task_id)
-            ):
+        tasks = self._queue().active_tasks()
+        reports = self._relay_reports(tasks)
+        for task in tasks:
+            if _involves_bot(bot_id, task, reports[task.task_id]):
                 active_counts[bot_id] += 1
         summary = self._bot_summary(card, registry, profile, active_counts)
         versions = [
@@ -833,6 +875,7 @@ class WebControlService:
         )
         return {
             **summary,
+            "community_source": community.source_for(registry, bot_id),
             "versions": versions,
             "performance": perf,
             "optimization_trials": trials,
@@ -920,6 +963,30 @@ class WebControlService:
         card = self._registry().get(bot_id)
         return export_recipe(card, skill_root=self.state_dir, approved_skills={})
 
+    def community_package(self, web_binding, req):
+        public_skills = []
+        if req.skills:
+            bindings = self._extensions.skills().list_bindings(bot_id=req.bot_id)
+            public_skills = [{"name": b["name"], "text": b["body"], "sha256": b["sha256"]} for b in bindings
+                             if b["task_id"] == "" and b["sha256"] in req.skills]
+            if {b["sha256"] for b in public_skills} != set(req.skills):
+                raise ValueError("所选助手技能已变化，请重新预览。")
+        dependencies = []
+        if req.dependencies:
+            for entry in self.capability_inventory(web_binding)["entries"]:
+                if (entry["status"] == "registered" and req.dependencies.get(entry["id"]) == entry["version"]
+                        and any(grant["bot_id"] == req.bot_id for grant in entry["grants"])):
+                    dependencies.append({k: entry[k] for k in ("id", "version", "kind", "name")})
+            if len(dependencies) != len(req.dependencies):
+                raise ValueError("助手依赖已发生变化，请重新打开打包预览。")
+        return community.make_package(self._registry(), self.state_dir, req, public_skills, dependencies)
+
+    def install_community_bot(self, req):
+        return community.install(self._registry(), req.ticket, req.sha256)
+
+    def flush_community_receipts(self):
+        return community.flush_receipts(self._registry())
+
     def import_bot_recipe(self, req: ImportRecipeRequest) -> dict[str, Any]:
         card = import_recipe(self._registry(), req.recipe, bot_id=req.bot_id)
         return self.get_bot(card.bot_id)
@@ -934,17 +1001,20 @@ class WebControlService:
         )
         return self.get_bot(bot_id)
 
-    def _enrich_task(self, task: Task, *, include_details: bool = False) -> dict[str, Any]:
-        queue = self._queue()
-        _, control = queue.inspect_control(task.task_id)
-        approval = self._channels.pending_approval(task.task_id)
-        report = self._safe_relay_status(task.task_id)
-        payload: dict[str, Any] = {
+    @staticmethod
+    def _task_summary(task, control, report):
+        approval = ApprovalRequest.from_task(task)
+        return {
             **_task_dict(task),
             "control": asdict(control),
             "pending_approval": asdict(approval) if approval is not None else None,
             "relay": report,
         }
+
+    def _enrich_task(self, task: Task, *, include_details: bool = False) -> dict[str, Any]:
+        queue = self._queue()
+        task, control = queue.inspect_control(task.task_id)
+        payload = self._task_summary(task, control, self._relay_reports([task])[task.task_id])
         if include_details:
             artifacts: list[dict[str, Any]] = []
             seen_ids: set[str] = set()
@@ -974,26 +1044,52 @@ class WebControlService:
         pool: str | None = None,
         bot_id: str | None = None,
         web_owner: str | None = None,
+        limit: int = 50,
+        before: str | None = None,
+        dialog_id: str | None = None,
+        ids: tuple[str, ...] = (),
     ) -> list[dict[str, Any]]:
-        tasks = reversed(self._queue().list_tasks(status=status, web_owner=web_owner or ""))  # newest first
         results: list[dict[str, Any]] = []
-        for task in tasks:
-            if pool and task.pool != pool:
-                continue
-            enriched = self._enrich_task(task, include_details=False)
-            if bot_id and not _involves_bot(bot_id, task, enriched["relay"]):
-                continue
-            results.append(enriched)
-        return results
+        while True:
+            rows = self._queue().web_page(web_owner or "", before=before, limit=limit, status=status, pool=pool,
+                                          dialog_id=dialog_id, ids=ids)
+            reports = self._relay_reports([task for task, _ in rows])
+            for task, control in rows:
+                report = reports[task.task_id]
+                if bot_id is None or _involves_bot(bot_id, task, report):
+                    results.append(self._task_summary(task, control, report))
+                    if len(results) == limit:
+                        return results
+            if len(rows) < limit:
+                return results
+            before = rows[-1][0].task_id
 
     def check_web_owner(self, task_id, owner, form=None):
         if self._queue().visible_on_web(task_id, owner or ""):
             return
         if form and len(form) == 43:
             from deepheart.scheduling.conversations import Conversations
-            if Conversations(self.state_dir).can_open_form(task_id, form):
+            if Conversations(self.state_dir).can_open_form(task_id, form, self._queue().get(task_id).pause_version):
                 return
         raise KeyError("找不到该任务")
+
+    def notification_access(self, task_id, owner, method):
+        from deepheart.scheduling.notification_access import NotificationAccess
+        from deepheart.workflows.notifications import delivery_report
+        task = self._queue().get(task_id)
+        if (not owner or task.payload.get("web_dialog", {}).get("owner") != owner
+                or task.status != "completed" or (task.result or {}).get("tool") != "notifications.status"
+                or (task.payload.get("tool_call") or {}).get("tool") != "notifications.status"):
+            raise PermissionError("请在自己的网页通知查询结果中操作。")
+        bot = task.payload["bot_id"]
+        self._engine.require_readonly_bot(bot)
+        card = self._registry().get(bot)
+        binding = "web:" + owner
+        if method == "POST":
+            return NotificationAccess(self.state_dir).issue(binding, bot)
+        if method == "DELETE":
+            NotificationAccess(self.state_dir).revoke(binding, bot)
+        return delivery_report(self.state_dir, bot, binding, card=card)
 
     def get_task(self, task_id: str) -> dict[str, Any]:
         task = self._queue().get(task_id)
@@ -1087,7 +1183,7 @@ class WebControlService:
         return self.get_task(task_id)
 
     def approve_task(self, task_id: str, req: ApproveTaskRequest) -> dict[str, Any]:
-        self._channels.approve(task_id, pause_version=req.pause_version, action_sha256=req.action_sha256)
+        self._channels.approve(task_id, **req.model_dump(exclude_defaults=True))
         return self.get_task(task_id)
 
     def continue_browser(self, task_id: str, req: BrowserContinueRequest) -> dict[str, Any]:
@@ -1110,6 +1206,13 @@ class WebControlService:
             "patch": patch_bytes.decode("utf-8", errors="replace"),
             "size_bytes": len(patch_bytes),
         }
+
+    def result_file(self, task_id: str) -> Artifact:
+        task = self._queue().get(task_id)
+        artifact_id = (task.result or {}).get("file_artifact")
+        if task.status != "completed" or not isinstance(artifact_id, str) or not artifact_id:
+            raise KeyError("这项任务没有可下载的文件。")
+        return self._stores.artifacts().read(relay_thread(task_id), artifact_id, max_bytes=MAX_DELIVERABLE_BYTES)
 
     def read_task_artifact(self, task_id: str, artifact_id: str, *, max_bytes: int = 256 * 1024) -> dict[str, Any]:
         task = self._queue().get(task_id)
@@ -1156,8 +1259,8 @@ class WebControlService:
             }
 
     def list_events(self, *, after: int = 0, task_id: str | None = None, limit: int = 100,
-                    web_owner: str | None = None) -> dict[str, Any]:
-        page = self._queue().events(after, task_id=task_id, limit=limit, web_owner=web_owner or "")
+                    web_owner: str | None = None, recent: bool = False) -> dict[str, Any]:
+        page = self._queue().events(after, task_id=task_id, limit=limit, web_owner=web_owner or "", recent=recent)
         next_cursor = page[-1].cursor if page else after
         return {"events": [_event_dict(item) for item in page], "next_cursor": next_cursor}
 

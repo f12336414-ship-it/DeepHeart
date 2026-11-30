@@ -3,6 +3,7 @@ import { Archive, ArchiveRestore, Download, Plug, RotateCcw, ShieldCheck, Star, 
 import { api } from "../api/client";
 import type { AcpStatusInfo, AvatarColor, AvatarShape, BotDetail, ModelTier } from "../api/types";
 import { BotAvatar } from "./BotAvatar";
+import { CommunityPackage } from "./CommunityPackage";
 
 const SHAPES: AvatarShape[] = ["circle", "squircle", "hex", "diamond", "orbit", "prism"];
 const COLORS: AvatarColor[] = ["cyan", "emerald", "amber", "violet", "rose", "sky"];
@@ -149,6 +150,7 @@ export function BotDetailPanel({ bot, acp, onOpenAcpWorkspace, onUpdated, onErro
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+      <CommunityPackage key={bot.bot_id + "/" + bot.version} bot={bot} />
       <div className="card">
         <div className="row-inline" style={{ justifyContent: "space-between", alignItems: "flex-start" }}>
           <div className="row-inline" style={{ gap: 10 }}>

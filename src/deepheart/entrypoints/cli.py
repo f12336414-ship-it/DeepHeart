@@ -244,6 +244,7 @@ def _run_worker(worker: CodingWorker, once: bool) -> int:
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+        worker.mark_stopped()
 
 
 def main(
@@ -282,7 +283,8 @@ def main(
             if args.open:
                 open_host = "127.0.0.1" if args.host in {"0.0.0.0", "::", ""} else args.host
                 Timer(0.5, lambda: webbrowser.open(f"http://{open_host}:{args.port}")).start()
-            uvicorn.run(app, host=args.host, port=args.port)
+            # Give open event streams a bounded drain time when the service restarts.
+            uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=10)
             return 0
         engine = RelayEngine(state_dir, make_runner, assistant_model_factory=assistant_model_factory, stores=provider)
         channels = LocalChannels(state_dir, stores=provider)

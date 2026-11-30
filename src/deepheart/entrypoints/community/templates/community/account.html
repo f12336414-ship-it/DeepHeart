@@ -1,0 +1,9 @@
+{% extends "community/base.html" %}{% block title %}{% if register %}注册{% else %}登录{% endif %}{% endblock %}
+{% block body %}<section class="narrow"><h1>{% if register %}注册社区账号{% else %}登录社区{% endif %}</h1>
+{% if register %}<p>用户名会显示在你发布的 Bot 和分享链接上。</p>{% endif %}
+<form method="post" class="stack">{% csrf_token %}<input type="hidden" name="next" value="{{ next }}">
+{{ form.non_field_errors }}{% for field in form %}<label>{{ field.label }}{{ field }}{{ field.errors }}</label>{% endfor %}
+{% if register %}<small>密码至少 10 位。</small>{% endif %}
+<button class="primary">{% if register %}注册并继续{% else %}登录并继续{% endif %}</button></form>
+{% if register %}<p><a href="/login/?next={{ next|urlencode }}">已有账号，登录</a></p>{% else %}
+<p><a href="/register/?next={{ next|urlencode }}">注册新账号</a></p>{% endif %}</section>{% endblock %}
