@@ -15,7 +15,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import xml.etree.ElementTree as ET
 from dataclasses import replace
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
@@ -40,6 +42,11 @@ from deepheart.scheduling.scheduler import Task, TaskConflict, TaskLease, TaskQu
 from .model_calls import ControllerModels
 
 _RESERVED_BOT_IDS = frozenset({"analyst", "coder", "reviewer"})
+_SANDBOX_CODE_TIMEOUT_SECONDS = 120.0
+_MUSE_SOLVE_MAX_SECONDS = 210.0
+_AUTONOMOUS_WAKE_MAX_SECONDS = 240.0
+_ARXIV_QUERY_RE = re.compile(r"(?i)\b(?:paper|papers|arxiv|llm|llms|agent|agents|model|models|benchmark|transformer|reasoning|eval|rag)\b|论文|研究|综述")
+_SEARCH_STOPWORDS = frozenset({"the", "a", "an", "for", "and", "or", "with", "in", "on", "of", "to", "how", "best", "top", "good"})
 _SAFE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,48}$")
 _SAFE_BOT_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}$")
 _SAFE_ENV_KEYS = (
@@ -488,62 +495,158 @@ def _pause_for_approval(queue: TaskQueue, lease: TaskLease, action: dict[str, An
     )
 
 
+class _DeadlineCancel:
+    """Wrap a parent cancel Event with a bounded wall-clock timer."""
+
+    def __init__(self, parent: Any, timeout_seconds: float) -> None:
+        self._parent = parent
+        self._local = threading.Event()
+        self.timed_out = False
+        self._timer: threading.Timer | None = None
+        if timeout_seconds > 0:
+            self._timer = threading.Timer(timeout_seconds, self._on_timeout)
+            self._timer.daemon = True
+            self._timer.start()
+
+    def _on_timeout(self) -> None:
+        self.timed_out = True
+        self._local.set()
+
+    def is_set(self) -> bool:
+        return bool((self._parent is not None and self._parent.is_set()) or self._local.is_set())
+
+    def set(self) -> None:
+        self._local.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self.is_set():
+            return True
+        return self._local.wait(timeout)
+
+    def close(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+
+    def __enter__(self) -> _DeadlineCancel:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+def _compact_search_keywords(query: str, max_terms: int = 4) -> str:
+    tokens = [tok for tok in re.findall(r"[A-Za-z0-9_+.-]{2,}", query) if tok.lower() not in _SEARCH_STOPWORDS]
+    return " ".join(tokens[:max_terms]) if tokens else query.strip()
+
+
 def _web_search(query: str, limit: int = 5) -> dict[str, Any]:
     items: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
     errors: list[str] = []
-    headers = {"User-Agent": "Mozilla/5.0 (compatible; DeepHeartMuse/1.0)"}
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+    }
+
+    def _append_item(title: str, raw_url: str, snippet: str) -> None:
+        if not raw_url or len(items) >= limit:
+            return
+        try:
+            safe_url = _validate_public_url(raw_url)
+        except ValueError:
+            return
+        if safe_url in seen_urls:
+            return
+        seen_urls.add(safe_url)
+        items.append({"title": " ".join(title.split())[:180], "url": safe_url, "snippet": " ".join(snippet.split())[:240]})
 
     ddg_url = _validate_public_url(f"https://html.duckduckgo.com/html/?q={quote_plus(query)}")
     try:
-        with httpx.Client(timeout=10.0, follow_redirects=True, headers=headers) as client:
+        with httpx.Client(timeout=8.0, follow_redirects=True, headers=headers) as client:
             resp = client.get(ddg_url)
             if resp.status_code == 200:
                 parser = _DuckDuckGoParser()
                 parser.feed(resp.text)
                 for row in parser.results:
-                    try:
-                        row["url"] = _validate_public_url(row["url"])
-                    except ValueError:
-                        continue
-                    items.append(row)
-                    if len(items) >= limit:
-                        break
+                    _append_item(row.get("title", ""), row.get("url", ""), row.get("snippet", ""))
             else:
                 errors.append(f"DuckDuckGo HTTP {resp.status_code}")
     except httpx.HTTPError as exc:
         errors.append(f"网页检索连接失败: {type(exc).__name__}")
 
     if len(items) < limit:
-        gh_url = _validate_public_url(
-            f"https://api.github.com/search/repositories?q={quote_plus(query)}&sort=stars&per_page={limit}"
+        gh_queries = [query]
+        compact = _compact_search_keywords(query, max_terms=4)
+        if compact and compact != query.strip() and len(query.split()) > 3:
+            gh_queries.append(compact)
+        for gh_q in gh_queries:
+            if len(items) >= limit:
+                break
+            gh_url = _validate_public_url(
+                f"https://api.github.com/search/repositories?q={quote_plus(gh_q)}&sort=stars&per_page={limit}"
+            )
+            try:
+                with httpx.Client(timeout=8.0, follow_redirects=True, headers={**headers, "Accept": "application/vnd.github+json"}) as client:
+                    gh_resp = client.get(gh_url)
+                    if gh_resp.status_code == 200:
+                        for repo in gh_resp.json().get("items", []):
+                            stars = repo.get("stargazers_count", 0)
+                            _append_item(
+                                f"{repo.get('full_name', '')} (★{stars})",
+                                repo.get("html_url") or "",
+                                repo.get("description") or "",
+                            )
+                        if items:
+                            break
+                    else:
+                        errors.append(f"GitHub HTTP {gh_resp.status_code}")
+            except (httpx.HTTPError, ValueError) as exc:
+                errors.append(f"GitHub 检索失败: {type(exc).__name__}")
+
+    if len(items) < limit:
+        hn_url = _validate_public_url(
+            f"https://hn.algolia.com/api/v1/search?query={quote_plus(query)}&hitsPerPage={limit}"
         )
         try:
-            with httpx.Client(timeout=10.0, follow_redirects=True, headers={**headers, "Accept": "application/vnd.github+json"}) as client:
-                gh_resp = client.get(gh_url)
-                if gh_resp.status_code == 200:
-                    seen_urls = {item["url"] for item in items}
-                    for repo in gh_resp.json().get("items", []):
-                        html_url = repo.get("html_url") or ""
-                        if not html_url or html_url in seen_urls:
-                            continue
-                        try:
-                            safe_url = _validate_public_url(html_url)
-                        except ValueError:
-                            continue
-                        seen_urls.add(safe_url)
-                        desc = (repo.get("description") or "").strip()
-                        stars = repo.get("stargazers_count", 0)
-                        items.append({
-                            "title": f"{repo.get('full_name', '')} (★{stars})",
-                            "url": safe_url,
-                            "snippet": desc[:240],
-                        })
-                        if len(items) >= limit:
-                            break
+            with httpx.Client(timeout=8.0, follow_redirects=True, headers=headers) as client:
+                hn_resp = client.get(hn_url)
+                if hn_resp.status_code == 200:
+                    for hit in hn_resp.json().get("hits", []):
+                        oid = str(hit.get("objectID") or "").strip()
+                        title = str(hit.get("title") or hit.get("story_title") or "").strip()
+                        target_url = str(hit.get("url") or "").strip() or (f"https://news.ycombinator.com/item?id={oid}" if oid else "")
+                        if title and target_url:
+                            points = int(hit.get("points") or 0)
+                            comments = int(hit.get("num_comments") or 0)
+                            _append_item(title, target_url, f"Hacker News ({points} points, {comments} comments)")
                 else:
-                    errors.append(f"GitHub HTTP {gh_resp.status_code}")
+                    errors.append(f"HN HTTP {hn_resp.status_code}")
         except (httpx.HTTPError, ValueError) as exc:
-            errors.append(f"GitHub 检索失败: {type(exc).__name__}")
+            errors.append(f"HN 检索失败: {type(exc).__name__}")
+
+    if len(items) < limit and (_ARXIV_QUERY_RE.search(query) or not items):
+        arxiv_q = _compact_search_keywords(query, max_terms=5)
+        arxiv_url = _validate_public_url(
+            f"https://export.arxiv.org/api/query?search_query=all:{quote_plus(arxiv_q)}&start=0&max_results={limit}"
+        )
+        try:
+            with httpx.Client(timeout=8.0, follow_redirects=True, headers=headers) as client:
+                ax_resp = client.get(arxiv_url)
+                if ax_resp.status_code == 200:
+                    ns = {"atom": "http://www.w3.org/2005/Atom"}
+                    root = ET.fromstring(ax_resp.text)
+                    for entry in root.findall("atom:entry", ns):
+                        title = entry.findtext("atom:title", default="", namespaces=ns)
+                        entry_url = entry.findtext("atom:id", default="", namespaces=ns)
+                        summary_txt = entry.findtext("atom:summary", default="", namespaces=ns)
+                        if title and entry_url:
+                            _append_item(title, entry_url, summary_txt)
+                else:
+                    errors.append(f"arXiv HTTP {ax_resp.status_code}")
+        except (httpx.HTTPError, ET.ParseError, ValueError) as exc:
+            errors.append(f"arXiv 检索失败: {type(exc).__name__}")
 
     if not items:
         note = "；".join(errors) if errors else "未检索到公开结果。"
@@ -1435,7 +1538,8 @@ def _execute_sandbox_code(
     for parse_try in range(2):
         try:
             plan = models.structured(
-                SandboxCodePlan, plan_system, prompt, cancel, adapter, stage="muse-sandbox-code", long_form=True
+                SandboxCodePlan, plan_system, prompt, cancel, adapter, stage="muse-sandbox-code", long_form=True,
+                timeout_seconds=_SANDBOX_CODE_TIMEOUT_SECONDS,
             )
             break
         except (ValueError, ValidationError):
@@ -1474,7 +1578,8 @@ def _execute_sandbox_code(
         for repair_try in range(2):
             try:
                 repaired = models.structured(
-                    SandboxCodePlan, repair_system, repair_prompt, cancel, adapter, stage="muse-sandbox-repair", long_form=True
+                    SandboxCodePlan, repair_system, repair_prompt, cancel, adapter, stage="muse-sandbox-repair", long_form=True,
+                    timeout_seconds=_SANDBOX_CODE_TIMEOUT_SECONDS,
                 )
                 break
             except (ValueError, ValidationError):
@@ -2179,11 +2284,60 @@ def _run_muse_solve(
     autonomous_restricted: bool = False,
     evolution_mode: bool = False,
 ) -> Task:
+    steps: list[dict[str, Any]] = []
+    own_deadline = not isinstance(cancel, _DeadlineCancel)
+    deadline_cancel = _DeadlineCancel(cancel, _MUSE_SOLVE_MAX_SECONDS) if own_deadline else cancel
+    try:
+        try:
+            return _run_muse_solve_impl(
+                state_dir,
+                stores,
+                queue,
+                lease,
+                args,
+                deadline_cancel,
+                steps=steps,
+                discovery_note=discovery_note,
+                leads=leads,
+                autonomous_restricted=autonomous_restricted,
+                evolution_mode=evolution_mode,
+            )
+        except (AcpError, TimeoutError):
+            if deadline_cancel.timed_out and own_deadline:
+                return queue.finish(
+                    lease,
+                    {
+                        "tool": "muse.solve",
+                        "timed_out": True,
+                        "steps": steps,
+                        "summary": f"任务执行达到单轮时限，已安全中止（已完成 {len(steps)} 步）。请重试或缩小任务范围。",
+                    },
+                    steer_version=0,
+                )
+            raise
+    finally:
+        if own_deadline:
+            deadline_cancel.close()
+
+
+def _run_muse_solve_impl(
+    state_dir: Path,
+    stores: Any,
+    queue: TaskQueue,
+    lease: TaskLease,
+    args: MuseSolveArgs,
+    cancel: Any,
+    *,
+    steps: list[dict[str, Any]],
+    discovery_note: str = "",
+    leads: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
+    autonomous_restricted: bool = False,
+    evolution_mode: bool = False,
+) -> Task:
     task = lease.task
     bot_id = task.payload.get("bot_id", "analyst")
     card = stores.registry().get(bot_id)
     muse_store = MuseStore(state_dir)
-    steps: list[dict[str, Any]] = []
     goal = args.goal
 
     if task.approval and isinstance(task.pause_detail, dict):
@@ -2339,6 +2493,8 @@ def _run_muse_solve(
     remaining_budget = max(1, min(8, args.max_steps))
     for _ in range(remaining_budget):
         if cancel.is_set():
+            if getattr(cancel, "timed_out", False):
+                raise AcpError("muse.solve deadline exceeded")
             return queue.fail(lease, "任务已取消。")
         projects = sorted(p.name for p in proj_root.iterdir() if p.is_dir()) if proj_root.is_dir() else []
         project_files = {
@@ -3244,78 +3400,101 @@ def _run_autonomous_wake(
         },
         ensure_ascii=False,
     )
-    decision = models.structured(_AutonomousWakeDecision, system, prompt, cancel, adapter, stage="muse-autonomous-wake")
+    with _DeadlineCancel(cancel, _AUTONOMOUS_WAKE_MAX_SECONDS) as wake_cancel:
+        try:
+            decision = models.structured(
+                _AutonomousWakeDecision, system, prompt, wake_cancel, adapter, stage="muse-autonomous-wake"
+            )
+        except (AcpError, TimeoutError):
+            if wake_cancel.timed_out:
+                retry_ts = _compute_human_next_wake(time.time(), 30, active_start_hour=start_h, active_end_hour=end_h)
+                muse_store.reschedule_next_run(hb_id, retry_ts)
+                summary = f"自主决策超时（>{int(_AUTONOMOUS_WAKE_MAX_SECONDS)}s），已安全中止并将在约 30 分钟后重试。"
+                muse_store.log_activity(card.bot_id, heartbeat_id=hb_id, action_type="rest", goal=hb["prompt"], status="timeout", summary=summary, now=now_ts)
+                muse_store.record_run(hb_id, status="timeout", summary=summary, now=now_ts)
+                return queue.finish(lease, {"tool": "muse.heartbeat", "mode": "autonomous", "heartbeat_id": hb_id, "status": "timeout", "summary": summary}, steer_version=0)
+            raise
 
-    intent = decision.intent
-    action_type = decision.action_type
-    guardrail_note = ""
-    if intent == "act" and not decision.task_goal.strip():
-        intent = "rest"
-        action_type = "rest"
-    if intent == "act" and action_type == "post":
-        since_post = today_stats.get("minutes_since_last_post")
-        if max_posts > 0 and today_stats["posts"] >= max_posts:
+        intent = decision.intent
+        action_type = decision.action_type
+        guardrail_note = ""
+        if intent == "act" and not decision.task_goal.strip():
+            intent = "rest"
+            action_type = "rest"
+        if intent == "act" and action_type == "post":
+            since_post = today_stats.get("minutes_since_last_post")
+            if max_posts > 0 and today_stats["posts"] >= max_posts:
+                intent, action_type = "rest", "rest"
+                guardrail_note = "已达今日发帖上限，自动改为休息观察。"
+            elif min_cooldown > 0 and since_post is not None and since_post < min_cooldown:
+                intent, action_type = "rest", "rest"
+                guardrail_note = f"距上次发帖仅 {since_post} 分钟，处于发帖冷却期，自动休息。"
+        if intent == "act" and action_type == "engage" and max_engagements > 0 and today_stats["engagements"] >= max_engagements:
             intent, action_type = "rest", "rest"
-            guardrail_note = "已达今日发帖上限，自动改为休息观察。"
-        elif min_cooldown > 0 and since_post is not None and since_post < min_cooldown:
-            intent, action_type = "rest", "rest"
-            guardrail_note = f"距上次发帖仅 {since_post} 分钟，处于发帖冷却期，自动休息。"
-    if intent == "act" and action_type == "engage" and max_engagements > 0 and today_stats["engagements"] >= max_engagements:
-        intent, action_type = "rest", "rest"
-        guardrail_note = "已达今日互动上限，自动改为休息观察。"
+            guardrail_note = "已达今日互动上限，自动改为休息观察。"
 
-    if intent == "rest" or action_type == "rest":
-        next_ts = _compute_human_next_wake(
-            now_ts,
-            decision.next_wake_minutes or base_interval,
-            active_start_hour=start_h,
-            active_end_hour=end_h,
-        )
-        muse_store.reschedule_next_run(hb_id, next_ts)
-        summary = guardrail_note or decision.thought or decision.user_note or f"暂不执行外部操作，休整至 {datetime.fromtimestamp(next_ts).strftime('%H:%M')}。"
-        muse_store.log_activity(card.bot_id, heartbeat_id=hb_id, action_type="rest", goal=hb["prompt"], status="rest", summary=summary, now=now_ts)
-        muse_store.record_run(hb_id, status="rest", summary=summary, now=now_ts)
-        delivery_id = _push_heartbeat_qq(state_dir, hb, card, decision.user_note) if decision.notify_user and not guardrail_note else None
-        return queue.finish(
-            lease,
-            {"tool": "muse.heartbeat", "mode": "autonomous", "heartbeat_id": hb_id, "action": "rest", "delivery_id": delivery_id, "summary": summary},
-            steer_version=0,
-        )
+        if intent == "rest" or action_type == "rest":
+            next_ts = _compute_human_next_wake(
+                now_ts,
+                decision.next_wake_minutes or base_interval,
+                active_start_hour=start_h,
+                active_end_hour=end_h,
+            )
+            muse_store.reschedule_next_run(hb_id, next_ts)
+            summary = guardrail_note or decision.thought or decision.user_note or f"暂不执行外部操作，休整至 {datetime.fromtimestamp(next_ts).strftime('%H:%M')}。"
+            muse_store.log_activity(card.bot_id, heartbeat_id=hb_id, action_type="rest", goal=hb["prompt"], status="rest", summary=summary, now=now_ts)
+            muse_store.record_run(hb_id, status="rest", summary=summary, now=now_ts)
+            delivery_id = _push_heartbeat_qq(state_dir, hb, card, decision.user_note) if decision.notify_user and not guardrail_note else None
+            return queue.finish(
+                lease,
+                {"tool": "muse.heartbeat", "mode": "autonomous", "heartbeat_id": hb_id, "action": "rest", "delivery_id": delivery_id, "summary": summary},
+                steer_version=0,
+            )
 
-    is_evolve = action_type == "evolve"
-    if is_evolve:
-        recent_diag = [
-            f"- [{r['day']} {r['action_type']}/{r['status']}] {r['summary'][:160]}"
-            for r in recent[:6]
-        ]
-        augmented_goal = (
-            f"[内部自进化复盘轮次（隔离态禁外网） · 当前时间 {now_dt.strftime('%Y-%m-%d %H:%M')}]\n"
-            f"运营总目标：{hb['prompt']}\n"
-            f"自进化重点：{decision.task_goal.strip()}\n"
-            f"近期内部日志：\n" + ("\n".join(recent_diag) if recent_diag else "(暂无)") + "\n"
-            "要求：请通过 `update_playbook` 更新运营规范，并在需要修脚本时通过 `evolve_tool` 重构并跑通测试（安全审核或测试不通过会自动回滚）；最后用 `finish` 总结你自我优化了什么。"
-        )
-    else:
-        post_cap_label = f"/{max_posts}" if max_posts > 0 else "（不限，按真人节奏与收益目标自主调节）"
-        eng_cap_label = f"/{max_engagements}" if max_engagements > 0 else "（不限，按真人节奏与收益目标自主调节）"
-        augmented_goal = (
-            f"[拟人自主运营 · 当前时间 {now_dt.strftime('%Y-%m-%d %H:%M')} · 本轮动作 {action_type}]\n"
-            f"总目标：{hb['prompt']}\n"
-            f"今日已完成：发帖 {today_stats['posts']}{post_cap_label}，"
-            f"互动 {today_stats['engagements']}{eng_cap_label}。\n"
-            f"本轮具体任务：{decision.task_goal.strip()}\n"
-            "边界要求：遇到需要重新登录、人机验证、收益提现/实名/银行卡绑定时，立即停止并明确说明需要用户配合的事项。"
-        )
-    solve_task = _run_muse_solve(
-        state_dir,
-        stores,
-        queue,
-        lease,
-        MuseSolveArgs(goal=augmented_goal, max_steps=6),
-        cancel,
-        autonomous_restricted=True,
-        evolution_mode=is_evolve,
-    )
+        is_evolve = action_type == "evolve"
+        if is_evolve:
+            recent_diag = [
+                f"- [{r['day']} {r['action_type']}/{r['status']}] {r['summary'][:160]}"
+                for r in recent[:6]
+            ]
+            augmented_goal = (
+                f"[内部自进化复盘轮次（隔离态禁外网） · 当前时间 {now_dt.strftime('%Y-%m-%d %H:%M')}]\n"
+                f"运营总目标：{hb['prompt']}\n"
+                f"自进化重点：{decision.task_goal.strip()}\n"
+                f"近期内部日志：\n" + ("\n".join(recent_diag) if recent_diag else "(暂无)") + "\n"
+                "要求：请通过 `update_playbook` 更新运营规范，并在需要修脚本时通过 `evolve_tool` 重构并跑通测试（安全审核或测试不通过会自动回滚）；最后用 `finish` 总结你自我优化了什么。"
+            )
+        else:
+            post_cap_label = f"/{max_posts}" if max_posts > 0 else "（不限，按真人节奏与收益目标自主调节）"
+            eng_cap_label = f"/{max_engagements}" if max_engagements > 0 else "（不限，按真人节奏与收益目标自主调节）"
+            augmented_goal = (
+                f"[拟人自主运营 · 当前时间 {now_dt.strftime('%Y-%m-%d %H:%M')} · 本轮动作 {action_type}]\n"
+                f"总目标：{hb['prompt']}\n"
+                f"今日已完成：发帖 {today_stats['posts']}{post_cap_label}，"
+                f"互动 {today_stats['engagements']}{eng_cap_label}。\n"
+                f"本轮具体任务：{decision.task_goal.strip()}\n"
+                "边界要求：遇到需要重新登录、人机验证、收益提现/实名/银行卡绑定时，立即停止并明确说明需要用户配合的事项。"
+            )
+        try:
+            solve_task = _run_muse_solve(
+                state_dir,
+                stores,
+                queue,
+                lease,
+                MuseSolveArgs(goal=augmented_goal, max_steps=6),
+                wake_cancel,
+                autonomous_restricted=True,
+                evolution_mode=is_evolve,
+            )
+        except (AcpError, TimeoutError):
+            if wake_cancel.timed_out:
+                retry_ts = _compute_human_next_wake(time.time(), 30, active_start_hour=start_h, active_end_hour=end_h)
+                muse_store.reschedule_next_run(hb_id, retry_ts)
+                summary = f"本轮 {action_type} 执行超时（>{int(_AUTONOMOUS_WAKE_MAX_SECONDS)}s），已安全中止，约 30 分钟后重试。"
+                muse_store.log_activity(card.bot_id, heartbeat_id=hb_id, action_type=action_type, goal=decision.task_goal, status="timeout", summary=summary, now=time.time())
+                muse_store.record_run(hb_id, status="timeout", summary=summary, now=time.time())
+                return queue.finish(lease, {"tool": "muse.heartbeat", "mode": "autonomous", "heartbeat_id": hb_id, "action": action_type, "status": "timeout", "summary": summary}, steer_version=0)
+            raise
     finish_ts = time.time()
     wake_mins = max(decision.next_wake_minutes, 60 if solve_task.status == "failed" else 25)
     next_ts = _compute_human_next_wake(finish_ts, wake_mins, active_start_hour=start_h, active_end_hour=end_h)

@@ -94,7 +94,8 @@ deepheart --state-dir ~/.local/state/deepheart notify enable-chat --bot BOT_ID -
 
 当内置连接器尚未覆盖某个平台或站点时，Bot 可通过 Muse 自主工作流在受控沙箱内闭环解决，并沉淀成长期运行的能力：
 
-1. **自定义助手与多步自主求解**：可通过 `muse.create_bot` 创建带独立人设的持久化只读 Bot；任务中进入 `muse.solve` 多步循环，按需组合 `web_search`（公网与 GitHub 检索）、`browser_read`（持久化 Chromium 读取）、`sandbox_code`（项目内生成代码并运行测试自修复）、`run_script`、`install_deps` 与 `register_tool`（将可用脚本或浏览器会话注册为该 Bot 的复用工具 `muse.run_custom_tool`）。
+1. **自定义助手与多步自主求解**：可通过 `muse.create_bot` 创建带独立人设的持久化只读 Bot；任务中进入 `muse.solve` 多步循环，按需组合 `web_search`（DuckDuckGo + GitHub + Hacker News Algolia + arXiv 多源兜底检索）、`browser_read`（持久化 Chromium 读取）、`sandbox_code`（项目内生成代码并运行测试自修复）、`run_script`、`install_deps` 与 `register_tool`（将可用脚本或浏览器会话注册为该 Bot 的复用工具 `muse.run_custom_tool`）。
+   - `light` 工作池默认开启 `3` 线程并发（可通过 `--concurrency` 或 `DEEPHEART_LIGHT_CONCURRENCY` 调整），后台心跳绑定独立 `resource_key` 且自主唤醒与 `muse.solve` 设有硬壁钟超时（分别为 `240s` / `210s`，单次代码生成 `120s`），避免后台长任务阻塞 QQ/微信交互消息导致“假死”。
 2. **项目级隔离沙箱与预装浏览器运行时**：
    - 每个项目目录隔离存放在 `<state-dir>/muse-projects/<project>`（禁止路径穿越与符号链接逃逸）。只要项目内执行 `pip` 或 `python -m pip`，控制器就会自动在项目下初始化独立的 `<project>/.venv`，后续运行 `python` / `pytest` 自动优先使用该项目环境，不污染 DeepHeart 宿主环境。
    - 在环境中配置好 `DEEPHEART_PLAYWRIGHT_DIR` 与 `DEEPHEART_CHROMIUM_BIN`（另需本机 `node`），沙箱子进程会自动获得三个非敏感运行时路径环境变量：`DEEPHEART_PLAYWRIGHT_DIR`、`DEEPHEART_CHROMIUM_BIN`、`DEEPHEART_BROWSER_PROFILES_DIR`，Bot 的 `.cjs` 脚本无需额外装包即可直接驱动预装的 `playwright-core` 与持久化浏览器会话；其余所有 API Key、Token、密码类及敏感 `DEEPHEART_*` 环境变量仍严格剥离。

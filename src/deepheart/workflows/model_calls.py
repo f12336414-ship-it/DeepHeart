@@ -41,12 +41,14 @@ class ControllerModels:
                             invocation_id=uuid4().hex)
 
     def structured(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False,
-                   model_factory=configured_model):
+                   model_factory=configured_model, timeout_seconds: float | None = None):
         request = self.request(stage, {"structured"}, "workhorse" if long_form else "fast")
         if adapter is not None:
             model = acp_model(self.router, request)
             invoke = adapter.structured_reply if long_form else adapter.select_tool
             options = {"model": model} if model else {}
+            if timeout_seconds is not None:
+                options["timeout_seconds"] = timeout_seconds
             return schema.model_validate(invoke(system, prompt, cancel_event=stopping, **options))
         model = None if self.router else model_factory(fast=not long_form)
         return invoke_structured(model, schema, [{"role": "system", "content": system},

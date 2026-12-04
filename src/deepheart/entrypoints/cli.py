@@ -12,7 +12,7 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from pathlib import Path
-from threading import Event, current_thread, main_thread
+from threading import Event, Lock, Thread, current_thread, main_thread
 from uuid import uuid4
 
 from filelock import Timeout
@@ -120,6 +120,7 @@ def _parser() -> argparse.ArgumentParser:
     worker = commands.add_parser("worker", help="run the coding worker in the foreground")
     worker.add_argument("--once", action="store_true", help="process at most one task and exit")
     worker.add_argument("--pool", choices=("code", "light", "browser"), default="code", help="select a worker pool")
+    worker.add_argument("--concurrency", type=int, default=None, help="concurrent worker threads (default: 3 for light pool, 1 otherwise)")
     worker.add_argument("--worker-id", default=f"{socket.gethostname()}:{os.getpid()}")
     steer = commands.add_parser("steer", help="provide a revised direction for a queued or running task")
     steer.add_argument("task_id")
@@ -215,10 +216,29 @@ def _print_batch(batch_id, tasks) -> None:
     _print({"batch_id": batch_id, "status": status, "tasks": [asdict(task) for task in tasks]})
 
 
-def _run_worker(worker: CodingWorker, once: bool) -> int:
+def _default_worker_concurrency(pool: str, explicit: int | None = None) -> int:
+    if explicit is not None:
+        return max(1, min(4, explicit))
+    if pool == "light":
+        raw = os.getenv("DEEPHEART_LIGHT_CONCURRENCY", "3").strip()
+        try:
+            return max(1, min(4, int(raw)))
+        except ValueError:
+            return 3
+    return 1
+
+
+def _run_worker(
+    worker: CodingWorker,
+    once: bool,
+    *,
+    concurrency: int = 1,
+    worker_factory: Callable[[int], CodingWorker] | None = None,
+) -> int:
     shutdown = Event()
     exit_status = 0
     previous = {}
+    print_lock = Lock()
 
     def request_shutdown(number, _frame):
         nonlocal exit_status
@@ -226,25 +246,48 @@ def _run_worker(worker: CodingWorker, once: bool) -> int:
             exit_status = 130
         shutdown.set()
 
-    if current_thread() is main_thread():
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            previous[sig] = signal.signal(sig, request_shutdown)
-    try:
+    def _run_loop(instance: CodingWorker) -> int:
         while not shutdown.is_set():
-            task = worker.run_once(shutdown=shutdown)
+            task = instance.run_once(shutdown=shutdown)
             if task is not None:
-                _print(asdict(task))
+                with print_lock:
+                    _print(asdict(task))
             if once and not shutdown.is_set():
                 if task is None:
-                    _print({"status": "idle"})
+                    with print_lock:
+                        _print({"status": "idle"})
                 return int(task is not None and task.status in {"paused", "failed"})
             if task is None:
                 shutdown.wait(0.4)
+        return 0
+
+    if current_thread() is main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, request_shutdown)
+    extra_workers: list[CodingWorker] = []
+    try:
+        if once or concurrency <= 1 or worker_factory is None:
+            loop_code = _run_loop(worker)
+            return exit_status if exit_status else loop_code
+        workers = [worker]
+        for idx in range(1, concurrency):
+            extra = worker_factory(idx)
+            extra_workers.append(extra)
+            workers.append(extra)
+        threads = [
+            Thread(target=_run_loop, args=(inst,), name=f"deepheart-worker-{inst.pool}-{i}", daemon=True)
+            for i, inst in enumerate(workers)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
         return exit_status
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-        worker.mark_stopped()
+        for inst in [worker, *extra_workers]:
+            inst.mark_stopped()
 
 
 def main(
@@ -447,8 +490,22 @@ def main(
             _print(asdict(receipt))
             return 0
         if args.command == "worker":
+            concurrency = _default_worker_concurrency(args.pool, args.concurrency)
             worker = CodingWorker(state_dir, args.worker_id, make_runner, assistant_model_factory, pool=args.pool, stores=provider)
-            return _run_worker(worker, args.once)
+            return _run_worker(
+                worker,
+                args.once,
+                concurrency=concurrency,
+                worker_factory=lambda idx: CodingWorker(
+                    state_dir,
+                    f"{args.worker_id}-t{idx}",
+                    make_runner,
+                    assistant_model_factory,
+                    pool=args.pool,
+                    stores=provider,
+                    sweep_background=False,
+                ),
+            )
         if args.command in {"steer", "cancel"}:
             if args.command == "cancel":
                 _print(asdict(channels.cancel(args.task_id)))

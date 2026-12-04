@@ -179,7 +179,7 @@ class CodingWorker:
     def __init__(
         self, state_dir: Path, worker_id: str, runner_factory: Callable[[], ToolRunner],
         assistant_model_factory: Callable | None = None, *, pool: str = "code", stores: RuntimeStoreProvider | None = None,
-        browser_factory: Callable[[], BrowserService] | None = None,
+        browser_factory: Callable[[], BrowserService] | None = None, sweep_background: bool = True,
     ):
         self.state_dir = state_dir
         self._stores = stores if stores is not None else SQLiteRuntimeStores(state_dir)
@@ -189,6 +189,7 @@ class CodingWorker:
         self.assistant_model_factory = assistant_model_factory
         self.pool = pool
         self.browser_factory = browser_factory or (lambda: BrowserService.from_environment(self.state_dir))
+        self._sweep_background = sweep_background
         self._next_reflection_sweep = 0.0
         self._next_heartbeat_sweep = 0.0
         self._next_presence = 0.0
@@ -202,10 +203,10 @@ class CodingWorker:
         if time.monotonic() >= self._next_presence:
             self.queue.observe_worker(self.pool, self.worker_id)
             self._next_presence = time.monotonic() + _HEARTBEAT_SECONDS
-        if self.pool == "light" and time.monotonic() >= self._next_reflection_sweep:
+        if self._sweep_background and self.pool == "light" and time.monotonic() >= self._next_reflection_sweep:
             recover_reflection_submissions(self.state_dir, stores=self._stores)
             self._next_reflection_sweep = time.monotonic() + 5
-        if self.pool == "light" and time.monotonic() >= self._next_heartbeat_sweep:
+        if self._sweep_background and self.pool == "light" and time.monotonic() >= self._next_heartbeat_sweep:
             self._next_heartbeat_sweep = time.monotonic() + 15
             if (self.state_dir / "muse.sqlite").is_file():
                 from deepheart.scheduling.muse_store import MuseStore
@@ -220,6 +221,7 @@ class CodingWorker:
                         task_id=f"hb-{hb['id']}-{int(time.time() * 1000)}",
                         pool="light",
                         priority=2,
+                        resource_key=f"muse-heartbeat:{hb['id']}",
                     )
         lease = self.queue.claim(self.worker_id, pool=self.pool, lease_seconds=_LEASE_SECONDS)
         if lease is None:

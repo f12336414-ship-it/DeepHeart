@@ -1846,6 +1846,169 @@ def test_evolve_contract_test_protection_and_script_error_logging(tmp_path, monk
     assert len(Notifications(tmp_path).pending(now_ts, "notifications")) == 0
 
 
+def test_web_search_fallbacks_when_duckduckgo_returns_202(monkeypatch):
+    class FakeResp:
+        def __init__(self, status_code, text="", json_data=None):
+            self.status_code = status_code
+            self.text = text
+            self._json = json_data
+
+        def json(self):
+            return self._json
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url):
+            if "html.duckduckgo.com" in url:
+                return FakeResp(202, "")
+            if "api.github.com" in url:
+                return FakeResp(200, json_data={"items": []})
+            if "hn.algolia.com" in url:
+                return FakeResp(
+                    200,
+                    json_data={
+                        "hits": [
+                            {
+                                "objectID": "424242",
+                                "title": "Algora Open Source Bounties",
+                                "url": "https://algora.io/bounties",
+                                "points": 120,
+                                "num_comments": 45,
+                            }
+                        ]
+                    },
+                )
+            if "export.arxiv.org" in url:
+                atom = (
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<feed xmlns="http://www.w3.org/2005/Atom">'
+                    "<entry>"
+                    "<id>http://arxiv.org/abs/2501.01234v1</id>"
+                    "<title>Agent Harness Evaluation</title>"
+                    "<summary>Empirical benchmark for autonomous coding agents.</summary>"
+                    "</entry>"
+                    "</feed>"
+                )
+                return FakeResp(200, text=atom)
+            raise AssertionError(f"Unexpected URL {url}")
+
+    monkeypatch.setattr(httpx, "Client", FakeClient)
+    res = _web_search("best developer agent bounty papers", limit=5)
+    assert len(res["items"]) == 2
+    urls = [item["url"] for item in res["items"]]
+    assert "https://algora.io/bounties" in urls
+    assert "http://arxiv.org/abs/2501.01234v1" in urls
+    assert "DuckDuckGo HTTP 202" not in res["summary"]
+
+
+def test_light_pool_concurrent_chat_not_blocked_by_heartbeat(tmp_path, monkeypatch):
+    from threading import Thread
+
+    channels, _, binding = _bind_qq(tmp_path)
+    muse = MuseStore(tmp_path)
+    now_ts = time.time()
+    hb = muse.upsert_heartbeat("analyst", "心跳占位测试", 60, binding=binding, channel="qq", mode="chat", next_run_at=now_ts - 5, now=now_ts)
+
+    hb_entered = Event()
+    release_hb = Event()
+
+    def fake_structured(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "muse-heartbeat":
+            hb_entered.set()
+            release_hb.wait(timeout=5.0)
+            return _HeartbeatReply(message="心跳完成")
+        if stage == "private-intake" or schema.__name__ == "Route":
+            raise AssertionError("Not expected")
+        return schema.model_validate({"bot": "analyst", "action": "finish", "summary": "chat ok", "artifact_ids": []})
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_structured)
+    # Bypass full relay engine for fast interactive chat task on worker-2
+    channels.queue.submit(
+        {
+            "kind": "connection",
+            "bot_id": "analyst",
+            "request": "快回复我",
+            "tool_call": {"tool": "muse.web_search", "arguments": {"query": "ping", "limit": 1}},
+        },
+        task_id="fast-chat-1",
+        pool="light",
+    )
+
+    monkeypatch.setattr("deepheart.workflows.muse._web_search", lambda q, lim: {"items": [], "summary": "fast pong"})
+
+    w1 = CodingWorker(tmp_path, "w-light-1", lambda: None, pool="light", sweep_background=True)
+    w2 = CodingWorker(tmp_path, "w-light-2", lambda: None, pool="light", sweep_background=False)
+    # Claim fast-chat-1 only after heartbeat is actively running inside w1: submit fast-chat-1 after sweep!
+    channels.cancel("fast-chat-1")
+
+    res_hb: list[object] = []
+
+    def run_w1():
+        res_hb.append(w1.run_once())
+
+    t1 = Thread(target=run_w1, daemon=True)
+    t1.start()
+    assert hb_entered.wait(timeout=3.0)
+
+    # Verify heartbeat task carries per-heartbeat resource_key
+    with channels.queue._db.connect() as conn:
+        row = conn.execute("SELECT resource_key FROM tasks WHERE status='running'").fetchone()
+        assert row is not None and row[0] == f"muse-heartbeat:{hb['id']}"
+
+    channels.queue.submit(
+        {
+            "kind": "connection",
+            "bot_id": "analyst",
+            "request": "快回复我",
+            "tool_call": {"tool": "muse.web_search", "arguments": {"query": "ping", "limit": 1}},
+        },
+        task_id="fast-chat-2",
+        pool="light",
+    )
+    chat_res = w2.run_once()
+    assert chat_res is not None and chat_res.task_id == "fast-chat-2" and chat_res.status == "completed"
+    assert chat_res.result["summary"] == "fast pong"
+
+    release_hb.set()
+    t1.join(timeout=3.0)
+    assert len(res_hb) == 1 and res_hb[0].status == "completed"
+
+
+def test_autonomous_wake_wall_clock_deadline_prevents_hang(tmp_path, monkeypatch):
+    from datetime import datetime
+    from deepheart.runtime.acp import AcpError
+    from deepheart.workflows import muse as muse_mod
+
+    channels, _, binding = _bind_qq(tmp_path)
+    muse = MuseStore(tmp_path)
+    now_ts = datetime(2026, 12, 4, 15, 0, 0).timestamp()
+    monkeypatch.setattr(muse_mod, "_AUTONOMOUS_WAKE_MAX_SECONDS", 0.05)
+    hb = muse.upsert_heartbeat("analyst", "自主运营防卡死", 60, binding=binding, channel="qq", mode="autonomous", next_run_at=now_ts - 5, now=now_ts)
+
+    def stalled_structured(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        assert stopping.wait(timeout=2.0)
+        raise AcpError("timed out cleanly")
+
+    monkeypatch.setattr(ControllerModels, "structured", stalled_structured)
+    worker = CodingWorker(tmp_path, "w-timeout", lambda: None, pool="light")
+    worker._next_heartbeat_sweep = 0.0
+    ran = worker.run_once()
+    assert ran is not None and ran.status == "completed"
+    assert ran.result["status"] == "timeout"
+    hb_after = muse.get_heartbeat(hb["id"])
+    assert hb_after["last_status"] == "timeout"
+    recent = muse.recent_activities("analyst", limit=1)
+    assert recent[0]["status"] == "timeout"
+
+
 
 
 
