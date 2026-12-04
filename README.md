@@ -109,6 +109,9 @@ deepheart --state-dir ~/.local/state/deepheart notify enable-chat --bot BOT_ID -
 5. **全自主代码锁与出口脱敏门禁（DLP）**：
    - 无人值守自主轮次自动启用 `autonomous_restricted=True`：锁定 `sandbox_code` 与 `install_deps`，禁止临场写代码或装包，仅允许调用 `python` / `node` 执行项目中已存在的 `.py/.cjs/.mjs/.js` 脚本（直接拦截 `node -e`、`python -c`、`-m` 及其它命令）。
    - 对脚本路径、命令行参数、工具输出和主动推送 QQ 的文本执行敏感凭据扫描与脱敏（拦截 X Cookie `auth_token`/`ct0`/`twid`/`kdt`、API Key、私钥、密码赋值、敏感宿主路径与 `.env` / `.sqlite` 文件引用），外网抓取结果统一标记为 `untrusted_external_data`，防止网页提示词注入诱导泄密。
+6. **隔离态自我迭代与版本化经验库（Playbook）**：
+   - `muse.sqlite` 维护版本化、支持一键回滚的 `bot_playbooks` 表以及记录效果指标的 `bot_activity_log.metrics_json`；每次唤醒自动向 Bot 注入最新 Playbook，Bot 可用 `update_playbook` 沉淀运营规范与避坑经验（同样过出口脱敏检查）。
+   - 将“外网运行”和“内部自进化（`action_type="evolve"` / `evolution_mode=True`）”划分为两个安全域：自进化轮次严格禁止访问 `web_search` 与 `browser_read`（防外网提示词注入），仅读取内部日志与已有源码；修改脚本统一经由 `evolve_tool` 流水线（全量备份 → 静态安全审计禁 `shell=True`/`os.system`/`execSync` 与凭据引用 → 语法检查与 `pytest`/`node --test` 单元测试 → 全部通过才切换新版本，任一项失败自动字节级回滚）。
 
 ## 快速演示
 

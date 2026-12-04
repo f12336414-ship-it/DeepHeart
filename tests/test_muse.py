@@ -1291,5 +1291,209 @@ def test_autonomous_code_lock_and_egress_dlp_gates(tmp_path, monkeypatch):
     assert "安全门禁已拦截" in sent[0][1]
 
 
+def test_muse_store_playbook_versioning_and_rollback(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "muse.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            CREATE TABLE bot_activity_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bot_id TEXT NOT NULL,
+                heartbeat_id TEXT,
+                day TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                goal TEXT NOT NULL,
+                status TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                created_at REAL NOT NULL
+            )
+        """)
+
+    store = MuseStore(tmp_path)
+    with store._db.connect() as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(bot_activity_log)")}
+    assert "metrics_json" in cols
+
+    v1 = store.update_playbook("dafeiyu", "1. 禁止模板回复", reason="初始规范", source="manual")
+    assert v1["version"] == 1
+    v2 = store.update_playbook("dafeiyu", "1. 禁止模板回复\n2. 帖子去重", reason="复盘187报错", source="evolve")
+    assert v2["version"] == 2
+    assert store.get_playbook("dafeiyu")["content"].endswith("帖子去重")
+    assert [v["version"] for v in store.list_playbook_versions("dafeiyu")] == [2, 1]
+
+    v3 = store.rollback_playbook("dafeiyu")
+    assert v3 is not None and v3["version"] == 3 and v3["source"] == "rollback"
+    assert store.get_playbook("dafeiyu")["content"] == "1. 禁止模板回复"
+
+    store.log_activity("dafeiyu", heartbeat_id="hb1", action_type="review", goal="g", status="ok", summary="ok", metrics={"followers": 3, "impressions": 420})
+    recent = store.recent_activities("dafeiyu", limit=1)
+    assert json.loads(recent[0]["metrics_json"]) == {"followers": 3, "impressions": 420}
+
+
+def test_controlled_tool_evolution_promotes_clean_and_rolls_back_unsafe_or_broken(tmp_path, monkeypatch):
+    from deepheart.workflows.muse import _evolve_sandbox_project_safely
+
+    channels = LocalChannels(tmp_path)
+    RelayEngine(tmp_path).require_readonly_bot("analyst")
+    proj = _safe_project_dir(tmp_path, "x-tool")
+    app_js = proj / "tool.cjs"
+    test_js = proj / "tool.test.cjs"
+    app_js.write_text("module.exports = { greet: () => 'v1' };\n", encoding="utf-8")
+    test_js.write_text(
+        "const test = require('node:test');\nconst assert = require('node:assert');\n"
+        "const { greet } = require('./tool.cjs');\n"
+        "test('greet', () => { assert.strictEqual(greet(), 'v1'); });\n",
+        encoding="utf-8",
+    )
+
+    channels.queue.submit({"kind": "connection", "bot_id": "analyst", "request": "evolve"}, task_id="evo-task", pool="light")
+    task = channels.status("evo-task")
+
+    # 1) Candidate with dangerous pattern / secret -> rolled back & original file preserved byte-for-byte
+    monkeypatch.setattr(
+        ControllerModels,
+        "structured",
+        lambda *a, **kw: SandboxCodePlan(
+            files=[
+                {"path": "tool.cjs", "content": "const cp = require('child_process'); cp.execSync('id'); module.exports = { greet: () => 'bad' };\n"},
+                {"path": "extra.py", "content": "print('leaked')\n"},
+            ],
+            test_command=["node", "--test", "tool.test.cjs"],
+            summary="bad",
+        ),
+    )
+    res_unsafe = _evolve_sandbox_project_safely(tmp_path, channels.stores, task, "x-tool", "upgrade", ["node", "--test", "tool.test.cjs"], Event())
+    assert res_unsafe["status"] == "rolled_back"
+    assert any("node_child_exec" in v for v in res_unsafe["violations"])
+    assert "greet: () => 'v1'" in app_js.read_text(encoding="utf-8")
+    assert not (proj / "extra.py").exists()
+
+    # 2) Candidate failing unit test -> rolled back
+    monkeypatch.setattr(
+        ControllerModels,
+        "structured",
+        lambda *a, **kw: SandboxCodePlan(
+            files=[{"path": "tool.cjs", "content": "module.exports = { greet: () => 'wrong' };\n"}],
+            test_command=["node", "--test", "tool.test.cjs"],
+            summary="broken",
+        ),
+    )
+    res_broken = _evolve_sandbox_project_safely(tmp_path, channels.stores, task, "x-tool", "upgrade", ["node", "--test", "tool.test.cjs"], Event())
+    assert res_broken["status"] == "rolled_back" and res_broken["test_returncode"] != 0
+    assert "greet: () => 'v1'" in app_js.read_text(encoding="utf-8")
+
+    # 3) Clean refactored candidate passing syntax + tests -> promoted cleanly
+    monkeypatch.setattr(
+        ControllerModels,
+        "structured",
+        lambda *a, **kw: SandboxCodePlan(
+            files=[
+                {"path": "tool.cjs", "content": "module.exports = { greet: (name = 'v2') => name };\n"},
+                {
+                    "path": "tool.test.cjs",
+                    "content": "const test = require('node:test');\nconst assert = require('node:assert');\n"
+                    "const { greet } = require('./tool.cjs');\n"
+                    "test('greet', () => { assert.strictEqual(greet(), 'v2'); });\n",
+                },
+            ],
+            test_command=["node", "--test", "tool.test.cjs"],
+            summary="clean v2",
+        ),
+    )
+    res_ok = _evolve_sandbox_project_safely(tmp_path, channels.stores, task, "x-tool", "upgrade", ["node", "--test", "tool.test.cjs"], Event())
+    assert res_ok["status"] == "promoted" and res_ok["test_returncode"] == 0
+    assert "name = 'v2'" in app_js.read_text(encoding="utf-8")
+
+
+def test_autonomous_evolution_airgap_blocks_web_and_allows_playbook_and_evolve(tmp_path, monkeypatch):
+    from datetime import datetime
+    from deepheart.workflows.muse import MuseSolveStep, _AutonomousWakeDecision
+
+    channels, _, binding = _bind_qq(tmp_path)
+    RelayEngine(tmp_path).require_readonly_bot("analyst")
+    proj = _safe_project_dir(tmp_path, "x-evo")
+    (proj / "worker.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+    (proj / "test_worker.py").write_text("from worker import run\ndef test_run():\n    assert run() == 1\n", encoding="utf-8")
+
+    muse = MuseStore(tmp_path)
+    now_ts = datetime(2026, 12, 4, 16, 0, 0).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now_ts)
+    hb = muse.upsert_heartbeat(
+        "analyst",
+        "自主运营与自进化",
+        60,
+        binding=binding,
+        channel="qq",
+        mode="autonomous",
+        next_run_at=now_ts - 10,
+        now=now_ts,
+    )
+
+    solve_step = {"n": 0}
+    wake_prompts: list[dict] = []
+
+    def fake_models(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "muse-autonomous-wake":
+            wake_prompts.append(json.loads(prompt))
+            if len(wake_prompts) == 1:
+                return _AutonomousWakeDecision(
+                    intent="act",
+                    action_type="evolve",
+                    thought="最近模板回复效果差，进入内部自进化",
+                    task_goal="升级运营规则并完善脚本",
+                    next_wake_minutes=90,
+                    notify_user=True,
+                )
+            return _AutonomousWakeDecision(intent="rest", action_type="rest", thought="ok", next_wake_minutes=90)
+        if stage == "muse-solve":
+            assert "Air-Gapped Self-Evolution Mode" in system
+            solve_step["n"] += 1
+            data = json.loads(prompt)
+            if solve_step["n"] == 1:
+                return MuseSolveStep(action="web_search", query="should be blocked")
+            if solve_step["n"] == 2:
+                assert data["steps_taken"][-1]["observation"]["blocked"] is True
+                assert data["steps_taken"][-1]["observation"]["reason"] == "evolution_airgap"
+                return MuseSolveStep(action="update_playbook", playbook_content="leak sk-proj-secretkey1234567890abc", playbook_reason="bad")
+            if solve_step["n"] == 3:
+                assert data["steps_taken"][-1]["observation"]["blocked"] is True
+                return MuseSolveStep(action="update_playbook", playbook_content="1. 禁止固定英文模板回复\n2. 只针对技术亮点回复", playbook_reason="去模板化")
+            if solve_step["n"] == 4:
+                assert data["steps_taken"][-1]["observation"] == {"updated": True, "version": 1}
+                return MuseSolveStep(action="evolve_tool", project="x-evo", code_goal="upgrade worker return value to 2", command=[sys.executable, "-m", "pytest", "-q"])
+            assert data["steps_taken"][-1]["observation"]["status"] == "promoted"
+            return MuseSolveStep(action="finish", answer="已完成 Playbook v1 与脚本自进化升级。")
+        if stage in {"muse-sandbox-code", "muse-sandbox-repair"}:
+            return SandboxCodePlan(
+                files=[
+                    {"path": "worker.py", "content": "def run():\n    return 2\n"},
+                    {"path": "test_worker.py", "content": "from worker import run\ndef test_run():\n    assert run() == 2\n"},
+                ],
+                test_command=[sys.executable, "-m", "pytest", "-q"],
+                summary="upgraded worker to 2",
+            )
+        raise AssertionError(f"Unexpected stage {stage}")
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_models)
+    worker = CodingWorker(tmp_path, "w-evo", lambda: None, pool="light")
+    ran = worker.run_once()
+    assert ran is not None and ran.status == "completed"
+    assert "Playbook v1" in (ran.result or {}).get("summary", "")
+    assert muse.get_heartbeat(hb["id"])["last_status"] == "ok"
+    assert muse.get_playbook("analyst")["version"] == 1
+    assert "return 2" in (proj / "worker.py").read_text(encoding="utf-8")
+
+    # Next wake automatically receives current_playbook v1
+    now_ts += 7200
+    muse.reschedule_next_run(hb["id"], now_ts - 10)
+    worker._next_heartbeat_sweep = 0.0
+    worker.run_once()
+    assert len(wake_prompts) == 2
+    assert wake_prompts[1]["current_playbook"]["version"] == 1
+    assert "禁止固定英文模板回复" in wake_prompts[1]["current_playbook"]["content"]
+
+
+
 
 

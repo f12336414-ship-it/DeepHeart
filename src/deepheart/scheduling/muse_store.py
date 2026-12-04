@@ -49,9 +49,20 @@ CREATE TABLE IF NOT EXISTS bot_activity_log (
     goal TEXT NOT NULL,
     status TEXT NOT NULL,
     summary TEXT NOT NULL,
+    metrics_json TEXT,
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS bot_activity_log_bot_day ON bot_activity_log (bot_id, day, created_at DESC);
+CREATE TABLE IF NOT EXISTS bot_playbooks (
+    bot_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'self',
+    created_at REAL NOT NULL,
+    PRIMARY KEY (bot_id, version)
+);
+CREATE INDEX IF NOT EXISTS bot_playbooks_latest ON bot_playbooks (bot_id, version DESC);
 CREATE TABLE IF NOT EXISTS local_services (
     name TEXT PRIMARY KEY,
     project TEXT NOT NULL,
@@ -131,6 +142,9 @@ class MuseStore:
             for col_name, col_def in _HEARTBEAT_MIGRATIONS:
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE bot_heartbeats ADD COLUMN {col_name} {col_def}")
+            log_cols = {r[1] for r in conn.execute("PRAGMA table_info(bot_activity_log)")}
+            if "metrics_json" not in log_cols:
+                conn.execute("ALTER TABLE bot_activity_log ADD COLUMN metrics_json TEXT")
 
     def upsert_heartbeat(
         self,
@@ -292,19 +306,97 @@ class MuseStore:
         goal: str,
         status: str,
         summary: str,
+        metrics: dict[str, Any] | None = None,
         now: float | None = None,
     ) -> None:
         ts = time.time() if now is None else float(now)
         day = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+        metrics_raw = json.dumps(metrics, ensure_ascii=False)[:2000] if metrics is not None else None
         with self._db.write() as conn:
             conn.execute(
                 """
                 INSERT INTO bot_activity_log (
-                    bot_id, heartbeat_id, day, action_type, goal, status, summary, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    bot_id, heartbeat_id, day, action_type, goal, status, summary, metrics_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (bot_id.strip(), heartbeat_id, day, action_type, goal[:1000], status, summary[:2000], ts),
+                (bot_id.strip(), heartbeat_id, day, action_type, goal[:1000], status, summary[:2000], metrics_raw, ts),
             )
+
+    def get_playbook(self, bot_id: str) -> dict[str, Any] | None:
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM bot_playbooks WHERE bot_id = ? ORDER BY version DESC LIMIT 1",
+                (bot_id.strip(),),
+            ).fetchone()
+            return _row_dict(row) if row is not None else None
+
+    def list_playbook_versions(self, bot_id: str, *, limit: int = 10) -> list[dict[str, Any]]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM bot_playbooks WHERE bot_id = ? ORDER BY version DESC LIMIT ?",
+                (bot_id.strip(), max(1, int(limit))),
+            ).fetchall()
+            return [_row_dict(r) for r in rows]
+
+    def update_playbook(
+        self,
+        bot_id: str,
+        content: str,
+        *,
+        reason: str = "自我复盘更新",
+        source: str = "self",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        clean_bot = bot_id.strip()
+        clean_content = content.strip()
+        clean_reason = reason.strip() or "自我复盘更新"
+        if not clean_bot or not clean_content or len(clean_content) > 4000:
+            raise ValueError("Playbook 需要有效的 Bot 编号和 1–4000 字内容。")
+        ts = time.time() if now is None else float(now)
+        with self._db.write() as conn:
+            next_ver = conn.execute(
+                "SELECT coalesce(max(version), 0) + 1 FROM bot_playbooks WHERE bot_id = ?",
+                (clean_bot,),
+            ).fetchone()[0]
+            row = conn.execute(
+                """
+                INSERT INTO bot_playbooks (bot_id, version, content, reason, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                RETURNING *
+                """,
+                (clean_bot, int(next_ver), clean_content, clean_reason[:300], source.strip() or "self", ts),
+            ).fetchone()
+            return _row_dict(row)
+
+    def rollback_playbook(
+        self,
+        bot_id: str,
+        target_version: int | None = None,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        clean_bot = bot_id.strip()
+        with self._db.connect() as conn:
+            if target_version is None:
+                rows = conn.execute(
+                    "SELECT * FROM bot_playbooks WHERE bot_id = ? ORDER BY version DESC LIMIT 2",
+                    (clean_bot,),
+                ).fetchall()
+                target = rows[1] if len(rows) >= 2 else None
+            else:
+                target = conn.execute(
+                    "SELECT * FROM bot_playbooks WHERE bot_id = ? AND version = ?",
+                    (clean_bot, int(target_version)),
+                ).fetchone()
+        if target is None:
+            return None
+        return self.update_playbook(
+            clean_bot,
+            target["content"],
+            reason=f"回滚至 v{target['version']}",
+            source="rollback",
+            now=now,
+        )
 
     def recent_activities(self, bot_id: str, *, limit: int = 12) -> list[dict[str, Any]]:
         with self._db.connect() as conn:
