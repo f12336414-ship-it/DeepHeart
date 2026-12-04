@@ -1753,6 +1753,99 @@ def test_prompt_and_heartbeat_owner_only_controls(tmp_path, monkeypatch):
     assert muse.get_playbook("analyst") is None
 
 
+def test_evolve_contract_test_protection_and_script_error_logging(tmp_path, monkeypatch):
+    from datetime import datetime
+    from deepheart.workflows.muse import MuseSolveStep, _AutonomousWakeDecision, _evolve_sandbox_project_safely
+
+    proj = _safe_project_dir(tmp_path, "x-contract-proj")
+    worker_js = proj / "worker.cjs"
+    contract_js = proj / "worker.contract.test.cjs"
+    orig_worker = "module.exports = { mode: () => 'profile' };\n"
+    orig_contract = (
+        "const test = require('node:test');\n"
+        "const assert = require('node:assert/strict');\n"
+        "const w = require('./worker.cjs');\n"
+        "test('contract profile', () => { assert.equal(w.mode(), 'profile'); });\n"
+    )
+    worker_js.write_text(orig_worker, encoding="utf-8")
+    contract_js.write_text(orig_contract, encoding="utf-8")
+
+    channels, _, binding = _bind_qq(tmp_path)
+    task = channels.queue.submit({"kind": "connection", "bot_id": "analyst", "request": "evolve"}, task_id="t-contract", pool="light")
+
+    # (a) Attempting to tamper with *.contract.test.cjs must roll back
+    monkeypatch.setattr(
+        ControllerModels,
+        "structured",
+        lambda self, schema, *a, **kw: SandboxCodePlan(
+            files=[
+                {"path": "worker.cjs", "content": "module.exports = { mode: () => 'post' };\n"},
+                {"path": "worker.contract.test.cjs", "content": "// gutted\n"},
+            ],
+            test_command=["node", "--check", "worker.cjs"],
+            summary="tried tampering",
+        ),
+    )
+    res_tamper = _evolve_sandbox_project_safely(tmp_path, channels.stores, task, "x-contract-proj", "evolve", ["node", "--check", "worker.cjs"], Event())
+    assert res_tamper["status"] == "rolled_back"
+    assert any("protected_contract_test_modified" in v for v in res_tamper["violations"])
+    assert worker_js.read_text(encoding="utf-8") == orig_worker
+    assert contract_js.read_text(encoding="utf-8") == orig_contract
+
+    # (b) Breaking contract behavior while only running another check/test file must still roll back
+    (proj / "worker.test.cjs").write_text("const test = require('node:test'); test('trivial', () => {});\n", encoding="utf-8")
+    monkeypatch.setattr(
+        ControllerModels,
+        "structured",
+        lambda self, schema, *a, **kw: SandboxCodePlan(
+            files=[
+                {"path": "worker.cjs", "content": "module.exports = { mode: () => 'broken' };\n"},
+            ],
+            test_command=["node", "--test", "worker.test.cjs"],
+            summary="broke contract mode",
+        ),
+    )
+    res_regress = _evolve_sandbox_project_safely(tmp_path, channels.stores, task, "x-contract-proj", "evolve", ["node", "--test", "worker.test.cjs"], Event())
+    assert res_regress["status"] == "rolled_back"
+    assert worker_js.read_text(encoding="utf-8") == orig_worker
+    channels.cancel("t-contract")
+
+    # (c) Autonomous post wake with non-login script failure logs script_error without QQ alert or counting as post
+    muse = MuseStore(tmp_path)
+    poster_proj = _safe_project_dir(tmp_path, "x-err-proj")
+    (poster_proj / "poster.cjs").write_text(
+        "console.log(JSON.stringify({mode:'post',ok:false,blocked_reason:'submit_failed',diagnostics:{profile_used:'x',login_required:false},errors:['timeout']})); process.exit(1);\n",
+        encoding="utf-8",
+    )
+    now_ts = datetime(2026, 12, 4, 15, 0, 0).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now_ts)
+    hb = muse.upsert_heartbeat("analyst", "发帖任务", 60, binding=binding, channel="qq", mode="autonomous", next_run_at=now_ts - 5, now=now_ts)
+
+    step_n = {"n": 0}
+
+    def fake_script_fail(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "muse-autonomous-wake":
+            assert "script_error" in system
+            return _AutonomousWakeDecision(intent="act", action_type="post", thought="post", task_goal="run poster", next_wake_minutes=90, notify_user=True)
+        step_n["n"] += 1
+        if step_n["n"] == 1:
+            return MuseSolveStep(action="run_script", project="x-err-proj", command=["node", "poster.cjs"])
+        return MuseSolveStep(action="finish", answer="script failed with timeout")
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_script_fail)
+    worker = CodingWorker(tmp_path, "w-err", lambda: None, pool="light")
+    worker._next_heartbeat_sweep = 0.0
+    run_res = worker.run_once()
+    assert run_res is not None and run_res.status == "completed"
+    hb_after = muse.get_heartbeat(hb["id"])
+    assert hb_after["last_status"] == "script_error"
+    recent = muse.recent_activities("analyst", limit=1)
+    assert recent[0]["status"] == "script_error"
+    assert "submit_failed" in json.loads(recent[0].get("metrics_json") or "{}").get("script_error", "")
+    assert muse.today_activity_stats("analyst", now=now_ts)["posts"] == 0
+    assert len(Notifications(tmp_path).pending(now_ts, "notifications")) == 0
+
+
 
 
 

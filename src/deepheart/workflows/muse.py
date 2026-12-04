@@ -1255,6 +1255,14 @@ _EVOLVE_DANGEROUS_CODE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def _is_protected_contract_test(rel_path: str) -> bool:
+    name = Path(rel_path).name.lower()
+    return (
+        name.endswith((".contract.test.cjs", ".contract.test.js", ".contract.test.mjs"))
+        or (name.startswith("test_") and name.endswith("_contract.py"))
+    )
+
+
 def _audit_evolved_source(rel_path: str, content: str) -> list[str]:
     violations: list[str] = []
     if _SCRIPT_SENSITIVE_SOURCE_RE.search(content):
@@ -1305,6 +1313,11 @@ def _evolve_sandbox_project_safely(
 ) -> dict[str, Any]:
     project_dir = _safe_project_dir(state_dir, project)
     backup = _snapshot_binary_project_files(project_dir)
+    protected_before = {
+        p.relative_to(project_dir).as_posix(): data
+        for p, data in backup.items()
+        if _is_protected_contract_test(p.relative_to(project_dir).as_posix())
+    }
     code_res = _execute_sandbox_code(
         state_dir,
         stores,
@@ -1316,6 +1329,11 @@ def _evolve_sandbox_project_safely(
     violations: list[str] = []
     extra_outputs: list[str] = []
     extra_failed = False
+
+    for rel, orig_bytes in protected_before.items():
+        target = _safe_rel_path(project_dir, rel)
+        if not target.is_file() or target.read_bytes() != orig_bytes:
+            violations.append(f"{rel}:protected_contract_test_modified")
 
     node_bin = shutil.which("node") or "node"
     for rel in written:
@@ -1340,14 +1358,24 @@ def _evolve_sandbox_project_safely(
     js_tests = [
         p.relative_to(project_dir).as_posix()
         for p in sorted(project_dir.glob("*.test.*"))
-        if p.is_file() and p.suffix.lower() in {".cjs", ".js"}
+        if p.is_file() and p.suffix.lower() in {".cjs", ".js", ".mjs"}
     ]
-    ran_cmd_str = " ".join(code_res.get("test_command") or [])
-    if js_tests and "--test" not in ran_cmd_str:
+    if js_tests:
         rc_js, out_js = _run_sandbox_command([node_bin, "--test", *js_tests], project_dir, state_dir=state_dir, timeout=60.0)
         if rc_js != 0:
             extra_failed = True
             extra_outputs.append(f"[node --test] {out_js}")
+
+    py_contract_tests = [
+        p.relative_to(project_dir).as_posix()
+        for p in sorted(project_dir.glob("test_*_contract.py"))
+        if p.is_file()
+    ]
+    if py_contract_tests:
+        rc_py, out_py = _run_sandbox_command([sys.executable, "-m", "pytest", "-q", *py_contract_tests], project_dir, state_dir=state_dir, timeout=60.0)
+        if rc_py != 0:
+            extra_failed = True
+            extra_outputs.append(f"[pytest contract] {out_py}")
 
     test_rc = int(code_res.get("test_returncode", 1))
     combined_out = "\n".join(part for part in (code_res.get("test_output") or "", *extra_outputs) if part).strip()
@@ -1389,6 +1417,7 @@ def _execute_sandbox_code(
         "CRITICAL: Do NOT call any shell, filesystem, or external tools directly during this turn; output ONLY one raw JSON object. "
         "Return strict JSON matching SandboxCodePlan with top-level keys `files` ([{path, content}]), `test_command` (argv list), "
         "and `summary` (concise Chinese summary). Keep code compact and focused (omit unnecessary README markdown files). "
+        "Preserve all existing CLI modes/exports unless explicitly asked to remove them, and NEVER modify or delete protected *.contract.test.* or test_*_contract.py files. "
         "Never emit shell=True patterns, hardcoded secrets, or paths outside the project root."
     )
     prompt = json.dumps(
@@ -3177,6 +3206,7 @@ def _run_autonomous_wake(
         "Technical depth before posting: before posting about a project or paper, inspect its actual README/docs or paper abstract/method via web_search or browser_read so every post delivers concrete engineering insights rather than repeating a 1-line blurb.\n"
         "Self-evolution: if recent_activities show repeated failures (e.g. duplicate errors, low engagement, robotic template output, or broken scripts), "
         "choose action_type='evolve' (air-gapped internal upgrade) to refine your Playbook and safely refactor your own scripts instead of asking the user to fix them.\n"
+        "If recent_activities show status='script_error' (e.g. submit_failed, missing CLI mode, wrong profile directory, selector timeout — NOT explicit login_required), prioritize action_type='evolve' on the next wake to inspect the script & error diagnostics and repair it yourself instead of assuming login expired.\n"
         "Pace yourself: mix research, timeline browsing, original posting, thoughtful engagement, data review, and self-evolution.\n"
         "Revenue & growth optimization: when limits are unlimited, self-regulate frequency like a high-performing real human operator — "
         "adapt cadence dynamically to breaking topics, audience feedback, and monetization/follower-growth goals, prioritizing quality, authenticity, and conversion over volume. Never spam, flood, duplicate tweets, or trigger platform rate-limits; "
@@ -3325,6 +3355,37 @@ def _run_autonomous_wake(
             muse_store.record_run(hb_id, status="blocked_dlp", summary=blocked_note, now=finish_ts)
             _push_heartbeat_qq(state_dir, hb, card, f"自主运营安全门禁已拦截本轮敏感操作：\n{blocked_note}")
             return solve_task
+        script_steps = [s for s in step_list if s.get("action") == "run_script" and isinstance(s.get("observation"), dict)]
+        if action_type in {"post", "engage"} and script_steps:
+            last_obs = script_steps[-1]["observation"]
+            last_out = str(last_obs.get("output") or "")
+            if last_obs.get("returncode") not in (0, None) and not last_obs.get("blocked"):
+                low_out = last_out.lower()
+                is_login_issue = (
+                    "Not logged in" in last_out
+                    or '"login_required": true' in low_out
+                    or '"login_required":true' in low_out
+                    or "redirected to login" in low_out
+                )
+                is_dup_only = ("duplicate_local_history" in last_out or "x_error_187" in last_out)
+                diag_snippet = _redact_egress_text(last_out)[-600:]
+                if is_login_issue:
+                    muse_store.log_activity(
+                        card.bot_id, heartbeat_id=hb_id, action_type=action_type, goal=decision.task_goal,
+                        status="needs_user", summary=result_summary, metrics={"script_error": diag_snippet}, now=finish_ts,
+                    )
+                    muse_store.record_run(hb_id, status="needs_user", summary=result_summary, now=finish_ts)
+                    _push_heartbeat_qq(state_dir, hb, card, result_summary)
+                    return solve_task
+                if not is_dup_only:
+                    heal_ts = _compute_human_next_wake(finish_ts, min(wake_mins, 30), active_start_hour=start_h, active_end_hour=end_h)
+                    muse_store.reschedule_next_run(hb_id, heal_ts)
+                    muse_store.log_activity(
+                        card.bot_id, heartbeat_id=hb_id, action_type=action_type, goal=decision.task_goal,
+                        status="script_error", summary=result_summary, metrics={"script_error": diag_snippet}, now=finish_ts,
+                    )
+                    muse_store.record_run(hb_id, status="script_error", summary=result_summary, now=finish_ts)
+                    return solve_task
         muse_store.log_activity(card.bot_id, heartbeat_id=hb_id, action_type=action_type, goal=decision.task_goal, status="ok", summary=result_summary, now=finish_ts)
         muse_store.record_run(hb_id, status="ok", summary=result_summary, now=finish_ts)
         if decision.notify_user or action_type in {"post", "review", "evolve"}:
