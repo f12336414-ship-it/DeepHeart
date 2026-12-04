@@ -35,9 +35,9 @@ CREATE TABLE IF NOT EXISTS bot_heartbeats (
     mode TEXT NOT NULL DEFAULT 'chat',
     active_start_hour INTEGER NOT NULL DEFAULT 9,
     active_end_hour INTEGER NOT NULL DEFAULT 23,
-    max_posts_per_day INTEGER NOT NULL DEFAULT 4,
-    max_engagements_per_day INTEGER NOT NULL DEFAULT 8,
-    min_post_cooldown_minutes INTEGER NOT NULL DEFAULT 90
+    max_posts_per_day INTEGER NOT NULL DEFAULT 0,
+    max_engagements_per_day INTEGER NOT NULL DEFAULT 0,
+    min_post_cooldown_minutes INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS bot_heartbeats_due ON bot_heartbeats (enabled, next_run_at);
 CREATE TABLE IF NOT EXISTS bot_activity_log (
@@ -122,9 +122,9 @@ _HEARTBEAT_MIGRATIONS = (
     ("mode", "TEXT NOT NULL DEFAULT 'chat'"),
     ("active_start_hour", "INTEGER NOT NULL DEFAULT 9"),
     ("active_end_hour", "INTEGER NOT NULL DEFAULT 23"),
-    ("max_posts_per_day", "INTEGER NOT NULL DEFAULT 4"),
-    ("max_engagements_per_day", "INTEGER NOT NULL DEFAULT 8"),
-    ("min_post_cooldown_minutes", "INTEGER NOT NULL DEFAULT 90"),
+    ("max_posts_per_day", "INTEGER NOT NULL DEFAULT 0"),
+    ("max_engagements_per_day", "INTEGER NOT NULL DEFAULT 0"),
+    ("min_post_cooldown_minutes", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -157,9 +157,9 @@ class MuseStore:
         mode: str = "chat",
         active_start_hour: int = 9,
         active_end_hour: int = 23,
-        max_posts_per_day: int = 4,
-        max_engagements_per_day: int = 8,
-        min_post_cooldown_minutes: int = 90,
+        max_posts_per_day: int = 0,
+        max_engagements_per_day: int = 0,
+        min_post_cooldown_minutes: int = 0,
         next_run_at: float | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
@@ -173,12 +173,23 @@ class MuseStore:
             raise ValueError("心跳模式必须是 chat 或 autonomous。")
         if not (0 <= active_start_hour <= 23) or not (1 <= active_end_hour <= 24) or active_start_hour == active_end_hour:
             raise ValueError("活跃时段起止小时无效。")
-        if not (1 <= max_posts_per_day <= 20) or not (0 <= max_engagements_per_day <= 40) or not (15 <= min_post_cooldown_minutes <= 720):
+        if not (0 <= max_posts_per_day <= 500) or not (0 <= max_engagements_per_day <= 1000) or not (0 <= min_post_cooldown_minutes <= 720):
             raise ValueError("每日限额或冷却参数超出合法范围。")
         ts = time.time() if now is None else float(now)
         hb_id = identity("heartbeat", clean_bot, binding or "web", clean_prompt)[:24]
         next_run = float(next_run_at) if next_run_at is not None else ts + interval_minutes * 60.0
         with self._db.write() as conn:
+            if mode == "autonomous":
+                existing_auto = conn.execute(
+                    """
+                    SELECT id FROM bot_heartbeats
+                    WHERE bot_id = ? AND COALESCE(binding, '') = COALESCE(?, '') AND mode = 'autonomous'
+                    ORDER BY enabled DESC, created_at DESC LIMIT 1
+                    """,
+                    (clean_bot, binding),
+                ).fetchone()
+                if existing_auto is not None:
+                    hb_id = existing_auto["id"]
             existing = conn.execute("SELECT id, enabled FROM bot_heartbeats WHERE id = ?", (hb_id,)).fetchone()
             if existing is None or not existing["enabled"]:
                 active = conn.execute("SELECT count(*) FROM bot_heartbeats WHERE enabled = 1").fetchone()[0]
