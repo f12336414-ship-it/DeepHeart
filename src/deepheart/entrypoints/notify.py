@@ -76,12 +76,11 @@ def run(args, root):
     try:
         while not stopping.is_set():
             collect(conversations, channels)
-            conversations.acknowledge_waiting()
             publish(notifications, replies, "replies")
             replied = take_and_send(root, replies, lane="replies")
             publish(notifications, queue)
             if not take_and_send(root, queue) and not replied:
-                stopping.wait(1)
+                stopping.wait(0.15)
     finally:
         signal.signal(signal.SIGTERM, previous)
     return 0

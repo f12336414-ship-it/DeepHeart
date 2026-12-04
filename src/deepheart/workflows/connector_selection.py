@@ -16,6 +16,7 @@ from .model_calls import ControllerModels
 from deepheart.scheduling.task_ownership import task_binding
 from .public_reads import PUBLIC_READS
 from .dialogue import DIRECT_ANSWER_ROUTING, notification_bots, prior_turns, routing_role, user_request_scope
+from .muse import MUSE_TOOLS
 from .specialists import Recipient, can_assign, local_dispatch, specialist_for
 
 
@@ -23,6 +24,7 @@ class ToolCall(BaseModel):
     model_config = ConfigDict(extra="forbid")
     tool: str
     arguments_json: str = Field(description="Tool arguments encoded as a JSON object string. Use '{}' for no arguments.")
+    reply: str = Field(default="", max_length=2000)
 
 
 class DispatchCall(ToolCall):
@@ -66,6 +68,7 @@ BUILTIN_TOOLS = {
     "clarify": ControllerTool(Clarification, executor="clarify"),
     **{name: ControllerTool(read.arguments) for name, read in PUBLIC_READS.items()},
     **{name: ControllerTool(schema, executor="office") for name, schema in FILE_TOOLS.items()},
+    **{name: ControllerTool(schema, executor="muse") for name, schema in MUSE_TOOLS.items()},
 }
 
 
@@ -129,11 +132,21 @@ def select_tool(state_dir, stores, task, cancel, model_factory=None):
                                       installed_connectors(), scope, referenced=bool(ref), office=office, allow_question=True)
             if call.get("recipient") and not ref:
                 validated["recipient"] = Recipient.model_validate(call["recipient"]).model_dump()
+            if (
+                validated["tool"] == "conversation"
+                and not validated.get("arguments")
+                and not validated.get("recipient")
+                and not ref
+                and isinstance(call.get("direct_reply"), str)
+                and call["direct_reply"].strip()
+            ):
+                validated["direct_reply"] = call["direct_reply"].strip()
             return validated
     card = stores.registry().get(bot_id)
     adapters = installed_connectors()
     dispatch = bool(local_dispatch(payload))
     assign = can_assign(payload)
+    has_attached_material = bool(payload.get("snapshot_ids") or payload.get("document_manifest_id"))
     directory = [{"bot_id": b.bot_id, "name": b.name, "duty": b.duty}
                  for b in stores.registry().list_all() if b.is_readonly_role and b.status == "active"] if assign else []
     dialogue = prior_turns(state_dir, stores.queue(), task)
@@ -144,10 +157,18 @@ def select_tool(state_dir, stores, task, cancel, model_factory=None):
         tools = {"imap.read_message": tools["imap.read_message"]}
     request_scope = user_request_scope(dialogue, payload["request"])
     binding = task_binding(state_dir, task)
+    custom_tools = []
+    if not ref and (state_dir / "muse.sqlite").is_file():
+        from deepheart.scheduling.muse_store import MuseStore
+        custom_tools = [
+            {"name": t["name"], "description": t["description"], "kind": t["kind"]}
+            for t in MuseStore(state_dir).list_custom_tools(bot_id=bot_id)
+        ]
     prompt = json.dumps({
         "request": payload["request"], "local_date": date.today().isoformat(), "bot": routing_role(card),
-        "has_attached_material": bool(payload.get("snapshot_ids") or payload.get("document_manifest_id")),
+        "has_attached_material": has_attached_material,
         "saved_accounts": stores.queue().connection_inventory(bot_id, binding), "tools": tools,
+        **({"custom_tools": custom_tools} if custom_tools else {}),
         "notification_bots": notification_bots(state_dir, binding, {bot_id, *(item["bot_id"] for item in directory)}),
         "dialogue": dialogue,
         **({"available_bots": directory, "current_bot_id": bot_id} if assign else {}),
@@ -162,8 +183,12 @@ def select_tool(state_dir, stores, task, cancel, model_factory=None):
         "Use connect only for setup. "
         "For writing external data use requires=write; documentation alone cannot do this. Do not invent targets or data. "
         "Never use any local tools, browse, or perform the request yourself. Output only a JSON tool call "
-        'with keys tool and arguments_json (a JSON-encoded object string).'
+        'with keys tool, arguments_json (a JSON-encoded object string), and reply (string).'
     )
+    if not ref and not has_attached_material:
+        system += (" When tool is conversation, no recipient handoff is needed, and has_attached_material is false, "
+                   "also fill reply with the concise final answer in the user's language following bot.instructions; "
+                   "leave reply empty otherwise.")
     if dispatch:
         system += (" If the action or its target needs clarification, use clarify with a short question in Chinese. "
                    "Use capability.discover for concrete unsupported operations.")
@@ -202,4 +227,13 @@ def select_tool(state_dir, stores, task, cancel, model_factory=None):
         target = specialist_for(validated, call.recipient)
         if target and target.bot_id != bot_id:
             validated["recipient"] = target.model_dump(exclude_defaults=True)
+    if (
+        validated["tool"] == "conversation"
+        and not validated.get("arguments")
+        and not validated.get("recipient")
+        and not ref
+        and not has_attached_material
+        and call.reply.strip()
+    ):
+        validated["direct_reply"] = call.reply.strip()
     return validated

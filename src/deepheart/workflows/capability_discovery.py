@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 from threading import Event
 
 from deepheart.capabilities import discovery
@@ -63,6 +64,12 @@ def run_discovery(root, stores, queue, lease, stopping: Event):
         detail = task.pause_detail or {}
         approval = task.approval or {}
         action = detail.get("action", {})
+        if approval and (
+            action.get("kind") in {"browser_login", "install_deps", "start_service", "enable_heartbeat"}
+            or (detail.get("kind") == "browser_login" and approval.get("kind") == "browser_login")
+        ):
+            from .muse import run_muse_solve_fallback
+            return run_muse_solve_fallback(root, stores, queue, lease, stopping)
         if approval:
             expected = {"kind": "action_approval", "pause_version": task.pause_version,
                         "action_sha256": discovery.digest(action)}
@@ -162,6 +169,14 @@ def run_discovery(root, stores, queue, lease, stopping: Event):
                 if query.intent == "inquire" and not checked and not leads:
                     return queue.fail(lease, summary, public_summary=summary, steer_version=0)
             if query.intent == "execute":
+                if (
+                    query.requires != "write"
+                    and os.environ.get("DEEPHEART_MUSE_AUTOSOLVE", "").strip().lower() in {"1", "true", "yes", "on"}
+                ):
+                    from .muse import run_muse_solve_fallback
+                    return run_muse_solve_fallback(
+                        root, stores, queue, lease, stopping, discovery_note=summary, leads=leads
+                    )
                 return need_source(queue, lease, query, summary, leads)
             return result(summary, fulfilled=False, sources=checked, candidates=[item["name"] for item in leads],
                           evidence=evidence, errors=errors)

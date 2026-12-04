@@ -54,6 +54,6 @@ namespaces = false
 
 [tool.setuptools.package-data]
 "deepheart.capabilities" = ["skills/*/SKILL.md"]
-"deepheart.capabilities.browser" = ["browser_worker.cjs", "attended_chat.cjs", "csdn_search.cjs", "xiaohongshu_feed.cjs", "liepin_record.ps1", "liepin_preview.ps1", "liepin_project_view.ps1", "attended_extension/*"]
+"deepheart.capabilities.browser" = ["browser_worker.cjs", "attended_chat.cjs", "csdn_search.cjs", "xiaohongshu_feed.cjs", "muse_browser.cjs", "liepin_record.ps1", "liepin_preview.ps1", "liepin_project_view.ps1", "attended_extension/*"]
 "deepheart.entrypoints.web" = ["static/*", "static/assets/*"]
 "deepheart.entrypoints.community" = ["templates/community/*.html", "assets/*"]

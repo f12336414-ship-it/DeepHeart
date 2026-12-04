@@ -228,6 +228,57 @@ it("closes the account form when another task has already supplied the shared au
   }
 });
 
+it("renders the browser_login card with credentials, cookie import, and local window actions", async () => {
+  const task = {
+    task_id: "x-login",
+    payload: { bot_id: "dafeiyu" },
+    status: "paused",
+    pause_version: 2,
+    pause_detail: { kind: "browser_login", url: "https://x.com/", session_name: "x" },
+  };
+  const fetch = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json(task))
+    .mockResolvedValueOnce(Response.json({ ...task, status: "completed", result: { summary: "已刷到最新动态" } }));
+  try {
+    render(<ConnectionAuthorization taskId="x-login" />);
+    expect(await screen.findByText("https://x.com/")).toBeInTheDocument();
+    expect(screen.getByLabelText("账号 / 邮箱 / 用户名")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "粘贴 Cookie" }));
+    fireEvent.change(screen.getByLabelText(/Cookie/), { target: { value: "auth_token=abc; ct0=def" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入 Cookie 并继续" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("已刷到最新动态");
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("shows a friendly completion message instead of expired alert when polling gets 404 after submit", async () => {
+  const task = {
+    task_id: "x-done-404",
+    payload: { bot_id: "dafeiyu" },
+    status: "paused",
+    pause_version: 1,
+    pause_detail: { kind: "browser_login", url: "https://x.com/", session_name: "x-com" },
+  };
+  const fetch = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json(task))
+    .mockResolvedValueOnce(Response.json({ ...task, status: "queued" }))
+    .mockResolvedValueOnce(Response.json({ error: "找不到该任务" }, { status: 404 }));
+  try {
+    render(<ConnectionAuthorization taskId="x-done-404" />);
+    expect(await screen.findByText("https://x.com/")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "粘贴 Cookie" }));
+    fireEvent.change(screen.getByLabelText(/Cookie/), { target: { value: "auth_token=abc; ct0=def" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入 Cookie 并继续" }));
+    await screen.findByText("正在查找服务方的连接方式…");
+    fireEvent.focus(window);
+    expect(await screen.findByRole("status")).toHaveTextContent("登录信息已提交，任务已继续执行并完成。请回到原对话查看结果。");
+    expect(screen.queryByRole("alert")).toBeNull();
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
 describe("Theme state and <meta color-scheme> sync", () => {
   beforeEach(() => {
     localStorage.clear();

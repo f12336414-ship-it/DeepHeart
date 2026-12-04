@@ -30,7 +30,7 @@ from .protocol import (
 )
 from .registry import AcpAgentRegistry
 from .resolver import ResolvedBotExecution, parse_tool_spec, resolve_bot_execution
-from .sdk_client import SdkAcpClient, SdkAcpClientFactory
+from .sdk_client import SdkAcpClient, SdkAcpClientFactory, close_acp_process_pool
 from .store import (
     AcpConfigStore,
     AcpStoredConfig,
@@ -79,6 +79,7 @@ __all__ = [
     "SdkAcpClientFactory",
     "StaticPermissionPolicy",
     "acp_state_root",
+    "close_acp_process_pool",
     "discover_acp_providers",
     "find_discovered_provider",
     "parse_tool_spec",

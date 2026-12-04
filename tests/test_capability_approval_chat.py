@@ -460,3 +460,168 @@ def test_approved_chat_write_sends_once_after_the_distinct_execution_prompt(tmp_
         assert final.status == "failed" and "未核实" in text_of(reply_id("final"))
     else:
         assert final.status == "completed" and "example-receipt-123" in text_of(reply_id("final"))
+
+
+def _pause_for_bot(tmp_path, channels, store, bot_id, *, action_kind="enable_capability", mid="msg", summary=None, **fields):
+    original = store.receive(APP, "owner", mid, f"任务 {mid}", channel="qq")
+    store.pin(original, {"entry_bot": bot_id, "bot": bot_id, "ref": None})
+    store.submitted(original)
+    channels.queue.submit({
+        "kind": "connection", "bot_id": bot_id, "request": f"任务 {mid}",
+        "chat_context": {"inbound": original, "ref": None},
+    }, task_id=original, pool="light")
+    lease = channels.queue.claim(f"worker-{mid}", pool="light")
+    assert lease and lease.task.task_id == original
+    action = {"kind": action_kind, "name": "Example", "source": "https://example.org", "scope": "read", **fields}
+    digest = hashlib.sha256(json.dumps(action, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    paused = channels.queue.pause(lease, {
+        "kind": "approval_required",
+        "action": action,
+        "action_sha256": digest,
+        "summary": summary or f"允许 {bot_id} 执行 {action_kind} 吗？",
+    })
+    message_routing.collect(store, channels)
+    rid = identity("reply", original, f"pause-{paused.pause_version}")
+    mark_delivered(tmp_path, rid)
+    return paused, rid
+
+
+def _setup_two_bots(channels, store, bots=("dafeiyu", "auto-liepin")):
+    from deepheart.bots.registry import BotCard
+
+    registry = channels.stores.registry()
+    for b in bots:
+        try:
+            registry.get(b)
+        except KeyError:
+            registry.register(BotCard(b, b, b, "Answer the user's question."))
+    binding = identity(bots[0], "qq", APP, "owner")
+    store.configure(binding, APP, "owner", list(bots), channel="qq", new_binding=(bots[0], b"test-binding"))
+    return binding
+
+
+def test_bare_confirm_isolates_active_bot_and_ignores_stale_retry_discovery(tmp_path, chat):
+    channels, store = chat
+    _setup_two_bots(channels, store)
+    liepin_install, _ = _pause_for_bot(
+        tmp_path, channels, store, "auto-liepin",
+        action_kind="enable_capability", mid="liepin-install",
+        candidate={"name": "猎聘求职 MCP", "access": "write"},
+    )
+    liepin_write, _ = _pause_for_bot(
+        tmp_path, channels, store, "auto-liepin",
+        action_kind="write_projects", mid="liepin-write",
+    )
+    dafeiyu_retry, _ = _pause_for_bot(
+        tmp_path, channels, store, "dafeiyu",
+        action_kind="retry_discovery", mid="dafeiyu-retry",
+    )
+    dafeiyu_deps, _ = _pause_for_bot(
+        tmp_path, channels, store, "dafeiyu",
+        action_kind="install_deps", mid="dafeiyu-deps",
+        summary="允许在项目 `x-test-poster` 中安装依赖吗？",
+    )
+    # Simulate an intervening system-level multi-pending message (bot=None) after dafeiyu's prompt.
+    sys_msg = store.receive(APP, "owner", "prev-bare", "上一次提示", channel="qq")
+    store.pin(sys_msg, {"question": "系统提示"})
+    store.reply(sys_msg, "有多项待审...", bot=None)
+    mark_delivered(tmp_path, identity("reply", sys_msg, "final"))
+
+    confirm = store.receive(APP, "owner", "bare-confirm", "确认", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, confirm, Event())
+
+    assert channels.status(dafeiyu_deps.task_id).status == "queued"
+    assert channels.status(dafeiyu_retry.task_id).status == "paused"
+    assert channels.status(liepin_install.task_id).status == "paused"
+    assert channels.status(liepin_write.task_id).status == "paused"
+
+
+def test_explicit_bot_prefix_scopes_confirmation_strictly(tmp_path, chat):
+    channels, store = chat
+    _setup_two_bots(channels, store)
+    liepin_install, _ = _pause_for_bot(
+        tmp_path, channels, store, "auto-liepin",
+        action_kind="enable_capability", mid="liepin-install",
+    )
+    liepin_write, _ = _pause_for_bot(
+        tmp_path, channels, store, "auto-liepin",
+        action_kind="write_projects", mid="liepin-write",
+    )
+    dafeiyu_deps, _ = _pause_for_bot(
+        tmp_path, channels, store, "dafeiyu",
+        action_kind="install_deps", mid="dafeiyu-deps",
+    )
+
+    msg_liepin = store.receive(APP, "owner", "at-liepin", "@auto-liepin 确认", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, msg_liepin, Event())
+    with store.db.connect() as db:
+        reply_liepin = db.execute(
+            "SELECT content FROM chat_replies WHERE id=?", (identity("reply", msg_liepin, "final"),)
+        ).fetchone()[0]
+    assert "auto-liepin" in reply_liepin and "dafeiyu" not in reply_liepin
+    assert channels.status(liepin_install.task_id).status == "paused"
+    assert channels.status(liepin_write.task_id).status == "paused"
+
+    msg_dafeiyu = store.receive(APP, "owner", "at-dafeiyu", "@dafeiyu 确认", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, msg_dafeiyu, Event())
+    assert channels.status(dafeiyu_deps.task_id).status == "queued"
+
+    msg_empty = store.receive(APP, "owner", "at-dafeiyu-empty", "@dafeiyu 确认", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, msg_empty, Event())
+    with store.db.connect() as db:
+        reply_empty = db.execute(
+            "SELECT content FROM chat_replies WHERE id=?", (identity("reply", msg_empty, "final"),)
+        ).fetchone()[0]
+    assert "@dafeiyu 当前没有待确认的" in reply_empty
+    assert channels.status(liepin_install.task_id).status == "paused"
+
+
+def test_cross_bot_guard_blocks_unquoted_bare_confirm_but_allows_quoted(tmp_path, chat):
+    channels, store = chat
+    _setup_two_bots(channels, store)
+    liepin_install, liepin_rid = _pause_for_bot(
+        tmp_path, channels, store, "auto-liepin",
+        action_kind="enable_capability", mid="liepin-install",
+    )
+    # Normal reply from dafeiyu makes dafeiyu the latest active visible bot.
+    chat_msg = store.receive(APP, "owner", "chat-dafeiyu", "你好", channel="qq")
+    store.pin(chat_msg, {"entry_bot": "dafeiyu", "bot": "dafeiyu", "ref": None})
+    store.submitted(chat_msg)
+    store.reply(chat_msg, "你好，我是大肥鱼。", bot="dafeiyu")
+    mark_delivered(tmp_path, identity("reply", chat_msg, "final"))
+
+    bare = store.receive(APP, "owner", "bare", "确认", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, bare, Event())
+    with store.db.connect() as db:
+        reply_bare = db.execute(
+            "SELECT content FROM chat_replies WHERE id=?", (identity("reply", bare, "final"),)
+        ).fetchone()[0]
+    assert "@dafeiyu" in reply_bare and "其他助手" in reply_bare
+    assert channels.status(liepin_install.task_id).status == "paused"
+
+    quoted = store.receive(APP, "owner", "quoted", "确认", quoted="receipt-" + liepin_rid, channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, quoted, Event())
+    assert channels.status(liepin_install.task_id).status == "queued"
+
+
+def test_same_bot_write_projects_still_blocks_bare_confirm(tmp_path, chat):
+    channels, store = chat
+    _setup_two_bots(channels, store, bots=("dafeiyu",))
+    write_task, _ = _pause_for_bot(
+        tmp_path, channels, store, "dafeiyu",
+        action_kind="write_projects", mid="write-projects",
+    )
+    deps_task, _ = _pause_for_bot(
+        tmp_path, channels, store, "dafeiyu",
+        action_kind="install_deps", mid="install-deps",
+    )
+
+    bare = store.receive(APP, "owner", "bare", "确认", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, bare, Event())
+    assert channels.status(write_task.task_id).status == "paused"
+    assert channels.status(deps_task.task_id).status == "paused"
+    with store.db.connect() as db:
+        reply = db.execute(
+            "SELECT content FROM chat_replies WHERE id=?", (identity("reply", bare, "final"),)
+        ).fetchone()[0]
+    assert "有多项待审" in reply

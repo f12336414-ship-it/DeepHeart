@@ -7,8 +7,10 @@ decoupled from upstream SDK types and wire changes.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import contextlib
+import os
 import re
 import subprocess
 import sys
@@ -17,6 +19,7 @@ import threading
 import time
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -294,6 +297,16 @@ class _SdkClientBridge(Client):
         permission_handler: AcpPermissionHandler,
         event_handler: AcpEventHandler | None,
     ) -> None:
+        self.prompt_started = False
+        self.reset_turn(permission_handler=permission_handler, event_handler=event_handler)
+
+    def reset_turn(
+        self,
+        *,
+        permission_handler: AcpPermissionHandler,
+        event_handler: AcpEventHandler | None,
+    ) -> None:
+        """Reset per-turn accumulators and swap handlers before reusing a connection."""
         self._permission_handler = permission_handler
         self._event_handler = event_handler
         self._text_parts: list[str] = []
@@ -748,6 +761,18 @@ class SdkAcpClient:
             else AcpAgentRegistry.resolve_executable(self._profile, self._environ)
         )
 
+        if self._should_pool(request):
+            return _ACP_POOL.run_turn(
+                client=self,
+                request=request,
+                executable=executable,
+                resolved_env=resolved_env,
+                secrets=secrets,
+                permission_handler=effective_policy,
+                event_handler=event_handler,
+                cancel_event=cancel_event,
+            )
+
         async def runner() -> AcpTurnResult:
             return await self._run_turn_async(
                 request=request,
@@ -760,6 +785,16 @@ class SdkAcpClient:
             )
 
         return _run_sync_in_thread(runner)
+
+    def _should_pool(self, request: AcpSessionRequest) -> bool:
+        env = os.environ if self._environ is None else self._environ
+        enabled = str(env.get("DEEPHEART_ACP_POOL", "")).strip().lower() in {"1", "true", "yes", "on"}
+        return (
+            enabled
+            and self._stream_opener is None
+            and request.session_id is None
+            and not request.mcp_servers
+        )
 
     async def _run_turn_async(
         self,
@@ -816,21 +851,15 @@ class SdkAcpClient:
         except OSError as exc:
             raise AcpBlockedError(f"Failed to spawn ACP agent {self._profile.agent_id!r}: {exc}") from exc
 
-    async def _execute_session(
+    async def _initialize_connection(
         self,
-        *,
         conn: Any,
-        bridge: _SdkClientBridge,
-        request: AcpSessionRequest,
-        executable: str,
+        *,
+        timeout: float,
         stderr_tail: Callable[[], str],
-        cancel_event: threading.Event | None,
-    ) -> AcpTurnResult:
-        prompt_started = False
-        timeout = request.timeout_seconds if request.timeout_seconds is not None else self._profile.timeout_seconds
-        deadline = time.monotonic() + timeout
+    ) -> Any:
         try:
-            async def handshake_and_open_session() -> tuple[Any, str]:
+            async def handshake() -> Any:
                 init_res = await conn.initialize(
                     protocol_version=PROTOCOL_VERSION,
                     client_capabilities=ClientCapabilities(
@@ -841,7 +870,59 @@ class SdkAcpClient:
                 )
                 if self._profile.auth_method:
                     await conn.authenticate(method_id=self._profile.auth_method)
+                return init_res
 
+            return await asyncio.wait_for(handshake(), timeout=timeout)
+        except AcpError:
+            raise
+        except (RequestError, OSError, EOFError, ValueError, TimeoutError) as exc:
+            tail = stderr_tail()
+            suffix = f" ({tail})" if tail else ""
+            raise AcpBlockedError(f"ACP agent {self._profile.agent_id!r} failed: {exc}{suffix}") from exc
+
+    async def _execute_session(
+        self,
+        *,
+        conn: Any,
+        bridge: _SdkClientBridge,
+        request: AcpSessionRequest,
+        executable: str,
+        stderr_tail: Callable[[], str],
+        cancel_event: threading.Event | None,
+    ) -> AcpTurnResult:
+        timeout = request.timeout_seconds if request.timeout_seconds is not None else self._profile.timeout_seconds
+        deadline = time.monotonic() + timeout
+        init_res = await self._initialize_connection(conn, timeout=timeout, stderr_tail=stderr_tail)
+        return await self._execute_turn_on_connection(
+            conn=conn,
+            init_res=init_res,
+            bridge=bridge,
+            request=request,
+            executable=executable,
+            stderr_tail=stderr_tail,
+            cancel_event=cancel_event,
+            deadline=deadline,
+        )
+
+    async def _execute_turn_on_connection(
+        self,
+        *,
+        conn: Any,
+        init_res: Any,
+        bridge: _SdkClientBridge,
+        request: AcpSessionRequest,
+        executable: str,
+        stderr_tail: Callable[[], str],
+        cancel_event: threading.Event | None,
+        deadline: float | None = None,
+    ) -> AcpTurnResult:
+        prompt_started = False
+        bridge.prompt_started = False
+        timeout = request.timeout_seconds if request.timeout_seconds is not None else self._profile.timeout_seconds
+        if deadline is None:
+            deadline = time.monotonic() + timeout
+        try:
+            async def open_session() -> str:
                 sdk_mcp = [
                     McpServerStdio(
                         name=server.name,
@@ -911,9 +992,10 @@ class SdkAcpClient:
                         if request.reasoning_effort in values:
                             await conn.set_config_option(config_id=option.id, session_id=sid, value=request.reasoning_effort)
                             break
-                return init_res, sid
+                return sid
 
-            init_res, session_id = await asyncio.wait_for(handshake_and_open_session(), timeout=timeout)
+            setup_remaining = max(0.01, deadline - time.monotonic())
+            session_id = await asyncio.wait_for(open_session(), timeout=setup_remaining)
 
             if request.image_jpeg:
                 caps = init_res.agent_capabilities.prompt_capabilities if init_res.agent_capabilities else None
@@ -930,6 +1012,7 @@ class SdkAcpClient:
             if remaining <= 0:
                 raise AcpTurnTimeout("ACP session setup exhausted the turn deadline")
             prompt_started = True
+            bridge.prompt_started = True
             prompt_res = await self._await_prompt_with_cancel(
                 conn=conn,
                 session_id=session_id,
@@ -1027,3 +1110,336 @@ class SdkAcpClientFactory:
 
     def create(self, profile: AcpAgentProfile) -> SdkAcpClient:
         return SdkAcpClient(profile)
+
+
+_POOL_IDLE_TTL_SECONDS = 600.0
+_MAX_IDLE_PER_KEY = 2
+_PoolKey = tuple[str, str, tuple[str, ...], tuple[tuple[str, str], ...], str]
+
+
+@dataclass
+class _PooledAcpEntry:
+    key: _PoolKey
+    pool_dir: tempfile.TemporaryDirectory[str]
+    ctx: Any
+    conn: Any
+    process: Any
+    bridge: _SdkClientBridge
+    stderr_buffer: bytearray
+    stderr_task: asyncio.Task[None]
+    init_res: Any
+    last_used: float
+
+
+class _PersistentAcpPool:
+    """Thread-safe stateless ACP process pool reusing connections via fresh sessions."""
+
+    def __init__(self, *, idle_ttl: float = _POOL_IDLE_TTL_SECONDS, max_idle_per_key: int = _MAX_IDLE_PER_KEY) -> None:
+        self._idle_ttl = idle_ttl
+        self._max_idle_per_key = max_idle_per_key
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._idle: dict[_PoolKey, list[_PooledAcpEntry]] = {}
+        self._in_use: set[int] = set()
+        self._entries_by_id: dict[int, _PooledAcpEntry] = {}
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is not None and self._thread is not None and self._thread.is_alive():
+                return self._loop
+            ready = threading.Event()
+            loop = asyncio.new_event_loop()
+
+            def _loop_runner() -> None:
+                asyncio.set_event_loop(loop)
+                loop.call_soon(ready.set)
+                loop.run_forever()
+
+            thread = threading.Thread(target=_loop_runner, name="deepheart-acp-pool", daemon=True)
+            thread.start()
+            ready.wait()
+            self._loop = loop
+            self._thread = thread
+            return loop
+
+    @staticmethod
+    async def _close_entry(entry: _PooledAcpEntry) -> None:
+        entry.stderr_task.cancel()
+        with contextlib.suppress(BaseException):
+            await asyncio.gather(entry.stderr_task, return_exceptions=True)
+        with contextlib.suppress(BaseException):
+            await asyncio.wait_for(entry.ctx.__aexit__(None, None, None), timeout=2.0)
+        if getattr(entry.process, "returncode", None) is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                entry.process.kill()
+        with contextlib.suppress(OSError):
+            entry.pool_dir.cleanup()
+
+    async def _evict_expired(self) -> None:
+        now = time.monotonic()
+        stale: list[_PooledAcpEntry] = []
+        for key in list(self._idle):
+            kept: list[_PooledAcpEntry] = []
+            for entry in self._idle[key]:
+                if entry.process.returncode is not None or (now - entry.last_used) > self._idle_ttl:
+                    stale.append(entry)
+                else:
+                    kept.append(entry)
+            if kept:
+                self._idle[key] = kept
+            else:
+                del self._idle[key]
+        for entry in stale:
+            self._entries_by_id.pop(id(entry), None)
+            await self._close_entry(entry)
+
+    def _pop_idle(self, key: _PoolKey) -> _PooledAcpEntry | None:
+        entries = self._idle.get(key)
+        while entries:
+            entry = entries.pop()
+            if not entries:
+                self._idle.pop(key, None)
+            if entry.process.returncode is None:
+                self._in_use.add(id(entry))
+                return entry
+            self._entries_by_id.pop(id(entry), None)
+            asyncio.create_task(self._close_entry(entry))
+        return None
+
+    async def _spawn_entry(
+        self,
+        *,
+        key: _PoolKey,
+        client: SdkAcpClient,
+        executable: str,
+        resolved_env: dict[str, str],
+        secrets: tuple[str, ...],
+        permission_handler: AcpPermissionHandler,
+        event_handler: AcpEventHandler | None,
+        timeout: float,
+    ) -> _PooledAcpEntry:
+        pool_dir = tempfile.TemporaryDirectory(prefix="deepheart-acp-pool-")
+        bridge = _SdkClientBridge(permission_handler=permission_handler, event_handler=event_handler)
+        stderr_buffer = bytearray()
+        try:
+            ctx = spawn_agent_process(
+                bridge,
+                executable,
+                *client._profile.command[1:],
+                env=resolved_env,
+                cwd=Path(pool_dir.name).resolve(),
+            )
+            conn, process = await ctx.__aenter__()
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                pool_dir.cleanup()
+            raise AcpBlockedError(f"Failed to spawn ACP agent {client._profile.agent_id!r}: {exc}") from exc
+        except BaseException:
+            with contextlib.suppress(OSError):
+                pool_dir.cleanup()
+            raise
+
+        stderr_task = asyncio.create_task(_drain_stderr(process.stderr, stderr_buffer))
+        try:
+            init_res = await client._initialize_connection(
+                conn,
+                timeout=timeout,
+                stderr_tail=lambda: _redact_tail(stderr_buffer, secrets),
+            )
+        except BaseException:
+            stderr_task.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(stderr_task, return_exceptions=True)
+            with contextlib.suppress(BaseException):
+                await asyncio.wait_for(ctx.__aexit__(None, None, None), timeout=2.0)
+            with contextlib.suppress(OSError):
+                pool_dir.cleanup()
+            raise
+
+        entry = _PooledAcpEntry(
+            key=key,
+            pool_dir=pool_dir,
+            ctx=ctx,
+            conn=conn,
+            process=process,
+            bridge=bridge,
+            stderr_buffer=stderr_buffer,
+            stderr_task=stderr_task,
+            init_res=init_res,
+            last_used=time.monotonic(),
+        )
+        self._entries_by_id[id(entry)] = entry
+        self._in_use.add(id(entry))
+        return entry
+
+    async def _release_entry(self, entry: _PooledAcpEntry, *, reusable: bool) -> None:
+        self._in_use.discard(id(entry))
+        entry.bridge.reset_turn(permission_handler=StaticPermissionPolicy("deny_all"), event_handler=None)
+        entry.stderr_buffer.clear()
+        if reusable and entry.process.returncode is None and id(entry) in self._entries_by_id:
+            bucket = self._idle.setdefault(entry.key, [])
+            if len(bucket) < self._max_idle_per_key:
+                entry.last_used = time.monotonic()
+                bucket.append(entry)
+                return
+        self._entries_by_id.pop(id(entry), None)
+        await self._close_entry(entry)
+
+    async def _execute_with_entry(
+        self,
+        entry: _PooledAcpEntry,
+        *,
+        client: SdkAcpClient,
+        request: AcpSessionRequest,
+        executable: str,
+        secrets: tuple[str, ...],
+        cancel_event: threading.Event | None,
+        deadline: float,
+    ) -> AcpTurnResult:
+        reusable = False
+        try:
+            result = await client._execute_turn_on_connection(
+                conn=entry.conn,
+                init_res=entry.init_res,
+                bridge=entry.bridge,
+                request=request,
+                executable=executable,
+                stderr_tail=lambda: _redact_tail(entry.stderr_buffer, secrets),
+                cancel_event=cancel_event,
+                deadline=deadline,
+            )
+            reusable = (
+                result.stop_reason == "end_turn"
+                and not entry.bridge.overflow_error
+                and entry.process.returncode is None
+                and (cancel_event is None or not cancel_event.is_set())
+            )
+            return result
+        finally:
+            await self._release_entry(entry, reusable=reusable)
+
+    async def _run_turn_coro(
+        self,
+        *,
+        client: SdkAcpClient,
+        request: AcpSessionRequest,
+        executable: str,
+        resolved_env: dict[str, str],
+        secrets: tuple[str, ...],
+        permission_handler: AcpPermissionHandler,
+        event_handler: AcpEventHandler | None,
+        cancel_event: threading.Event | None,
+    ) -> AcpTurnResult:
+        await self._evict_expired()
+        key: _PoolKey = (
+            client._profile.agent_id,
+            executable,
+            tuple(client._profile.command[1:]),
+            tuple(sorted(resolved_env.items())),
+            client._profile.auth_method or "",
+        )
+        timeout = request.timeout_seconds if request.timeout_seconds is not None else client._profile.timeout_seconds
+        deadline = time.monotonic() + timeout
+
+        reused = self._pop_idle(key)
+        if reused is not None:
+            reused.bridge.reset_turn(permission_handler=permission_handler, event_handler=event_handler)
+            reused.stderr_buffer.clear()
+            try:
+                return await self._execute_with_entry(
+                    reused,
+                    client=client,
+                    request=request,
+                    executable=executable,
+                    secrets=secrets,
+                    cancel_event=cancel_event,
+                    deadline=deadline,
+                )
+            except AcpBlockedError as exc:
+                if reused.bridge.prompt_started or "does not accept images" in str(exc):
+                    raise
+
+        fresh = await self._spawn_entry(
+            key=key,
+            client=client,
+            executable=executable,
+            resolved_env=resolved_env,
+            secrets=secrets,
+            permission_handler=permission_handler,
+            event_handler=event_handler,
+            timeout=max(0.01, deadline - time.monotonic()),
+        )
+        return await self._execute_with_entry(
+            fresh,
+            client=client,
+            request=request,
+            executable=executable,
+            secrets=secrets,
+            cancel_event=cancel_event,
+            deadline=deadline,
+        )
+
+    def run_turn(
+        self,
+        *,
+        client: SdkAcpClient,
+        request: AcpSessionRequest,
+        executable: str,
+        resolved_env: dict[str, str],
+        secrets: tuple[str, ...],
+        permission_handler: AcpPermissionHandler,
+        event_handler: AcpEventHandler | None,
+        cancel_event: threading.Event | None,
+    ) -> AcpTurnResult:
+        loop = self._ensure_loop()
+        future = asyncio.run_coroutine_threadsafe(
+            self._run_turn_coro(
+                client=client,
+                request=request,
+                executable=executable,
+                resolved_env=resolved_env,
+                secrets=secrets,
+                permission_handler=permission_handler,
+                event_handler=event_handler,
+                cancel_event=cancel_event,
+            ),
+            loop,
+        )
+        return future.result()
+
+    async def _close_all(self) -> None:
+        entries = list(self._entries_by_id.values())
+        self._idle.clear()
+        self._in_use.clear()
+        self._entries_by_id.clear()
+        for entry in entries:
+            await self._close_entry(entry)
+
+    def close(self) -> None:
+        with self._lock:
+            loop = self._loop
+            thread = self._thread
+            self._loop = None
+            self._thread = None
+        if loop is None:
+            return
+        with contextlib.suppress(Exception):
+            asyncio.run_coroutine_threadsafe(self._close_all(), loop).result(timeout=5.0)
+        with contextlib.suppress(Exception):
+            loop.call_soon_threadsafe(loop.stop)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+        with contextlib.suppress(Exception):
+            loop.close()
+
+
+_ACP_POOL = _PersistentAcpPool()
+
+
+def close_acp_process_pool() -> None:
+    """Close any idle pooled ACP agent subprocesses and stop the pool loop."""
+    _ACP_POOL.close()
+
+
+atexit.register(close_acp_process_pool)

@@ -392,6 +392,29 @@ class Notifications:
         return {"active": sum(row["active"] for row in subscriptions), "linked": bool(linked),
                 "subscriptions": [dict(row) for row in subscriptions], "recent": [dict(row) for row in recent]}
 
+    def enqueue_proactive(self, source_id: str, binding: str, content: str, *, uid: int = 0) -> str:
+        """Queue a proactive notification delivery for an existing channel binding."""
+        clean = content.strip()
+        if not clean:
+            raise ValueError("主动通知内容不能为空。")
+        now = time.time()
+        notice_id = identity("proactive", source_id, binding, uid, now)
+        delivery_id = identity(notice_id, binding)
+        with self.db.write() as con:
+            row = con.execute("SELECT 1 FROM bindings WHERE id=? AND length(sealed)>0", (binding,)).fetchone()
+            if row is None:
+                raise ValueError("找不到有效的渠道绑定，无法推送主动通知。")
+            con.execute(
+                "INSERT OR IGNORE INTO notices(id,sub,uid,created,content,validity) VALUES(?,?,?,?,?,0)",
+                (notice_id, source_id, int(uid), now, clean[:4000]),
+            )
+            con.execute(
+                """INSERT OR IGNORE INTO deliveries(id,notice,binding,state,expires,next_try,lane)
+                   VALUES(?,?,?,'pending',?,0,'notifications')""",
+                (delivery_id, notice_id, binding, now + MAX_WAIT),
+            )
+        return delivery_id
+
     def status(self, bot):
         with self.db.connect() as con:
             subs = con.execute("SELECT id,provider,active,checked,error FROM subscriptions WHERE bot=?", (bot,))

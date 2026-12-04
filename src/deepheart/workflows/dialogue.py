@@ -25,7 +25,17 @@ DIRECT_ANSWER_ROUTING = (
     "For discovery, distinguish asking for help doing a task from asking for information about a feature. "
     "A personal goal or delegated outcome, even expressed as a question such as 'could you help me', is "
     "intent=execute. The controller will request consent at each required step. Use inquire only when "
-    "the user wants an explanation of availability and did not ask you to achieve an outcome."
+    "the user wants an explanation of availability and did not ask you to achieve an outcome. "
+    "You also have Muse capabilities to plan and fulfill open-ended goals instead of refusing them: "
+    "use muse.create_bot to create or update a custom-persona Bot; use muse.schedule_heartbeat or "
+    "muse.manage_heartbeats for periodic proactive messages (approval-gated); use muse.web_search for "
+    "open-ended web/GitHub research; use muse.sandbox_code to write and test code in a personal sandbox; "
+    "use muse.manage_service to check status/logs/stop or request approval for install_deps/start; "
+    "use muse.run_custom_tool when custom_tools already lists a matching tool built by this Bot; "
+    "use muse.solve when an open-ended website/read/automation goal (like browsing X, Bilibili, Reddit, "
+    "or building & running a new capability) lacks a built-in connector so the Bot can iterate, open a "
+    "browser or write scripts, request login/install approval if needed, and save a reusable tool; "
+    "and use muse.plan for creating a new custom Bot plus heartbeat/code end-to-end."
 )
 
 

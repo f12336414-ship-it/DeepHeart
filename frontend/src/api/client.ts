@@ -43,7 +43,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const formTask = new URLSearchParams(window.location.search).get("authorize");
   const formToken = new URLSearchParams(window.location.hash.slice(1)).get("grant");
   const formUrl = formTask && "/api/v1/tasks/" + encodeURIComponent(formTask);
-  const isForm = formUrl && [formUrl, formUrl + "/connection/identify", formUrl + "/connection/authorize"].includes(url);
+  const isForm = formUrl && [
+    formUrl,
+    formUrl + "/connection/identify",
+    formUrl + "/connection/authorize",
+    formUrl + "/browser-login",
+  ].includes(url);
   const response = await fetch(url, {
     ...init,
     headers: {
@@ -204,6 +209,19 @@ export const api = {
   identifyConnection: (taskId: string, pause_version: number, account: string) =>
     requestJson<TaskSummary>(`/api/v1/tasks/${encodeURIComponent(taskId)}/connection/identify`,
       { method: "POST", body: JSON.stringify({ pause_version, account }) }),
+
+  submitBrowserLogin: (
+    taskId: string,
+    body: {
+      pause_version: number;
+      mode: "cookies" | "credentials" | "window";
+      username?: string;
+      password?: string;
+      cookies?: string;
+    },
+  ) =>
+    requestJson<TaskSummary>(`/api/v1/tasks/${encodeURIComponent(taskId)}/browser-login`,
+      { method: "POST", body: JSON.stringify(body) }),
 
   submitCoding: (body: {
     repo: string;

@@ -175,7 +175,7 @@ def create_app(
                 task_id = request.path_params.get("task_id")
                 if task_id:
                     form = request.headers.get("X-DeepHeart-Form") if (
-                        fn in (api_get_task, api_authorize_connection) and request.url.hostname in _LOOPBACK_HOSTS
+                        fn in (api_get_task, api_authorize_connection, api_browser_login) and request.url.hostname in _LOOPBACK_HOSTS
                     ) else None
                     await _run_sync(service.check_web_owner, task_id, _web_owner(request), form)
                 result = await fn(request)
@@ -395,6 +395,37 @@ def create_app(
                                      fields["pause_version"], fields["account"], fields["secret"])
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
+    async def api_browser_login(request: Request) -> JSONResponse:
+        if request.url.hostname not in _LOOPBACK_HOSTS or request.headers.get("content-type", "").split(";")[0] != "application/json":
+            raise PermissionError("请使用本机 DeepHeart 登录页。")
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 32768:
+                raise ValueError("登录请求过大。")
+            raw.extend(chunk)
+        try:
+            fields = json.loads(raw)
+            if (not isinstance(fields, dict)
+                    or not set(fields).issubset({"pause_version", "mode", "username", "password", "cookies"})
+                    or type(fields.get("pause_version")) is not int
+                    or fields.get("mode") not in {"window", "cookies", "credentials"}
+                    or not isinstance(fields.get("username", ""), str) or len(fields.get("username", "")) > 320
+                    or not isinstance(fields.get("password", ""), str) or len(fields.get("password", "")) > 2048
+                    or not isinstance(fields.get("cookies", ""), str) or len(fields.get("cookies", "")) > 16384):
+                raise ValueError
+        except (UnicodeError, ValueError):
+            raise ValueError("登录请求格式无效。") from None
+        result = await _run_sync(
+            service.submit_browser_login,
+            request.path_params["task_id"],
+            fields["pause_version"],
+            mode=fields["mode"],
+            username=fields.get("username", ""),
+            password=fields.get("password", ""),
+            cookies=fields.get("cookies", ""),
+        )
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
     async def api_submit_coding(request: Request) -> JSONResponse:
         body = await _parse_json(request, SubmitCodingRequest)
         return JSONResponse(await _run_sync(service.submit_coding, body), status_code=201)
@@ -603,6 +634,7 @@ def create_app(
         Route("/api/v1/tasks/dispatch", _handle(api_dispatch), methods=["POST"]),
         Route("/api/v1/tasks/{task_id}/connection/authorize", _handle(api_authorize_connection), methods=["POST"]),
         Route("/api/v1/tasks/{task_id}/connection/identify", _handle(api_authorize_connection), methods=["POST"]),
+        Route("/api/v1/tasks/{task_id}/browser-login", _handle(api_browser_login), methods=["POST"]),
         Route("/api/v1/tasks/coding", _handle(api_submit_coding), methods=["POST"]),
         Route("/api/v1/tasks/browser", _handle(api_submit_browser), methods=["POST"]),
         Route("/api/v1/tasks/{task_id}", _handle(api_get_task), methods=["GET"]),

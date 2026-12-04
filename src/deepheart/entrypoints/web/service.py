@@ -1110,6 +1110,31 @@ class WebControlService:
         verified = authorize_connection(self._queue(), self.state_dir, task_id, version, account, secret)
         return self._enrich_task(verified, include_details=False)
 
+    def submit_browser_login(
+        self,
+        task_id: str,
+        pause_version: int,
+        *,
+        mode: str,
+        username: str = "",
+        password: str = "",
+        cookies: str = "",
+    ) -> dict[str, Any]:
+        from deepheart.workflows.muse import submit_browser_login
+        task = self._queue().get(task_id)
+        self._engine.require_readonly_bot(task.payload["bot_id"])
+        resumed = submit_browser_login(
+            self._queue(),
+            self.state_dir,
+            task_id,
+            pause_version,
+            mode=mode,
+            username=username,
+            password=password,
+            cookies=cookies,
+        )
+        return self._enrich_task(resumed, include_details=False)
+
     def submit_readonly(self, req: SubmitReadonlyRequest, *, choose_tool: bool = False, web_dialog=None) -> dict[str, Any]:
         task = self._channels.submit_readonly(
             req.request,

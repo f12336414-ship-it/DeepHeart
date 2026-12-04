@@ -226,6 +226,7 @@ class AcpAssistantAdapter:
         peers: Sequence[dict[str, str]] = (),
         final_only: bool = False,
         model: str | None = None,
+        reasoning_effort: str | None = None,
         cancel_event: Event | None = None,
         event_handler: AcpEventHandler | None = None,
     ) -> AgentDecision:
@@ -271,6 +272,7 @@ class AcpAssistantAdapter:
                         additional_directories=extra_dirs,
                         mcp_servers=mcp_servers,
                         model=model,
+                        reasoning_effort=reasoning_effort,
                         system_context=system_context,
                     ),
                     permission_handler=StaticPermissionPolicy("allow_read"),

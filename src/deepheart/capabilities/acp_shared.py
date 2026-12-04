@@ -40,16 +40,45 @@ def read_rules_text(rules: Path | None) -> str | None:
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Parse a raw or single-fenced JSON object returned by an ACP agent."""
+    """Parse a raw, fenced, or prose-embedded JSON object returned by an ACP agent."""
     candidate = raw_text.strip()
+    if not candidate:
+        raise ValueError("ACP output did not contain a valid JSON object")
     if candidate.startswith("```"):
         lines = candidate.splitlines()
         if len(lines) >= 3 and lines[0].startswith("```") and lines[-1].strip() == "```":
             candidate = "\n".join(lines[1:-1]).strip()
-    parsed = json.loads(candidate)
-    if not isinstance(parsed, dict):
-        raise ValueError("ACP output JSON must be an object")
-    return parsed
+    try:
+        parsed = json.loads(candidate)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    decoder = json.JSONDecoder()
+    best_span = -1
+    best_obj: dict[str, Any] | None = None
+    pos = 0
+    length = len(raw_text)
+    while pos < length:
+        idx = raw_text.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            parsed, end = decoder.raw_decode(raw_text, idx)
+        except json.JSONDecodeError:
+            pos = idx + 1
+            continue
+        if isinstance(parsed, dict):
+            span = end - idx
+            if span > best_span:
+                best_span = span
+                best_obj = parsed
+            pos = max(end, idx + 1)
+        else:
+            pos = idx + 1
+    if best_obj is not None:
+        return best_obj
+    raise ValueError("ACP output did not contain a valid JSON object")
 
 
 @contextmanager

@@ -26,7 +26,7 @@ class Recipient(BaseModel):
 
 
 def specialist_for(call, proposed=None):
-    if call["tool"] == "conversation" or call["tool"].startswith("document."):
+    if call["tool"] == "conversation" or call["tool"].startswith(("document.", "muse.")):
         return None
     if call["tool"] == "capability.discover" and call["arguments"]["intent"] == "inquire":
         return None

@@ -2,7 +2,7 @@
 
 import json
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from deepheart.capabilities import discovery
 from deepheart.capabilities.assistant.acp_adapter import resolve_assistant_acp_adapter
@@ -13,11 +13,28 @@ class Selection(BaseModel):
     index: int | None = Field(default=None, ge=0)
     arguments_json: str = "{}"
 
+    @field_validator("arguments_json", mode="before")
+    @classmethod
+    def _coerce_arguments_json(cls, value):
+        if value is None:
+            return "{}"
+        if isinstance(value, dict):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+
 
 class Evidence(BaseModel):
     index: int | None = Field(default=None, ge=0)
     quote: str = Field(default="", max_length=200)
     finding: str = Field(default="", max_length=110)
+
+    @field_validator("quote", "finding", mode="before")
+    @classmethod
+    def _coerce_text(cls, value, info):
+        if value is None:
+            return ""
+        limit = 200 if info.field_name == "quote" else 110
+        return str(value)[:limit]
 
 
 class ReadAnswer(BaseModel):

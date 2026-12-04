@@ -316,19 +316,6 @@ class Conversations:
                 JOIN chat_endpoints e ON i.binding=e.binding AND e.enabled=1 WHERE i.state='submitted'""")
             ]
 
-    def acknowledge_waiting(self):
-        now = time.time()
-        with self.db.connect() as con:
-            keys = con.execute(
-                """SELECT i.id FROM chat_inbox i JOIN chat_endpoints e ON e.binding=i.binding
-                WHERE e.enabled=1 AND i.state IN ('new','routed','submitted') AND i.created<=? AND i.expires>?
-                AND NOT EXISTS(SELECT 1 FROM chat_replies r WHERE r.inbound=i.id)
-                ORDER BY i.created LIMIT 100""",
-                (now - 5, now),
-            ).fetchall()
-        for row in keys:
-            self.reply(row["id"], "收到，正在处理。", phase="processing")
-
     def reply(self, key, content, bot=None, ref=None, phase="final", *, mail_source=None, web_form=False, file_artifact=None):
         now = time.time()
         rid = identity("reply", key, phase)
@@ -408,6 +395,24 @@ class Conversations:
                      WHERE cut.binding=i.binding AND cut.turn_order>i.rowid))
                 ORDER BY d.ordered DESC,d.order_value DESC,r.rowid DESC
             """, {"key": key, "copy": submitted_copy, "now": time.time()})]
+
+    def latest_visible_bot(self, key: str) -> str | None:
+        """Return the bot that sent the most recent visible delivered reply before ``key``."""
+        now = time.time()
+        with self.db.connect() as con:
+            row = con.execute(
+                """SELECT r.bot FROM chat_inbox cur
+                   JOIN chat_endpoints e ON e.binding=cur.binding AND e.enabled=1
+                   JOIN chat_visible_deliveries v ON v.inbound=cur.id
+                   JOIN delivery_receipts d ON d.id=v.delivery AND d.binding=cur.binding AND d.lane='replies'
+                   JOIN chat_replies r ON r.id=d.notice
+                   WHERE cur.id=? AND cur.expires>? AND d.expires>?
+                     AND r.bot IS NOT NULL
+                     AND r.bot IN (SELECT value FROM json_each(e.bots))
+                   ORDER BY d.ordered DESC, d.order_value DESC, r.rowid DESC LIMIT 1""",
+                (key, now, now),
+            ).fetchone()
+            return row["bot"] if row else None
 
     def authorized(self, key, bot):
         return self.authorized_binding(key, bot) is not None
@@ -501,3 +506,76 @@ class Conversations:
         if not row:
             raise ValueError("当前会话的派单权限或引用已变化。")
         return json.loads(row[0]).get("call")
+
+    def grant_bot(self, binding: str, bot_id: str) -> bool:
+        """Allow an additional bot to serve an already-enabled private endpoint."""
+        with self.db.write() as con:
+            row = con.execute(
+                "SELECT bots FROM chat_endpoints WHERE binding=? AND enabled=1",
+                (binding,),
+            ).fetchone()
+            if row is None:
+                return False
+            bots = json.loads(row["bots"])
+            if bot_id not in bots:
+                bots.append(bot_id)
+                con.execute("UPDATE chat_endpoints SET bots=? WHERE binding=?", (json.dumps(bots), binding))
+            return True
+
+    def grant_bot_for_inbound(self, key: str, bot_id: str) -> tuple[str, str] | None:
+        """Grant ``bot_id`` on the private channel binding that received ``key``."""
+        with self.db.connect() as con:
+            row = con.execute(
+                """SELECT i.binding, b.channel FROM chat_inbox i
+                   JOIN bindings b ON b.id = i.binding
+                   JOIN chat_endpoints e ON e.binding = i.binding
+                   WHERE i.id = ? AND e.enabled = 1 AND length(b.sealed) > 0""",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return None
+        if not self.grant_bot(row["binding"], bot_id):
+            return None
+        return row["binding"], row["channel"]
+
+    def binding_channel(self, binding: str) -> str | None:
+        with self.db.connect() as con:
+            row = con.execute(
+                "SELECT channel FROM bindings WHERE id=? AND length(sealed)>0",
+                (binding,),
+            ).fetchone()
+            return row["channel"] if row is not None else None
+
+    def default_qq_binding(self) -> str | None:
+        """Return the enabled QQ binding for proactive host notifications, if configured."""
+        with self.db.connect() as con:
+            row = con.execute(
+                """SELECT b.id FROM bindings b
+                   JOIN chat_endpoints e ON e.binding = b.id
+                   WHERE b.channel = 'qq' AND e.enabled = 1 AND length(b.sealed) > 0
+                   ORDER BY b.rowid DESC LIMIT 1"""
+            ).fetchone()
+            return row["id"] if row is not None else None
+
+    def latest_bot_confirm(self, key: str, max_age: float = 900.0) -> dict | None:
+        """Return pending multi-bot disambiguation metadata from the immediately prior message, if any."""
+        with self.db.connect() as con:
+            cur = con.execute("SELECT binding, created FROM chat_inbox WHERE id=?", (key,)).fetchone()
+            if not cur:
+                return None
+            prev = con.execute(
+                """SELECT route FROM chat_inbox
+                   WHERE binding=? AND id!=? AND created<=? AND created>=?
+                   ORDER BY created DESC, rowid DESC LIMIT 1""",
+                (cur["binding"], key, cur["created"], cur["created"] - max_age),
+            ).fetchone()
+            if not prev or not prev["route"]:
+                return None
+            try:
+                data = json.loads(prev["route"])
+            except ValueError:
+                return None
+            confirm = data.get("bot_confirm")
+            if isinstance(confirm, dict) and isinstance(confirm.get("candidates"), list) and confirm.get("request"):
+                return confirm
+            return None

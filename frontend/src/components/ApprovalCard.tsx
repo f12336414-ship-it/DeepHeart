@@ -55,12 +55,12 @@ export function ApprovalCard({ task, onUpdated, onError }: ApprovalCardProps) {
     );
   }
 
-  if (kind === "connection_authorization" || kind === "connection_identification") {
+  if (kind === "connection_authorization" || kind === "connection_identification" || kind === "browser_login") {
     return (
       <div className="approval-card">
         <p>{String(detail.summary)}</p>
         <a className="btn btn-primary" href={`?authorize=${encodeURIComponent(task.task_id)}`}
-          target="_blank" rel="noopener noreferrer">打开账号授权</a>
+          target="_blank" rel="noopener noreferrer">{kind === "browser_login" ? "打开登录卡片" : "打开账号授权"}</a>
       </div>
     );
   }

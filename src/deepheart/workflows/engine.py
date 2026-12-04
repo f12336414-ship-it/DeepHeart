@@ -908,6 +908,7 @@ class RelayEngine:
                             peers=peers,
                             final_only=lane != 0,
                             model=acp_model,
+                            reasoning_effort="low" if card.routing_tier == "fast" else None,
                             cancel_event=self._cancel_event,
                         ).model_dump()
                     except (ToolBlockedError, BudgetLimit, ModelUnavailable) as exc:

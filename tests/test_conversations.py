@@ -97,22 +97,18 @@ def test_failed_chat_reports_known_tool_limitation_without_forwarding_diagnostic
     assert reply["content"] == expected
 
 
-def test_processing_reply_only_once_for_slow_request(tmp_path):
+def test_slow_request_emits_only_final_reply_without_processing_ack(tmp_path):
+    assert not hasattr(Conversations, "acknowledge_waiting")
     c, binding, _ = enrolled(tmp_path)
     mid = c.receive("qqapp", "owner", "m1", "内容呢")
     with c.db.write() as conn:
         conn.execute("UPDATE chat_inbox SET created=created-10 WHERE id=?", (mid,))
-    c.acknowledge_waiting()
-    c.acknowledge_waiting()
-    with c.db.connect() as conn:
-        assert conn.execute("SELECT count(*) FROM chat_replies WHERE inbound=?", (mid,)).fetchone()[0] == 1
     c.pin(mid, {"bot": "mail", "ref": None})
     c.reply(mid, "正文", "mail")
     with c.db.connect() as conn:
-        assert [r[0] for r in conn.execute("SELECT state FROM deliveries ORDER BY rowid")] == [
-            "cancelled",
-            "pending",
-        ]
+        replies = [r[0] for r in conn.execute("SELECT content FROM chat_replies WHERE inbound=?", (mid,))]
+        assert replies == ["正文"]
+        assert [r[0] for r in conn.execute("SELECT state FROM deliveries ORDER BY rowid")] == ["pending"]
 
 
 @pytest.mark.parametrize("adjustment", [0, -5], ids=["same-tick", "clock-back"])

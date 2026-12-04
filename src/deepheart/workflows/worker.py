@@ -190,6 +190,7 @@ class CodingWorker:
         self.pool = pool
         self.browser_factory = browser_factory or (lambda: BrowserService.from_environment(self.state_dir))
         self._next_reflection_sweep = 0.0
+        self._next_heartbeat_sweep = 0.0
         self._next_presence = 0.0
 
     def mark_stopped(self) -> None:
@@ -204,6 +205,22 @@ class CodingWorker:
         if self.pool == "light" and time.monotonic() >= self._next_reflection_sweep:
             recover_reflection_submissions(self.state_dir, stores=self._stores)
             self._next_reflection_sweep = time.monotonic() + 5
+        if self.pool == "light" and time.monotonic() >= self._next_heartbeat_sweep:
+            self._next_heartbeat_sweep = time.monotonic() + 15
+            if (self.state_dir / "muse.sqlite").is_file():
+                from deepheart.scheduling.muse_store import MuseStore
+                for hb in MuseStore(self.state_dir).claim_due():
+                    self.queue.submit(
+                        {
+                            "kind": "muse_heartbeat",
+                            "heartbeat_id": hb["id"],
+                            "bot_id": hb["bot_id"],
+                            "request": hb["prompt"],
+                        },
+                        task_id=f"hb-{hb['id']}-{int(time.time() * 1000)}",
+                        pool="light",
+                        priority=2,
+                    )
         lease = self.queue.claim(self.worker_id, pool=self.pool, lease_seconds=_LEASE_SECONDS)
         if lease is None:
             return None
@@ -306,6 +323,14 @@ class CodingWorker:
         if executor == "clarify":
             return self.queue.pause(lease, {"kind": "clarification", "summary": call["arguments"]["question"],
                                            "bot_id": task.payload.get("bot_id", "analyst")})
+        if direct := self._try_direct_conversation_reply(lease, call, executor, control):
+            return direct
+        if task.payload.get("kind") == "muse_heartbeat":
+            from .muse import run_heartbeat_task
+            return run_heartbeat_task(self.state_dir, self._stores, self.queue, lease, cancel)
+        if executor == "muse":
+            from .muse import run_muse
+            return run_muse(self.state_dir, self._stores, self.queue, lease, cancel)
         if task.payload.get("kind") == "connection" and executor == "discovery":
             from .capability_discovery import run_discovery
             return run_discovery(self.state_dir, self._stores, self.queue, lease, cancel)
@@ -371,6 +396,69 @@ class CodingWorker:
                     return self.queue.fail(lease, "Task was cancelled before delivery")
         except (RelayError, EffectConflict, WorkspaceError, OSError) as exc:
             return self.queue.fail(lease, str(exc))
+
+    def _try_direct_conversation_reply(
+        self, lease: TaskLease, call: dict, executor: str, control: Callable[[], TaskControl],
+    ) -> Task | None:
+        task = lease.task
+        direct_reply = call.get("direct_reply")
+        if (
+            executor != "conversation"
+            or task.payload.get("kind") != "assistance"
+            or not isinstance(direct_reply, str)
+            or not direct_reply.strip()
+            or call.get("arguments")
+            or task.payload.get("snapshot_ids")
+            or task.payload.get("document_manifest_id")
+            or task.payload.get("browser_capture")
+            or self.queue.prerequisites(task.task_id)
+        ):
+            return None
+        current_control = control()
+        if current_control.cancel_requested:
+            raise RelayCancelled("Task was cancelled")
+        if current_control.steer_version:
+            return None
+        from deepheart.bots.skills.skill_catalog import SkillCatalog, approved_skill_for
+        from .engine import direct_task_mode
+
+        bot_id = task.payload.get("bot_id", "analyst")
+        try:
+            card = self._stores.registry().get(bot_id)
+        except KeyError:
+            return None
+        if direct_task_mode(card) != "readonly":
+            return None
+        thread = relay_thread(task.task_id)
+        try:
+            if approved_skill_for(SkillCatalog(self.state_dir), self._stores.registry(), thread, card) is not None:
+                return None
+        except PermissionError:
+            return None
+        reply = direct_reply.strip()
+        report = {
+            "task_id": task.task_id,
+            "status": "succeeded",
+            "next_role": None,
+            "trace": [{
+                "number": 1,
+                "role": bot_id,
+                "outcome": "finish",
+                "summary": reply,
+                "artifact_ids": [],
+                "bot_version": card.version,
+                "steer_version": 0,
+            }],
+            "summary": reply,
+            "base_commit": "",
+            "space_id": None,
+            "last_test_returncode": None,
+            "approved_tree": None,
+            "approved_patch_id": None,
+            "steer_version": 0,
+            "tool": "conversation",
+        }
+        return self.queue.finish(lease, report)
 
     def _deliver(self, engine: RelayEngine, lease: TaskLease, report: RelayReport, thread: str) -> Task:
         task = lease.task
@@ -673,8 +761,9 @@ class CodingWorker:
                     context["controller_operations"] = operations
                     context["controller_scope"] = (
                         "General knowledge, reasoning about supplied facts and drafting text can be answered directly. "
-                        "These operations describe access to external services and files. "
-                        "They describe support, not account authorization or proof of execution. "
+                        "These operations describe access to external services, files, and Muse capabilities. "
+                        "Muse supports autonomous custom-persona Bot creation, web/GitHub search, and sandboxed coding/testing; "
+                        "periodic heartbeats, dependency installation, local service startup, and external writes require user approval. "
                         "If the requested operation is absent, say so directly without promising to run it."
                     )
                 if "browser_capture" in payload:

@@ -237,9 +237,11 @@ _FIXTURE_AGENT_SCRIPT = textwrap.dedent(
             else:
                 reply = json.dumps(
                     {
+                        "pid": os.getpid(),
                         "turns": state["turns"],
                         "mode": state["mode"],
                         "model": state["model"],
+                        "effort": state.get("effort"),
                         "token": state["token"],
                         "read_allowed": read_allowed,
                         "edit_allowed": edit_allowed,
@@ -1213,3 +1215,71 @@ def test_acp_oauth_terminal_auth_manager_and_web_api_flow(tmp_path, monkeypatch)
         canceled_res = client.delete(f"/api/v1/acp/auth/sessions/{cancel_sid}")
         assert canceled_res.status_code == 200
         assert canceled_res.json()["state"] == "canceled"
+
+
+def test_acp_process_pool_reuses_stateless_process_and_evicts_on_failure(tmp_path, monkeypatch):
+    from deepheart.capabilities.assistant.acp_adapter import AcpAssistantAdapter
+    from deepheart.bots.registry import BotCard
+    from deepheart.runtime.acp import AcpTurnTimeout, close_acp_process_pool
+    from deepheart.runtime.storage.store import ArtifactStore
+
+    agent_script = _write_fixture_agent(tmp_path)
+    monkeypatch.setenv("DEEPHEART_ACP_POOL", "1")
+    close_acp_process_pool()
+    try:
+        profile = AcpAgentProfile(
+            agent_id="pooled-fixture",
+            name="Pooled Fixture ACP",
+            command=(sys.executable, str(agent_script)),
+            permission_policy="allow_read",
+            timeout_seconds=10.0,
+        )
+        client = SdkAcpClient(profile)
+
+        turn1_dir = tmp_path / "turn1"
+        turn1_dir.mkdir()
+        r1 = client.run_turn(
+            AcpSessionRequest(cwd=turn1_dir, prompt="first [PERMS]"),
+            permission_handler=StaticPermissionPolicy("deny_all"),
+        )
+        p1 = json.loads(r1.text)
+        # Remove turn1's ephemeral cwd before turn2 to confirm the OS process cwd is independent.
+        import shutil
+        shutil.rmtree(turn1_dir)
+
+        turn2_dir = tmp_path / "turn2"
+        turn2_dir.mkdir()
+        r2 = client.run_turn(
+            AcpSessionRequest(cwd=turn2_dir, prompt="second [PERMS]"),
+            permission_handler=StaticPermissionPolicy("allow_all"),
+        )
+        p2 = json.loads(r2.text)
+        assert p1["pid"] == p2["pid"]
+        assert p1["read_allowed"] is False and p1["edit_allowed"] is False
+        assert p2["read_allowed"] is True and p2["edit_allowed"] is True
+        assert "first" not in r2.text
+
+        # A timeout evicts the process from the pool so the subsequent turn spawns a new PID.
+        with pytest.raises(AcpTurnTimeout):
+            client.run_turn(AcpSessionRequest(cwd=turn2_dir, prompt="[SLEEP]", timeout_seconds=0.25))
+
+        turn3_dir = tmp_path / "turn3"
+        turn3_dir.mkdir()
+        r3 = client.run_turn(AcpSessionRequest(cwd=turn3_dir, prompt="third"))
+        p3 = json.loads(r3.text)
+        assert p3["pid"] != p2["pid"]
+
+        # Verify AcpAssistantAdapter.assist forwards reasoning_effort to ACP.
+        adapter = AcpAssistantAdapter(client, state_dir=tmp_path)
+        decision = adapter.assist(
+            card=BotCard(bot_id="analyst", name="Analyst", duty="Answer", system_prompt="Be concise."),
+            task_id="t-effort",
+            prompt="hello",
+            artifact_ids=(),
+            artifacts=ArtifactStore(tmp_path / "artifacts.sqlite"),
+            reasoning_effort="low",
+        )
+        assert decision.kind == "finish"
+        assert json.loads(decision.summary)["effort"] == "low"
+    finally:
+        close_acp_process_pool()

@@ -95,7 +95,7 @@ def run(args, root):
             if item:
                 dispatch(root, store, channels, item[0], stopping)
             else:
-                stopping.wait(1)
+                stopping.wait(0.15)
     finally:
         signal.signal(signal.SIGTERM, previous)
     return 0
