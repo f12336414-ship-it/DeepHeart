@@ -17,7 +17,7 @@ DeepHeart 用独立角色接力完成编码和只读分析任务。编码任务�
 
 ## 控制台自动派单
 
-未指定收件 Bot 的对话先进入带星的默认 Bot，初始为 Analyst。它可以直接回答或转交给已有权限的专用 Bot。缺少助手时，网页、QQ 和微信都会先显示创建申请。确认后才创建助手并在原任务内查询所需的技能或 MCP。安装和对外写入分别确认，私聊里按提示回复本次编号即可。手动选择 Bot 的任务直接交给所选 Bot。
+未指定收件 Bot 的对话先进入带星的默认 Bot，初始为 Analyst。它可以直接回答或转交给已有权限的专用 Bot；当多个自定义业务助手都可能接单且归属不清时，系统会先列出候选助手，直接回复编号（如 `1`）或名称即可继续，不必重复原问题。缺少助手时，网页、QQ 和微信都会先显示创建申请。确认后才创建助手并在原任务内查询所需的技能或 MCP。安装和对外写入分别确认，私聊里按提示回复本次编号即可。在 QQ 同一个绑定窗口下同时存在多个 Bot 时，裸回复「确认 / 拒绝」会自动按最近对话的 Bot 隔离，旧的 `retry_discovery` 不阻塞当前快捷确认，也可显式发送 `@Bot编号 确认` 或引用某条申请消息单独确认。手动选择 Bot 的任务直接交给所选 Bot。
 
 在团队对话里说“看看小红书现在推荐什么，列两个标题和链接”，小红书 Bot 会读取官网推荐页当前可见的卡片，每次最多五条。说“点开一篇推荐笔记，核对详情页的标题和链接”，Bot 会进入详情页核对。若官网要求登录，可在原任务上点击「打开小红书登录窗口」，在运行 worker 的电脑上扫码。若官网限制访问，任务会报告官网提示和已经读到的卡片信息。Linux 图形环境下可用 `DEEPHEART_ATTENDED_DISPLAY` 指定登录窗口使用的显示器。
 
@@ -90,6 +90,26 @@ deepheart --state-dir ~/.local/state/deepheart notify enable-chat --bot BOT_ID -
 
 本机可用 `deepheart --state-dir ~/.local/state/deepheart notify simulate --bot BOT_ID --text '谁发的'` 模拟一条 QQ 私聊。命令输出入站记录 ID，从 QQ 事件解析开始运行，回复会真实发到绑定的 QQ。系统单独记录模拟来源。一个 Bot 有多个绑定时，通过 `--binding` 指定。
 
+## Muse 自主执行与拟人作息运营
+
+当内置连接器尚未覆盖某个平台或站点时，Bot 可通过 Muse 自主工作流在受控沙箱内闭环解决，并沉淀成长期运行的能力：
+
+1. **自定义助手与多步自主求解**：可通过 `muse.create_bot` 创建带独立人设的持久化只读 Bot；任务中进入 `muse.solve` 多步循环，按需组合 `web_search`（公网与 GitHub 检索）、`browser_read`（持久化 Chromium 读取）、`sandbox_code`（项目内生成代码并运行测试自修复）、`run_script`、`install_deps` 与 `register_tool`（将可用脚本或浏览器会话注册为该 Bot 的复用工具 `muse.run_custom_tool`）。
+2. **项目级隔离沙箱与预装浏览器运行时**：
+   - 每个项目目录隔离存放在 `<state-dir>/muse-projects/<project>`（禁止路径穿越与符号链接逃逸）。只要项目内执行 `pip` 或 `python -m pip`，控制器就会自动在项目下初始化独立的 `<project>/.venv`，后续运行 `python` / `pytest` 自动优先使用该项目环境，不污染 DeepHeart 宿主环境。
+   - 在环境中配置好 `DEEPHEART_PLAYWRIGHT_DIR` 与 `DEEPHEART_CHROMIUM_BIN`（另需本机 `node`），沙箱子进程会自动获得三个非敏感运行时路径环境变量：`DEEPHEART_PLAYWRIGHT_DIR`、`DEEPHEART_CHROMIUM_BIN`、`DEEPHEART_BROWSER_PROFILES_DIR`，Bot 的 `.cjs` 脚本无需额外装包即可直接驱动预装的 `playwright-core` 与持久化浏览器会话；其余所有 API Key、Token、密码类及敏感 `DEEPHEART_*` 环境变量仍严格剥离。
+3. **网页登录卡片（`browser_login`）**：无头浏览器遇到登录墙或人机校验时，任务自动暂停并生成带一次性授权令牌的本机链接（`POST /api/v1/tasks/{task_id}/browser-login`），打开网页卡片后支持三种方式完成登录，完成后自动续跑原任务并把 Cookie 持久化到 `<state-dir>/muse-browser-profiles/<session>`：
+   - **账号密码登录**：在卡片中提交账号密码由本机 `muse_browser.cjs` 表单登录；
+   - **粘贴 Cookie**：支持 `name=value; ...` 或 Cookie-Editor JSON 数组；
+   - **本机弹窗登录**：在运行 worker 的电脑拉起可见 Chromium 窗口扫码或手点验证。
+4. **拟人作息自主运营（`mode="autonomous"`）**：
+   - 支持为 Bot 开启拟人作息运营循环（`muse.schedule_heartbeat` / `muse.manage_heartbeats`），不再只是固定整点发聊天提醒：在设定的活跃时段（如 `09:00–23:00`）内按带 ±20% 随机抖动与非整点秒数的间隔自然唤醒，结合 `bot_activity_log` 的跨天历史记忆自主选择调研、时间线浏览、原创发帖、互动、数据复盘或休息；夜间进入静默休眠直到次日清晨窗口。
+   - 代码硬性限制每日发帖上限（默认 `4` 条）、每日互动上限（默认 `8` 次）和最小发帖冷却（默认 `90` 分钟）；遇到登录失效、人机验证、创作者收益/实名/收款绑定等边界自动暂停并推送 QQ 请求人工接手。
+   - QQ 里可直接用类似指令开启：`@Bot编号 开启拟人作息自主运营（mode=autonomous）：活跃时段 9点到23点，每天最多原创发帖 3 条、互动 6 次...`，确认一次即可生效。
+5. **全自主代码锁与出口脱敏门禁（DLP）**：
+   - 无人值守自主轮次自动启用 `autonomous_restricted=True`：锁定 `sandbox_code` 与 `install_deps`，禁止临场写代码或装包，仅允许调用 `python` / `node` 执行项目中已存在的 `.py/.cjs/.mjs/.js` 脚本（直接拦截 `node -e`、`python -c`、`-m` 及其它命令）。
+   - 对脚本路径、命令行参数、工具输出和主动推送 QQ 的文本执行敏感凭据扫描与脱敏（拦截 X Cookie `auth_token`/`ct0`/`twid`/`kdt`、API Key、私钥、密码赋值、敏感宿主路径与 `.env` / `.sqlite` 文件引用），外网抓取结果统一标记为 `untrusted_external_data`，防止网页提示词注入诱导泄密。
+
 ## 快速演示
 
 ```bash
@@ -104,12 +124,18 @@ uv run --locked python demo_relay.py
 
 ```bash
 uv sync --locked
+npm --prefix frontend install && npm --prefix frontend run build
 export DEEPHEART_CODEX_BIN=/path/to/native/codex
 export DEEPHEART_CODEX_MODEL='<provider-model>'
 export DEEPHEART_MODEL_BASE_URL='https://api.openai.com/v1'
 read -rs DEEPHEART_MODEL_API_KEY
 export DEEPHEART_MODEL_API_KEY
+# 可选：为 Muse 沙箱和网页登录卡片提供本机 Node + playwright-core + Chromium
+export DEEPHEART_PLAYWRIGHT_DIR=/path/to/playwright-core
+export DEEPHEART_CHROMIUM_BIN=/path/to/chrome
 ```
+
+如需构建完整 Web 控制台前端，需提前准备 Node.js 20+ 并执行 `npm --prefix frontend run build` 生成 `src/deepheart/entrypoints/web/static/`；纯测试环境可通过 `npx --prefix frontend vitest run` 验证前端组件。若在 WSL2 / 受限网络下运行且需要通过宿主机代理访问外部模型或网站，只在 `~/.config/deepheart/controller.env` 中配置 `HTTP_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY=127.0.0.1,localhost,::1`，不要修改 `~/.config/deepheart/notifications.env` 中的 Redis 与国内消息渠道环境。
 
 可用 `DEEPHEART_CODER_MODEL` 和 `DEEPHEART_REVIEWER_MODEL` 分别选择模型。兼容服务须支持 Responses API。适配器在宿主控制进程持有 API 密钥，并在隔离环境内只开放经过限制的模型接口。
 
@@ -385,7 +411,7 @@ deepheart status chat-check
 
 `RelayEngine`、`CodingWorker` 和本地任务入口接收 `RuntimeStoreProvider`，用于注册表、工件、幂等账本、记忆和队列。`CheckpointProvider` 提供 LangGraph 原生 `BaseCheckpointSaver` 和顶层任务 ID 的分页枚举。注入方可提供 `model_router`、`model_accounting`、`performance`、`skills`、`optimization` 和 `has_optimization`，让提交、执行、复盘与版本选择使用同一份持久化状态。仅提供 `model_charges` 的注入方继续提供费用及未结算数量。只实现原接口的注入方通过控制目录中的 SQLite 使用这些功能。
 
-当前持久化实现为 SQLite。工作区、浏览器会话和隔离子进程的恢复文件由控制机文件系统管理。普通 CLI 已验证可用 LangGraph `InMemorySaver` 启动、续跑和导出，也可从独立于控制目录的 SQLite 根使用模型账本、复盘、优化和技能绑定。
+当前持久化实现为 SQLite。工作区、浏览器会话和隔离子进程的恢复文件由控制机文件系统管理，Muse 自主能力在状态目录下维护 `muse.sqlite`（自主心跳、跨天活动记忆 `bot_activity_log`、托管服务与自定义工具）、`muse-projects/`（按项目隔离的代码沙箱与 `.venv`）及 `muse-browser-profiles/`（持久化站点登录会话）。普通 CLI 已验证可用 LangGraph `InMemorySaver` 启动、续跑和导出，也可从独立于控制目录的 SQLite 根使用模型账本、复盘、优化和技能绑定。
 
 `deepheart bot gc` 默认保留 30 天。到期且任务无法再续跑时，外层保留原终态检查点及逐棒审计，清理更早的检查点和任务所属的临时会话。待审批或可恢复任务继续保留。已审补丁和发布需要的 Git 对象仍可读取。旧会话无法确认归属时留存。SQLite 回收的页供后续写入复用，GC 不执行 `VACUUM`。注入的保存器可用原生 `prune` 保留终态。
 
