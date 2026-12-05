@@ -156,6 +156,89 @@ def _pending_reply(root, store, channels, msg, stopping):
     return None
 
 
+def _explicitly_mentions_bot(request: str, card: dict[str, Any]) -> bool:
+    req_lower = request.lower()
+    bid = str(card.get("id") or "").lower()
+    name = str(card.get("name") or "").lower()
+    short_id = bid.removeprefix("auto-")
+    tokens = [t for t in (bid, short_id, name) if len(t) >= 2]
+    if "xiaohongshu" in bid:
+        tokens.append("小红书")
+    if "liepin" in bid:
+        tokens.append("猎聘")
+    if "zhihu" in bid:
+        tokens.append("知乎")
+    return any(tok in req_lower for tok in tokens)
+
+
+def _eligible_confirm_candidates(
+    cards: list[dict[str, Any]],
+    *,
+    acting: str,
+    notif_bot_ids: set[str],
+    recent_bots: list[str],
+    paused_bots: set[str],
+) -> list[dict[str, str]]:
+    filtered = [
+        c for c in cards
+        if c["id"] not in notif_bot_ids
+        and not ("通知" in c.get("duty", "") and "邮箱" in c.get("duty", ""))
+    ]
+    recent_rank = {bid: idx for idx, bid in enumerate(recent_bots)}
+
+    def _sort_key(card: dict[str, Any]) -> tuple[int, int]:
+        bid = card["id"]
+        if bid == acting:
+            return (3, 0)
+        if bid in recent_rank:
+            return (0, recent_rank[bid])
+        if bid in paused_bots:
+            return (1, 0)
+        return (2, 0)
+
+    ordered = sorted(filtered, key=_sort_key)
+    return [{"id": c["id"], "name": c["name"]} for c in ordered]
+
+
+def _build_bot_confirm(
+    acting: str,
+    request: str,
+    candidates: list[dict[str, str]],
+    *,
+    effective_request: str | None = None,
+) -> dict[str, Any]:
+    eff = (effective_request or request).strip() or request
+    listing = "\n".join(f"{idx}. {c['name']}（@{c['id']}）" for idx, c in enumerate(candidates, 1))
+    short_req = eff.replace("\n", " ")[:60]
+    return {
+        "entry_bot": acting,
+        "question": (
+            f"当前有多个助手，你想让谁来处理「{short_req}」？\n"
+            f"{listing}\n"
+            "直接回复编号（如 1）或助手名称即可继续。"
+        ),
+        "bot_confirm": {"request": eff, "candidates": candidates},
+    }
+
+
+def _match_clarify_candidates(question: str, cards: list[dict[str, Any]]) -> list[dict[str, str]]:
+    q_lower = question.lower()
+    hits: list[tuple[int, dict[str, str]]] = []
+    for card in cards:
+        bid = str(card.get("id") or "")
+        name = str(card.get("name") or "")
+        positions = []
+        for tok in (f"@{bid}".lower(), bid.lower(), name.lower()):
+            if len(tok) >= 2:
+                pos = q_lower.find(tok)
+                if pos >= 0:
+                    positions.append(pos)
+        if positions:
+            hits.append((min(positions), {"id": bid, "name": name}))
+    hits.sort(key=lambda item: item[0])
+    return [item[1] for item in hits]
+
+
 def choose(root, channels, message, history, stopping):
     allowed = json.loads(message["bots"])
     roster = channels.stores.registry().list_all()
@@ -283,11 +366,11 @@ def choose(root, channels, message, history, stopping):
     else:
         if len(cards) > 1:
             system += (" Multiple authorized bots exist in bots. Only route without asking when the target bot is "
-                       "unambiguous (for example, the user explicitly named/referred to a bot, the request clearly "
-                       "belongs to a single specialist's unique duty, or it directly continues the immediately "
-                       "preceding turn's bot). If it is uncertain which bot the user wants, return action='clarify' "
-                       "with a short Chinese question listing the candidate bots with their name and @id "
-                       "(e.g. 「名称」(@id)) and asking which one should handle it.")
+                       "unambiguous (for example, the user explicitly @mentioned or named a bot/platform). "
+                       "When recent dialogue or paused tasks involve multiple bots and the user sends a short or "
+                       "ambiguous follow-up (such as '再给出链接' or '继续') without naming the bot/platform, "
+                       "DO NOT guess — return action='clarify' asking which bot should handle it, listing candidates "
+                       "as 「名称」(@id).")
         system += (" When recent_proactive_messages shows a peer Bot just sent a proactive update and the user replied "
                    "without @mentioning another Bot, hand off to that Bot (set bot to that peer's ID and leave tool, "
                    "arguments, and reply empty). Never select muse.schedule_heartbeat unless the user explicitly asks "
@@ -312,8 +395,21 @@ def choose(root, channels, message, history, stopping):
     def _run_intake_turn(sys_prompt: str, stage: str) -> dict[str, Any]:
         decision = models.structured(Decision, sys_prompt, prompt, stopping, acp, stage=stage)
         if decision.action == "clarify":
-            question = decision.question or "你指的是哪一条消息？"
+            question = decision.question or "你指的是哪一位助手？"
             if explicit or not decision.recipient:
+                matched_candidates = _match_clarify_candidates(question, cards) if not explicit else []
+                if len(matched_candidates) >= 2:
+                    if "直接回复编号" not in question:
+                        listing = "\n".join(
+                            f"{idx}. {c['name']}（@{c['id']}）"
+                            for idx, c in enumerate(matched_candidates, 1)
+                        )
+                        question = f"{question.rstrip()}\n{listing}\n直接回复编号（如 1）或助手名称即可继续。"
+                    return {
+                        "entry_bot": acting,
+                        "question": question,
+                        "bot_confirm": {"request": request, "candidates": matched_candidates},
+                    }
                 return {"entry_bot": acting, "question": question}
             decision.bot, decision.tool, decision.arguments = acting, "clarify", {"question": question}
         if decision.bot not in choices:
@@ -404,7 +500,53 @@ def choose(root, channels, message, history, stopping):
         raise last_validation_err
 
     assert outcome is not None
+    explicit_named = any(_explicitly_mentions_bot(request, c) for c in cards)
+    recent_bots: list[str] = []
+    for turn in reversed(dialogue_turns[-4:]):
+        tbot = str(turn.get("bot") or "")
+        if tbot in choices and tbot not in recent_bots:
+            recent_bots.append(tbot)
+    paused_bots: set[str] = set()
+    active_tasks_fn = getattr(channels.queue, "active_tasks", None)
+    if callable(active_tasks_fn):
+        for qtask in active_tasks_fn():
+            if getattr(qtask, "status", None) != "paused":
+                continue
+            qbot = str((getattr(qtask, "payload", None) or {}).get("bot_id") or "")
+            if qbot in choices:
+                paused_bots.add(qbot)
+
+    eligible_confirm = _eligible_confirm_candidates(
+        cards,
+        acting=acting,
+        notif_bot_ids=notif_bot_ids,
+        recent_bots=recent_bots,
+        paused_bots=paused_bots,
+    )
+    ref = outcome.get("ref")
+    competing_active_bots = (set(recent_bots) | paused_bots) & {c["id"] for c in eligible_confirm}
+    ambiguous_multi_bot = (
+        not explicit
+        and not ref
+        and not message.get("quoted")
+        and not explicit_named
+        and not proactive_msgs
+        and len(eligible_confirm) >= 2
+    )
+
     if not outcome.get("_done"):
+        handoff_bot = outcome.get("bot")
+        if (
+            ambiguous_multi_bot
+            and handoff_bot
+            and handoff_bot != acting
+            and not outcome.get("question")
+            and (
+                len(competing_active_bots) >= 2
+                or (dialogue_turns and handoff_bot != dialogue_turns[-1].get("bot"))
+            )
+        ):
+            return _build_bot_confirm(acting, request, eligible_confirm)
         return outcome
 
     route = outcome["route"]
@@ -421,49 +563,20 @@ def choose(root, channels, message, history, stopping):
                 return {**route, "bot": proposed.bot_id}
             call["recipient"] = proposed.model_dump()
     if (
-        not explicit
-        and not ref
-        and not message.get("quoted")
+        ambiguous_multi_bot
         and decision.bot == acting
-        and call["tool"] in {"muse.solve", "muse.plan", "capability.discover"}
-    ):
-        req_lower = request.lower()
-        explicit_named = any(
-            (len(c["id"]) >= 2 and c["id"].lower() in req_lower)
-            or (len(c["name"]) >= 2 and c["name"].lower() in req_lower)
-            for c in cards
+        and (
+            len(competing_active_bots) >= 2
+            or call["tool"] in {"muse.solve", "muse.plan", "capability.discover"}
         )
-        if not explicit_named:
-            custom_peers = [
-                c for c in cards
-                if c["id"] != acting
-                and not c["id"].startswith("auto-")
-                and not c.get("accounts")
-                and c["id"] not in notif_bot_ids
-                and not ("通知" in c.get("duty", "") and "邮箱" in c.get("duty", ""))
-            ]
-            if custom_peers:
-                acting_card = next(c for c in cards if c["id"] == acting)
-                candidates = [{"id": c["id"], "name": c["name"]} for c in custom_peers] + [
-                    {"id": acting_card["id"], "name": acting_card["name"]}
-                ]
-                listing = "\n".join(f"{idx}. {c['name']}（@{c['id']}）" for idx, c in enumerate(candidates, 1))
-                goal_arg = call.get("arguments", {}).get("goal") if isinstance(call.get("arguments"), dict) else None
-                effective_request = (
-                    goal_arg.strip()
-                    if len(request.strip()) < 10 and isinstance(goal_arg, str) and len(goal_arg.strip()) > len(request.strip())
-                    else request
-                )
-                short_req = effective_request.strip().replace("\n", " ")[:60]
-                return {
-                    "entry_bot": acting,
-                    "question": (
-                        f"当前有多个助手，你想让谁来处理「{short_req}」？\n"
-                        f"{listing}\n"
-                        "直接回复编号（如 1）或助手名称即可继续。"
-                    ),
-                    "bot_confirm": {"request": effective_request, "candidates": candidates},
-                }
+    ):
+        goal_arg = call.get("arguments", {}).get("goal") if isinstance(call.get("arguments"), dict) else None
+        effective_request = (
+            goal_arg.strip()
+            if len(request.strip()) < 10 and isinstance(goal_arg, str) and len(goal_arg.strip()) > len(request.strip())
+            else request
+        )
+        return _build_bot_confirm(acting, request, eligible_confirm, effective_request=effective_request)
     if (
         decision.bot == acting
         and call["tool"] == "conversation"
@@ -593,14 +706,18 @@ def _resolve_bot_confirm_choice(text: str, candidates: list[dict[str, str]]) -> 
         if 1 <= idx <= len(candidates):
             return candidates[idx - 1]["id"]
         return None
-    stripped = re.sub(r"^(?:选|用|让|交给|给|派给)\s*", "", cleaned)
-    stripped = re.sub(r"(?:处理|来做|试试|吧|啊)$", "", stripped).strip()
+    stripped = re.sub(r"^(?:我再问|我在问|我再找|再问|我问|问|找|选|用|让|交给|给|派给)\s*", "", cleaned)
+    stripped = re.sub(r"(?:处理|来做|试试|吧|啊|呢)+$", "", stripped).strip()
     target = stripped.lstrip("@").lower()
     if not target:
         return None
     matched = [
         c["id"] for c in candidates
-        if target == str(c.get("id", "")).lower() or target == str(c.get("name", "")).lower()
+        if target in {
+            str(c.get("id", "")).lower(),
+            str(c.get("id", "")).lower().removeprefix("auto-"),
+            str(c.get("name", "")).lower(),
+        }
     ]
     return matched[0] if len(matched) == 1 else None
 
@@ -691,7 +808,7 @@ def dispatch(root, store, channels, key, stopping):
     else:
         confirmed_bot = None
         pending_bot = None
-        if not command and msg["text"].strip() and not msg["text"].lstrip().startswith("/"):
+        if not command and msg["text"].strip() and not msg["text"].lstrip().startswith(("@", "/")):
             pending_bot = store.latest_bot_confirm(key)
             if pending_bot:
                 confirmed_bot = _resolve_bot_confirm_choice(msg["text"], pending_bot["candidates"])
@@ -747,6 +864,35 @@ def dispatch(root, store, channels, key, stopping):
     if not store.authorized(key, route["bot"]):
         store.reply(key, "当前账号已无权派给该 Bot。")
         return
+    eff_req = re.sub(
+        r"^@[A-Za-z0-9_][A-Za-z0-9_-]{0,63}\s*",
+        "",
+        (route.get("confirmed_request") or msg["text"]).strip(),
+    ).strip()
+    if len(eff_req) <= 32 and re.search(r"(?:链接|授权页|登录页|登录卡片)", eff_req):
+        pending_form = store.pending_web_form_for_bot(key, route["bot"])
+        if pending_form:
+            try:
+                paused_task = channels.status(pending_form["task_id"])
+            except KeyError:
+                paused_task = None
+            if (
+                paused_task is not None
+                and paused_task.status == "paused"
+                and (paused_task.pause_detail or {}).get("kind")
+                in {"browser_login", "connection_authorization", "connection_identification"}
+                and store.can_open_form(paused_task.task_id, pending_form["token"], paused_task.pause_version)
+            ):
+                store.reply(
+                    key,
+                    (
+                        "这是当前待登录任务的授权链接：\n"
+                        f"http://127.0.0.1:8765/?authorize={paused_task.task_id}#grant={pending_form['token']}\n"
+                        "（提示：CSDN/小红书等扫码站点请直接点「打开本机浏览器登录窗口」完成登录）"
+                    ),
+                    route["bot"],
+                )
+                return
     try:
         submitted_text = route.get("confirmed_request") or (
             msg["text"].lstrip().split(maxsplit=1)[1] if route.get("direct") else msg["text"]

@@ -636,6 +636,34 @@ class Conversations:
                 return confirm
             return None
 
+    def pending_web_form_for_bot(self, key: str, bot_id: str) -> dict | None:
+        """Return the latest active authorization form token sent by ``bot_id`` in the same chat."""
+        now = time.time()
+        with self.db.connect() as con:
+            row = con.execute(
+                """SELECT i.id AS task_id, f.token AS token, r.content AS content
+                   FROM chat_inbox cur
+                   JOIN chat_endpoints e ON e.binding = cur.binding AND e.enabled = 1
+                   JOIN chat_inbox i ON i.binding = cur.binding
+                   JOIN chat_replies r ON r.inbound = i.id
+                   JOIN chat_web_forms f ON f.reply = r.id
+                   WHERE cur.id = ?
+                     AND r.bot = ?
+                     AND i.state = 'submitted'
+                     AND i.expires > ?
+                     AND r.bot IN (SELECT value FROM json_each(e.bots))
+                   ORDER BY r.rowid DESC
+                   LIMIT 1""",
+                (key, bot_id, now),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "task_id": str(row["task_id"]),
+            "token": str(row["token"]),
+            "content": str(row["content"] or ""),
+        }
+
     def recent_proactive_messages(self, key: str, *, within_seconds: float = 7200.0, limit: int = 3) -> list[dict]:
         """Return recent proactive heartbeat deliveries shown in the same chat before ``key``."""
         with self.db.connect() as con:
@@ -643,17 +671,37 @@ class Conversations:
             if not cur:
                 return []
             min_ts = float(cur["created"]) - max(60.0, float(within_seconds))
-            rows = con.execute(
-                """SELECT n.sub AS sub, coalesce(d.accepted_at, n.created) AS sent_at
+            latest_reply_row = con.execute(
+                """SELECT MAX(coalesce(d.accepted_at, i.created)) AS latest_reply_at
                    FROM deliveries d
-                   JOIN notices n ON n.id = d.notice
-                   WHERE d.binding = ? AND d.lane = 'notifications' AND d.state = 'accepted'
-                     AND n.sub LIKE 'heartbeat:%'
-                     AND coalesce(d.accepted_at, n.created) <= ?
-                     AND coalesce(d.accepted_at, n.created) >= ?
-                   ORDER BY coalesce(d.accepted_at, n.created) DESC, d.rowid DESC
-                   LIMIT ?""",
-                (cur["binding"], float(cur["created"]), min_ts, max(1, int(limit))),
+                   JOIN chat_replies r ON r.id = d.notice
+                   JOIN chat_inbox i ON i.id = r.inbound
+                   WHERE d.binding = ? AND d.lane = 'replies' AND d.state = 'accepted'
+                     AND coalesce(d.accepted_at, i.created) <= ?""",
+                (cur["binding"], float(cur["created"])),
+            ).fetchone()
+            latest_reply_at = (
+                float(latest_reply_row["latest_reply_at"])
+                if latest_reply_row is not None and latest_reply_row["latest_reply_at"] is not None
+                else None
+            )
+            params: list = [cur["binding"], float(cur["created"]), min_ts]
+            after_reply_clause = ""
+            if latest_reply_at is not None:
+                after_reply_clause = " AND coalesce(d.accepted_at, n.created) > ?"
+                params.append(latest_reply_at)
+            params.append(max(1, int(limit)))
+            rows = con.execute(
+                f"""SELECT n.sub AS sub, coalesce(d.accepted_at, n.created) AS sent_at
+                    FROM deliveries d
+                    JOIN notices n ON n.id = d.notice
+                    WHERE d.binding = ? AND d.lane = 'notifications' AND d.state = 'accepted'
+                      AND n.sub LIKE 'heartbeat:%'
+                      AND coalesce(d.accepted_at, n.created) <= ?
+                      AND coalesce(d.accepted_at, n.created) >= ?{after_reply_clause}
+                    ORDER BY coalesce(d.accepted_at, n.created) DESC, d.rowid DESC
+                    LIMIT ?""",
+                params,
             ).fetchall()
         if not rows or not (self.root / "muse.sqlite").is_file():
             return []
