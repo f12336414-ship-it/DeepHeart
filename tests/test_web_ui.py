@@ -954,3 +954,51 @@ def test_office_playbook_get_update_and_rollback(tmp_path):
     with TestClient(app, base_url="http://example.com", client=("127.0.0.1", 5000)) as non_local:
         assert non_local.get("/api/v1/office/bots/analyst/playbook").status_code == 403
         assert non_local.put("/api/v1/office/bots/analyst/playbook", json={"content": "hack"}).status_code == 403
+
+
+def test_create_bot_minimal_payload_auto_generates_id_and_prompt(tmp_path):
+    state = tmp_path / "state"
+    app = create_app(state)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 5000)) as client:
+        cn_res = client.post(
+            "/api/v1/bots",
+            json={
+                "name": "邮箱秘书",
+                "duty": "监听重要新邮件并总结汇报",
+            },
+        )
+        assert cn_res.status_code == 201, cn_res.text
+        cn_bot = cn_res.json()
+        assert cn_bot["bot_id"].startswith("bot-")
+        assert "邮箱秘书" in cn_bot["system_prompt"]
+        assert "监听重要新邮件并总结汇报" in cn_bot["system_prompt"]
+
+        en_res = client.post(
+            "/api/v1/bots",
+            json={
+                "name": "Growth Bot",
+                "duty": "Track X metrics",
+            },
+        )
+        assert en_res.status_code == 201, en_res.text
+        assert en_res.json()["bot_id"] == "growth-bot"
+
+        en_dup = client.post(
+            "/api/v1/bots",
+            json={
+                "name": "Growth Bot",
+                "duty": "Track more metrics",
+            },
+        )
+        assert en_dup.status_code == 201, en_dup.text
+        assert en_dup.json()["bot_id"] == "growth-bot-2"
+
+        blank_res = client.post(
+            "/api/v1/bots",
+            json={
+                "name": "   ",
+                "duty": "valid duty",
+            },
+        )
+        assert blank_res.status_code == 400
+

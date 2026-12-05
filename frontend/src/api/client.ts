@@ -228,10 +228,10 @@ export const api = {
   listBots: () => requestJson<BotSummary[]>("/api/v1/bots"),
   getBot: (botId: string) => requestJson<BotDetail>(`/api/v1/bots/${encodeURIComponent(botId)}`),
   createBot: (body: {
-    bot_id: string;
+    bot_id?: string | null;
     name: string;
     duty: string;
-    system_prompt: string;
+    system_prompt?: string | null;
     tools?: string[];
     permissions?: string[];
     model_tier?: ModelTier | null;

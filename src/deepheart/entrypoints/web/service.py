@@ -1752,13 +1752,50 @@ class WebControlService:
             "skills": skills,
         }
 
+    @staticmethod
+    def _generate_bot_id(name: str, existing_ids: set[str]) -> str:
+        slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+        if slug and re.search(r"[a-z0-9]", slug):
+            base = slug[:48].rstrip("-") or "bot"
+            if base not in existing_ids:
+                return base
+            for index in range(2, 100):
+                candidate = f"{base}-{index}"
+                if candidate not in existing_ids:
+                    return candidate
+            return f"{base[:48].rstrip('-')}-{uuid4().hex[:6]}"
+        while True:
+            candidate = f"bot-{uuid4().hex[:8]}"
+            if candidate not in existing_ids:
+                return candidate
+
+    @staticmethod
+    def _default_system_prompt(name: str, duty: str) -> str:
+        return (
+            f"你是「{name}」，核心职责：{duty}。\n"
+            "请围绕职责主动、准确、简洁地完成任务；遇到高风险或外部发声操作前按系统策略确认，"
+            "完成后清晰汇报关键结论与下一步建议。"
+        )
+
     def create_bot(self, req: CreateBotRequest) -> dict[str, Any]:
+        clean_name = req.name.strip()
+        clean_duty = req.duty.strip()
+        if not clean_name or not clean_duty:
+            raise ValueError("请填写 Bot 名称和职责描述。")
         registry = self._registry()
+        raw_bot_id = (req.bot_id or "").strip()
+        if raw_bot_id:
+            final_bot_id = raw_bot_id
+        else:
+            existing_ids = {card.bot_id for card in registry.list_all()}
+            final_bot_id = self._generate_bot_id(clean_name, existing_ids)
+        raw_prompt = (req.system_prompt or "").strip()
+        final_prompt = raw_prompt or self._default_system_prompt(clean_name, clean_duty)
         card = BotCard(
-            bot_id=req.bot_id,
-            name=req.name,
-            duty=req.duty,
-            system_prompt=req.system_prompt,
+            bot_id=final_bot_id,
+            name=clean_name,
+            duty=clean_duty,
+            system_prompt=final_prompt,
             tools=tuple(req.tools),
             permissions=frozenset(req.permissions),
             model_tier=req.model_tier,

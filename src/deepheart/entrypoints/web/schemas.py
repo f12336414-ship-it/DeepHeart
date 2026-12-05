@@ -37,10 +37,10 @@ class UiProfilePatch(_StrictModel):
 
 
 class CreateBotRequest(_StrictModel):
-    bot_id: str = Field(min_length=1, max_length=64)
+    bot_id: str | None = Field(default=None, max_length=64)
     name: str = Field(min_length=1, max_length=120)
     duty: str = Field(min_length=1, max_length=500)
-    system_prompt: str = Field(min_length=1, max_length=20_000)
+    system_prompt: str | None = Field(default=None, max_length=20_000)
     tools: list[str] = Field(default_factory=list)
     permissions: list[str] = Field(default_factory=list)
     model_tier: Literal["fast", "workhorse", "reasoning", "vision"] | None = None
