@@ -1,11 +1,12 @@
 """Select a declared controller operation using the recipient Bot's model."""
 
 import json
-from typing import Literal
+import re
+from typing import Any, Literal
 from datetime import date
 from dataclasses import dataclass
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from deepheart.capabilities.assistant.acp_adapter import resolve_assistant_acp_adapter
 from deepheart.capabilities.connections import installed_connectors
@@ -87,6 +88,96 @@ def available_tools(adapters, *, office=False, allow_question=False, mail_refere
 
 def catalog(adapters, **scope):
     return {name: spec.for_model() for name, spec in available_tools(adapters, **scope).items()}
+
+
+def coerce_router_tool_call(
+    tool: str,
+    arguments: Any,
+    request: str,
+    *,
+    custom_tools: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+) -> tuple[str, dict[str, Any]]:
+    """Normalize benign LLM argument/shape quirks before strict validate_call."""
+    clean_tool = str(tool or "").strip()
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+        except ValueError:
+            parsed = {}
+        raw_args: dict[str, Any] = parsed if isinstance(parsed, dict) else {}
+    elif isinstance(arguments, dict):
+        raw_args = dict(arguments)
+    else:
+        raw_args = {}
+
+    custom_names = {str(t.get("name") or "").strip() for t in custom_tools if isinstance(t, dict)}
+    if clean_tool and clean_tool in custom_names:
+        extra = raw_args.get("extra_args")
+        clean_extra = [str(x) for x in extra[:12]] if isinstance(extra, list) else []
+        out_custom: dict[str, Any] = {"name": clean_tool}
+        if clean_extra:
+            out_custom["extra_args"] = clean_extra
+        return "muse.run_custom_tool", out_custom
+
+    if clean_tool == "conversation":
+        return "conversation", {}
+
+    clean_req = str(request or "").strip()
+    if clean_tool in {"muse.solve", "muse.plan"}:
+        goal_val = raw_args.get("goal")
+        if not isinstance(goal_val, str) or not goal_val.strip():
+            for alias in ("task", "request", "prompt", "instruction", "query", "summary"):
+                cand = raw_args.get(alias)
+                if isinstance(cand, str) and cand.strip():
+                    goal_val = cand
+                    break
+        goal_text = str(goal_val or clean_req).strip()[:2000]
+        if clean_tool == "muse.solve":
+            out_solve: dict[str, Any] = {"goal": goal_text} if goal_text else {}
+            if "max_steps" in raw_args and raw_args["max_steps"] is not None:
+                try:
+                    out_solve["max_steps"] = max(1, min(8, int(raw_args["max_steps"])))
+                except (TypeError, ValueError):
+                    pass
+            return clean_tool, out_solve
+        out_plan: dict[str, Any] = {"goal": goal_text} if goal_text else {}
+        rq = raw_args.get("research_query")
+        if isinstance(rq, str) and rq.strip():
+            out_plan["research_query"] = rq.strip()[:256]
+        return clean_tool, out_plan
+
+    if clean_tool == "muse.web_search":
+        q_val = raw_args.get("query")
+        if not isinstance(q_val, str) or not q_val.strip():
+            for alias in ("q", "keyword", "keywords", "topic"):
+                cand = raw_args.get(alias)
+                if isinstance(cand, str) and cand.strip():
+                    q_val = cand
+                    break
+        q_text = str(q_val or clean_req).strip()[:256]
+        out_search: dict[str, Any] = {"query": q_text} if q_text else {}
+        if "limit" in raw_args and raw_args["limit"] is not None:
+            try:
+                out_search["limit"] = max(1, min(8, int(raw_args["limit"])))
+            except (TypeError, ValueError):
+                pass
+        return clean_tool, out_search
+
+    if clean_tool == "capability.discover":
+        raw_svc = str(raw_args.get("service") or "").strip().lower()
+        slug = re.sub(r"[^a-z0-9-]+", "-", raw_svc).strip("-")[:48]
+        if slug:
+            op_text = str(raw_args.get("operation") or clean_req).strip()[:120]
+            intent = raw_args.get("intent")
+            requires = raw_args.get("requires")
+            return clean_tool, {
+                "service": slug,
+                "operation": op_text or slug,
+                "intent": intent if intent in {"inquire", "execute"} else "execute",
+                "requires": requires if requires in {"guidance", "read", "write"} else "read",
+            }
+
+    return clean_tool, raw_args
 
 
 def validate_call(call, adapters, request, *, referenced=False, allow_question=False, office=False):
@@ -245,7 +336,18 @@ def select_tool(state_dir, stores, task, cancel, model_factory=None):
         return validated
     if call.tool == "muse.schedule_heartbeat" and not is_explicit_schedule_request(payload["request"]):
         call = DispatchCall(tool="conversation", arguments_json="{}", reply=call.reply) if isinstance(call, DispatchCall) else ToolCall(tool="conversation", arguments_json="{}", reply=call.reply)
-    validated = validate_call(call, adapters, request_scope, referenced=bool(ref), allow_question=dispatch, office=office)
+    coerced_tool, coerced_args = coerce_router_tool_call(
+        call.tool,
+        call.arguments_json,
+        payload["request"],
+        custom_tools=custom_tools,
+    )
+    coerced_call = (
+        DispatchCall(tool=coerced_tool, arguments_json=json.dumps(coerced_args, ensure_ascii=False), reply=call.reply, recipient=call.recipient)
+        if isinstance(call, DispatchCall)
+        else ToolCall(tool=coerced_tool, arguments_json=json.dumps(coerced_args, ensure_ascii=False), reply=call.reply)
+    )
+    validated = validate_call(coerced_call, adapters, request_scope, referenced=bool(ref), allow_question=dispatch, office=office)
     if isinstance(call, DispatchCall):
         target = specialist_for(validated, call.recipient)
         if target and target.bot_id != bot_id:

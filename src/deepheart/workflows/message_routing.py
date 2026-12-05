@@ -3,9 +3,9 @@
 import json
 import re
 from datetime import date
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from deepheart.runtime.acp import AcpError, AcpTurnTimeout
 from deepheart.bots.profiles import UiProfileStore
 
@@ -13,7 +13,7 @@ from deepheart.capabilities.assistant.acp_adapter import resolve_assistant_acp_a
 from deepheart.capabilities.connections import installed_connectors
 from deepheart.capabilities.documents.office_files import CHAT_FILE_CHANNELS
 from .connections import UNAVAILABLE_REASON
-from .connector_selection import ReferencedMailQuery, ToolCall, catalog, validate_call
+from .connector_selection import ReferencedMailQuery, ToolCall, catalog, coerce_router_tool_call, validate_call
 from deepheart.scheduling.notification_access import NotificationAccess
 from .dialogue import DIRECT_ANSWER_ROUTING, is_explicit_schedule_request, notification_bots, routing_role, user_request_scope
 from .specialists import Recipient, private_recipient, specialist_for
@@ -26,16 +26,88 @@ from deepheart.scheduling.scheduler import CHAT_APPROVAL_VERBS, TaskConflict
 from deepheart.scheduling.notifications import identity
 
 
+_SECURITY_ROUTING_ERRORS = (
+    "入口模型选择了未授权的 Bot。",
+    "这条引用不属于选中的业务 Bot。",
+    "请使用这条消息引用的邮件。",
+)
+
+
 class Decision(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     bot: str
     context_index: int | None = Field(default=None, ge=0)
     action: Literal["dispatch", "clarify"] = "dispatch"
     question: str = Field(default="", max_length=300)
     tool: str = ""
     arguments: dict = Field(default_factory=dict)
-    reply: str = Field(default="", max_length=2000)
+    reply: str = Field(default="", max_length=8000)
     recipient: Recipient | None = None
+
+    @field_validator("bot", mode="before")
+    @classmethod
+    def _clean_bot(cls, value: Any) -> str:
+        text = str("" if value is None else value).strip()
+        return text[1:].strip() if text.startswith("@") else text
+
+    @field_validator("tool", mode="before")
+    @classmethod
+    def _clean_tool(cls, value: Any) -> str:
+        return str("" if value is None else value).strip()
+
+    @field_validator("action", mode="before")
+    @classmethod
+    def _clean_action(cls, value: Any) -> str:
+        text = str("" if value is None else value).strip().lower()
+        return "clarify" if text == "clarify" else "dispatch"
+
+    @field_validator("context_index", mode="before")
+    @classmethod
+    def _clean_context_index(cls, value: Any) -> int | None:
+        if value is None or value == "" or str(value).strip().lower() == "null":
+            return None
+        try:
+            idx = int(value)
+        except (TypeError, ValueError):
+            return None
+        return idx if idx >= 0 else None
+
+    @field_validator("question", mode="before")
+    @classmethod
+    def _clean_question(cls, value: Any) -> str:
+        return str("" if value is None else value).strip()[:300]
+
+    @field_validator("reply", mode="before")
+    @classmethod
+    def _clean_reply(cls, value: Any) -> str:
+        return str("" if value is None else value).strip()[:8000]
+
+    @field_validator("arguments", mode="before")
+    @classmethod
+    def _clean_arguments(cls, value: Any) -> dict:
+        if isinstance(value, dict):
+            return value
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                return {}
+            return parsed if isinstance(parsed, dict) else {}
+        return {}
+
+    @field_validator("recipient", mode="before")
+    @classmethod
+    def _clean_recipient(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return None
+        bid = str(value.get("bot_id") or "").strip()
+        if bid.startswith("@"):
+            bid = bid[1:].strip()
+        if not bid:
+            return None
+        cleaned = dict(value)
+        cleaned["bot_id"] = bid
+        return cleaned
 
 
 class PendingReply(BaseModel):
@@ -235,49 +307,110 @@ def choose(root, channels, message, history, stopping):
                    "The controller retrieves the authorized materials for the selected tool.")
     acp = resolve_assistant_acp_adapter(root, acting)
     models = ControllerModels.for_message(root, channels.stores, message, acting)
-    decision = models.structured(Decision, system, prompt, stopping, acp, stage="private-intake")
-    if decision.action == "clarify":
-        question = decision.question or "你指的是哪一条消息？"
-        if explicit or not decision.recipient:
-            return {"entry_bot": acting, "question": question}
-        decision.bot, decision.tool, decision.arguments = acting, "clarify", {"question": question}
-    if decision.bot not in choices:
-        if not explicit and decision.recipient and decision.bot == decision.recipient.bot_id and decision.tool:
-            decision.bot = acting
-        else:
-            raise ValueError("入口模型选择了未授权的 Bot。")
-    ref = None
-    use_reference = decision.tool != "notifications.status" and (
-        decision.bot != acting or (
-            decision.tool not in {"conversation", "capability.discover", "document.read_materials", "document.create_file"}
-            and not decision.tool.startswith("muse.")
-        )
-    )
-    if use_reference and decision.context_index is not None:
-        if decision.context_index >= len(history) or history[decision.context_index]["bot"] != decision.bot:
-            raise ValueError("这条引用不属于选中的业务 Bot。")
-        ref = history[decision.context_index]["ref"]
-    elif use_reference and len(history) == 1 and history[0].get("exact") and decision.bot == history[0]["bot"]:
-        ref = history[0]["ref"]
-    route = {"entry_bot": acting, "bot": decision.bot, "ref": ref}
-    if explicit:
-        route["direct"] = True
-    if decision.bot != acting:
-        return route
     scope = user_request_scope((turn for turn in message.get("dialogue", []) if turn["bot"] in choices), request)
-    if decision.tool == "muse.schedule_heartbeat" and not is_explicit_schedule_request(request):
-        if not explicit and proactive_msgs and proactive_msgs[0]["bot"] in choices and proactive_msgs[0]["bot"] != acting:
-            return {"entry_bot": acting, "bot": proactive_msgs[0]["bot"], "ref": None}
-        decision.tool = "conversation"
-        decision.arguments = {}
-    call = validate_call(
-        ToolCall(tool=decision.tool, arguments_json=json.dumps(decision.arguments)),
-        adapters,
-        scope,
-        referenced=bool(ref),
-        allow_question=decision.tool == "clarify",
-        office=office,
-    )
+
+    def _run_intake_turn(sys_prompt: str, stage: str) -> dict[str, Any]:
+        decision = models.structured(Decision, sys_prompt, prompt, stopping, acp, stage=stage)
+        if decision.action == "clarify":
+            question = decision.question or "你指的是哪一条消息？"
+            if explicit or not decision.recipient:
+                return {"entry_bot": acting, "question": question}
+            decision.bot, decision.tool, decision.arguments = acting, "clarify", {"question": question}
+        if decision.bot not in choices:
+            if not explicit and decision.recipient and decision.bot == decision.recipient.bot_id and decision.tool:
+                decision.bot = acting
+            else:
+                raise ValueError("入口模型选择了未授权的 Bot。")
+        ref = None
+        use_reference = decision.tool != "notifications.status" and (
+            decision.bot != acting or (
+                decision.tool not in {"conversation", "capability.discover", "document.read_materials", "document.create_file"}
+                and not decision.tool.startswith("muse.")
+            )
+        )
+        if use_reference and decision.context_index is not None:
+            if decision.context_index >= len(history) or history[decision.context_index]["bot"] != decision.bot:
+                raise ValueError("这条引用不属于选中的业务 Bot。")
+            ref = history[decision.context_index]["ref"]
+        elif use_reference and len(history) == 1 and history[0].get("exact") and decision.bot == history[0]["bot"]:
+            ref = history[0]["ref"]
+        route = {"entry_bot": acting, "bot": decision.bot, "ref": ref}
+        if explicit:
+            route["direct"] = True
+        if decision.bot != acting:
+            return route
+        if decision.tool == "muse.schedule_heartbeat" and not is_explicit_schedule_request(request):
+            if not explicit and proactive_msgs and proactive_msgs[0]["bot"] in choices and proactive_msgs[0]["bot"] != acting:
+                return {"entry_bot": acting, "bot": proactive_msgs[0]["bot"], "ref": None}
+            decision.tool = "conversation"
+            decision.arguments = {}
+        coerced_tool, coerced_args = coerce_router_tool_call(
+            decision.tool,
+            decision.arguments,
+            request,
+            custom_tools=custom_tools,
+        )
+        call = validate_call(
+            ToolCall(tool=coerced_tool, arguments_json=json.dumps(coerced_args, ensure_ascii=False)),
+            adapters,
+            scope,
+            referenced=bool(ref),
+            allow_question=coerced_tool == "clarify",
+            office=office,
+        )
+        return {"_done": True, "route": route, "ref": ref, "decision": decision, "call": call}
+
+    intake_system = system
+    outcome: dict[str, Any] | None = None
+    last_validation_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            outcome = _run_intake_turn(
+                intake_system,
+                "private-intake" if attempt == 0 else "private-intake-repair",
+            )
+            last_validation_err = None
+            break
+        except (ValidationError, ValueError) as exc:
+            if isinstance(exc, ValueError) and any(marker in str(exc) for marker in _SECURITY_ROUTING_ERRORS):
+                raise
+            last_validation_err = exc
+            if attempt == 0:
+                intake_system = (
+                    system
+                    + f"\nPrevious output failed validation ({type(exc).__name__}: {str(exc)[:240]}). "
+                    "Return valid JSON matching Decision using an installed tool from tools with valid arguments "
+                    "(or tool='muse.solve' with arguments={'goal': '...'}, or tool='conversation' with arguments={})."
+                )
+
+    if last_validation_err is not None:
+        if (
+            not message.get("quoted")
+            and acting in choices
+            and not any(r.get("bot") == acting and r.get("ref") for r in history)
+        ):
+            fallback_call = validate_call(
+                ToolCall(tool="muse.solve", arguments_json=json.dumps({"goal": request[:2000]}, ensure_ascii=False)),
+                adapters,
+                scope,
+                referenced=False,
+                allow_question=False,
+                office=office,
+            )
+            fallback_route: dict[str, Any] = {"entry_bot": acting, "bot": acting, "ref": None, "call": fallback_call}
+            if explicit:
+                fallback_route["direct"] = True
+            return fallback_route
+        raise last_validation_err
+
+    assert outcome is not None
+    if not outcome.get("_done"):
+        return outcome
+
+    route = outcome["route"]
+    ref = outcome["ref"]
+    decision = outcome["decision"]
+    call = outcome["call"]
     if not explicit and not ref:
         proposed = specialist_for(call, decision.recipient)
         if proposed and proposed.bot_id != acting:
