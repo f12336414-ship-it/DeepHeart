@@ -43,8 +43,8 @@ from deepheart.scheduling.scheduler import Task, TaskConflict, TaskLease, TaskQu
 from .model_calls import ControllerModels
 
 _RESERVED_BOT_IDS = frozenset({"analyst", "coder", "reviewer"})
-_SANDBOX_CODE_TIMEOUT_SECONDS = 120.0
-_MUSE_SOLVE_MAX_SECONDS = 210.0
+_SANDBOX_CODE_TIMEOUT_SECONDS = 180.0
+_MUSE_SOLVE_MAX_SECONDS = 360.0
 _AUTONOMOUS_WAKE_MAX_SECONDS = 240.0
 _ARXIV_QUERY_RE = re.compile(r"(?i)\b(?:paper|papers|arxiv|llm|llms|agent|agents|model|models|benchmark|transformer|reasoning|eval|rag)\b|论文|研究|综述")
 _SEARCH_STOPWORDS = frozenset({"the", "a", "an", "for", "and", "or", "with", "in", "on", "of", "to", "how", "best", "top", "good"})
@@ -1729,6 +1729,7 @@ def _execute_sandbox_code(
         "Return strict JSON matching SandboxCodePlan with top-level keys `files` ([{path, content}]), `edits` ([{path, target, replacement}]), "
         "`test_command` (argv list), and `summary` (concise Chinese summary). "
         "When modifying an existing file (especially scripts >3KB), STRONGLY PREFER surgical `edits` with exact verbatim `target` snippets instead of rewriting the whole file in `files`. "
+        "Keep generated code concise and focused (under 150 lines per file when possible) so generation and tests finish quickly. "
         "Preserve all existing CLI modes/exports unless explicitly asked to remove them, and NEVER modify or delete protected *.contract.test.* or test_*_contract.py files. "
         "Never emit shell=True patterns, hardcoded secrets, or paths outside the project root."
     )
@@ -2718,13 +2719,19 @@ def _run_muse_solve(
             )
         except (AcpError, TimeoutError):
             if deadline_cancel.timed_out and own_deadline:
+                completed_refs = []
+                for s in steps:
+                    obs = s.get("observation")
+                    if isinstance(obs, dict) and obs.get("final_url"):
+                        completed_refs.append(str(obs["final_url"]))
+                ref_note = f"（已抓取：{'、'.join(completed_refs[:3])}）" if completed_refs else ""
                 return queue.finish(
                     lease,
                     {
                         "tool": "muse.solve",
                         "timed_out": True,
                         "steps": steps,
-                        "summary": f"任务执行达到单轮时限，已安全中止（已完成 {len(steps)} 步）。请重试或缩小任务范围。",
+                        "summary": f"任务执行达到单轮时限，已安全中止（已完成 {len(steps)} 步）{ref_note}。请重试或缩小任务范围。",
                     },
                     steer_version=0,
                 )
@@ -2919,6 +2926,7 @@ def _run_muse_solve_impl(
 
     evolve_calls = 0
     delegation_calls = 0
+    sandbox_code_timeouts = 0
     specialists = _available_specialists(stores, bot_id) if (delegation_depth == 0 and not evolution_mode and not strategy_pivot_mode) else []
     remaining_budget = max(1, min(8, args.max_steps))
     for _ in range(remaining_budget):
@@ -3077,6 +3085,15 @@ def _run_muse_solve_impl(
                     },
                 })
                 continue
+            if sandbox_code_timeouts >= 1:
+                steps.append({
+                    "step": len(steps) + 1,
+                    "action": "sandbox_code",
+                    "observation": {
+                        "error": "sandbox_code already timed out in this turn; do not retry heavy code generation. Summarize gathered research and finish directly with action='finish'."
+                    },
+                })
+                continue
             proj = decision.project.strip() or "muse-work"
             if not _SAFE_NAME_RE.fullmatch(proj):
                 proj = "muse-work"
@@ -3098,7 +3115,19 @@ def _run_muse_solve_impl(
                         "output": (code_res.get("test_output") or "")[:1500],
                     },
                 })
-            except (ValueError, ValidationError, OSError, subprocess.SubprocessError, AcpError) as exc:
+            except (AcpError, TimeoutError) as exc:
+                if getattr(cancel, "timed_out", False):
+                    raise
+                sandbox_code_timeouts += 1
+                steps.append({
+                    "step": len(steps) + 1,
+                    "action": "sandbox_code",
+                    "observation": {
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "hint": "sandbox_code timed out; call action='finish' with the results gathered so far instead of retrying a large script.",
+                    },
+                })
+            except (ValueError, ValidationError, OSError, subprocess.SubprocessError) as exc:
                 steps.append({"step": len(steps) + 1, "action": "sandbox_code", "observation": {"error": f"{type(exc).__name__}: {exc}"}})
             continue
 

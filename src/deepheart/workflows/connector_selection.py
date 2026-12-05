@@ -6,7 +6,7 @@ from typing import Any, Literal
 from datetime import date
 from dataclasses import dataclass
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from deepheart.capabilities.assistant.acp_adapter import resolve_assistant_acp_adapter
 from deepheart.capabilities.connections import installed_connectors
@@ -21,15 +21,59 @@ from .muse import MUSE_TOOLS
 from .specialists import Recipient, can_assign, local_dispatch, specialist_for
 
 
+_SECURITY_SELECT_ERRORS = (
+    "请使用这条消息引用的邮件。",
+    "所选邮件不在这段对话已返回的列表中。",
+    "这封邮件属于另一个已授权的 Bot。",
+)
+
+
 class ToolCall(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     tool: str
-    arguments_json: str = Field(description="Tool arguments encoded as a JSON object string. Use '{}' for no arguments.")
-    reply: str = Field(default="", max_length=2000)
+    arguments_json: str = Field(
+        default="{}",
+        description="Tool arguments encoded as a JSON object string. Use '{}' for no arguments.",
+    )
+    reply: str = Field(default="", max_length=8000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_tool_call(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        d["tool"] = str(d.get("tool") or "").strip()
+        raw_args = d.get("arguments_json")
+        if (raw_args is None or raw_args == "") and "arguments" in d and d["arguments"] is not None:
+            raw_args = d["arguments"]
+        if isinstance(raw_args, dict):
+            d["arguments_json"] = json.dumps(raw_args, ensure_ascii=False)
+        elif raw_args is None or raw_args == "":
+            d["arguments_json"] = "{}"
+        else:
+            d["arguments_json"] = str(raw_args).strip() or "{}"
+        raw_reply = d.get("reply")
+        d["reply"] = "" if raw_reply is None else str(raw_reply).strip()[:8000]
+        return d
 
 
 class DispatchCall(ToolCall):
     recipient: Recipient | None = None
+
+    @field_validator("recipient", mode="before")
+    @classmethod
+    def _clean_recipient(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return None
+        bid = str(value.get("bot_id") or "").strip()
+        if bid.startswith("@"):
+            bid = bid[1:].strip()
+        if not bid:
+            return None
+        cleaned = dict(value)
+        cleaned["bot_id"] = bid
+        return cleaned
 
 
 class Clarification(BaseModel):
@@ -321,44 +365,102 @@ def select_tool(state_dir, stores, task, cancel, model_factory=None):
     schema = DispatchCall if assign else ToolCall
     models = ControllerModels.for_task(state_dir, stores, task)
     acp = resolve_assistant_acp_adapter(state_dir, bot_id) if model_factory in (None, configured_model) else None
-    call = models.structured(schema, system, prompt, cancel, acp, stage="select-tool",
-                             model_factory=model_factory or configured_model)
-    if call.tool == "imap.read_message" and lists:
-        args = WebMailQuery.model_validate_json(call.arguments_json)
-        source = lists.get(args.turn_id)
-        if source is None or not 1 <= args.position <= source["listed_mail"]:
-            raise ValueError("所选邮件不在这段对话已返回的列表中。")
-        validated = {"tool": call.tool, "arguments": args.model_dump()}
-        if source["bot"] != bot_id:
-            if not assign:
-                raise ValueError("这封邮件属于另一个已授权的 Bot。")
-            validated["recipient"] = {"bot_id": source["bot"]}
-        return validated
-    if call.tool == "muse.schedule_heartbeat" and not is_explicit_schedule_request(payload["request"]):
-        call = DispatchCall(tool="conversation", arguments_json="{}", reply=call.reply) if isinstance(call, DispatchCall) else ToolCall(tool="conversation", arguments_json="{}", reply=call.reply)
-    coerced_tool, coerced_args = coerce_router_tool_call(
-        call.tool,
-        call.arguments_json,
-        payload["request"],
-        custom_tools=custom_tools,
-    )
-    coerced_call = (
-        DispatchCall(tool=coerced_tool, arguments_json=json.dumps(coerced_args, ensure_ascii=False), reply=call.reply, recipient=call.recipient)
-        if isinstance(call, DispatchCall)
-        else ToolCall(tool=coerced_tool, arguments_json=json.dumps(coerced_args, ensure_ascii=False), reply=call.reply)
-    )
-    validated = validate_call(coerced_call, adapters, request_scope, referenced=bool(ref), allow_question=dispatch, office=office)
-    if isinstance(call, DispatchCall):
-        target = specialist_for(validated, call.recipient)
-        if target and target.bot_id != bot_id:
-            validated["recipient"] = target.model_dump(exclude_defaults=True)
-    if (
-        validated["tool"] == "conversation"
-        and not validated.get("arguments")
-        and not validated.get("recipient")
-        and not ref
-        and not has_attached_material
-        and call.reply.strip()
-    ):
-        validated["direct_reply"] = call.reply.strip()
-    return validated
+    select_system = system
+    last_validation_err: Exception | None = None
+    for attempt in range(2):
+        try:
+            call = models.structured(
+                schema,
+                select_system,
+                prompt,
+                cancel,
+                acp,
+                stage="select-tool" if attempt == 0 else "select-tool-repair",
+                model_factory=model_factory or configured_model,
+            )
+            if call.tool == "imap.read_message" and lists:
+                args = WebMailQuery.model_validate_json(call.arguments_json)
+                source = lists.get(args.turn_id)
+                if source is None or not 1 <= args.position <= source["listed_mail"]:
+                    raise ValueError("所选邮件不在这段对话已返回的列表中。")
+                validated = {"tool": call.tool, "arguments": args.model_dump()}
+                if source["bot"] != bot_id:
+                    if not assign:
+                        raise ValueError("这封邮件属于另一个已授权的 Bot。")
+                    validated["recipient"] = {"bot_id": source["bot"]}
+                return validated
+            if call.tool == "muse.schedule_heartbeat" and not is_explicit_schedule_request(payload["request"]):
+                call = (
+                    DispatchCall(tool="conversation", arguments_json="{}", reply=call.reply)
+                    if isinstance(call, DispatchCall)
+                    else ToolCall(tool="conversation", arguments_json="{}", reply=call.reply)
+                )
+            coerced_tool, coerced_args = coerce_router_tool_call(
+                call.tool,
+                call.arguments_json,
+                payload["request"],
+                custom_tools=custom_tools,
+            )
+            coerced_call = (
+                DispatchCall(
+                    tool=coerced_tool,
+                    arguments_json=json.dumps(coerced_args, ensure_ascii=False),
+                    reply=call.reply,
+                    recipient=call.recipient,
+                )
+                if isinstance(call, DispatchCall)
+                else ToolCall(
+                    tool=coerced_tool,
+                    arguments_json=json.dumps(coerced_args, ensure_ascii=False),
+                    reply=call.reply,
+                )
+            )
+            validated = validate_call(
+                coerced_call,
+                adapters,
+                request_scope,
+                referenced=bool(ref),
+                allow_question=dispatch,
+                office=office,
+            )
+            if isinstance(call, DispatchCall):
+                target = specialist_for(validated, call.recipient)
+                if target and target.bot_id != bot_id:
+                    validated["recipient"] = target.model_dump(exclude_defaults=True)
+            if (
+                validated["tool"] == "conversation"
+                and not validated.get("arguments")
+                and not validated.get("recipient")
+                and not ref
+                and not has_attached_material
+                and call.reply.strip()
+            ):
+                validated["direct_reply"] = call.reply.strip()
+            return validated
+        except (ValidationError, ValueError) as exc:
+            if isinstance(exc, ValueError) and any(marker in str(exc) for marker in _SECURITY_SELECT_ERRORS):
+                raise
+            last_validation_err = exc
+            if attempt == 0:
+                select_system = (
+                    system
+                    + f"\nPrevious output failed validation ({type(exc).__name__}: {str(exc)[:240]}). "
+                    "Return valid JSON matching ToolCall using one tool from tools "
+                    "(or tool='muse.solve' with arguments_json='{\"goal\": \"...\"}', "
+                    "or tool='conversation' with arguments_json='{}')."
+                )
+
+    assert last_validation_err is not None
+    if not ref and not lists and not has_attached_material:
+        return validate_call(
+            ToolCall(
+                tool="muse.solve",
+                arguments_json=json.dumps({"goal": str(payload["request"])[:2000]}, ensure_ascii=False),
+            ),
+            adapters,
+            request_scope,
+            referenced=False,
+            allow_question=dispatch,
+            office=office,
+        )
+    raise last_validation_err

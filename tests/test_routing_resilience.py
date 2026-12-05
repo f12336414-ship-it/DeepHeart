@@ -179,3 +179,68 @@ def test_choose_still_blocks_unauthorized_bot_and_invalid_mail_reference(tmp_pat
     monkeypatch.setattr(message_routing, "resolve_assistant_acp_adapter", bad_ref_adapter)
     with pytest.raises(ValueError, match="不属于选中的业务 Bot"):
         message_routing.choose(state, channels, msg, [{"bot": "analyst", "ref": "mail-1", "request": "邮件"}], Event())
+
+
+def test_tool_call_coerces_extra_fields_dict_args_and_long_reply():
+    from deepheart.workflows.connector_selection import DispatchCall, ToolCall
+
+    long_reply = "第一章\n" + ("内容" * 1750)
+    tc1 = ToolCall.model_validate({
+        "tool": " muse.solve ",
+        "arguments": {"goal": "写 LangChain 教程"},
+        "extra_note": "ignored",
+        "reply": long_reply,
+    })
+    assert tc1.tool == "muse.solve"
+    assert json.loads(tc1.arguments_json) == {"goal": "写 LangChain 教程"}
+    assert len(tc1.reply) == len(long_reply)
+
+    tc2 = DispatchCall.model_validate({
+        "tool": "conversation",
+        "arguments_json": {},
+        "reply": None,
+        "recipient": {"bot_id": "@auto-csdn", "name": "CSDN助手", "duty": "CSDN"},
+        "unexpected": 123,
+    })
+    assert tc2.arguments_json == "{}"
+    assert tc2.reply == ""
+    assert tc2.recipient is not None and tc2.recipient.bot_id == "auto-csdn"
+
+
+def test_select_tool_retries_and_falls_back_to_muse_solve_on_validation_error(tmp_path, monkeypatch):
+    from deepheart.workflows import connector_selection
+
+    state, channels, msg = _setup_chat(tmp_path)
+    task = channels.queue.submit(
+        {
+            "kind": "assistance",
+            "bot_id": "auto-csdn",
+            "request": "csdn你也去写langchain教程吧，从0-1把DeepHeart教会别人",
+            "choose_tool": True,
+            "max_hops": 6,
+            "snapshot_ids": [],
+        },
+        task_id="sel-fallback-1",
+        pool="light",
+    )
+
+    calls: list[str] = []
+
+    class FakeModels:
+        def structured(self, schema, system, prompt, cancel, acp, *, stage, model_factory=None):
+            calls.append(stage)
+            if stage == "select-tool":
+                raise ValueError("模型输出格式异常")
+            return schema.model_validate({
+                "tool": "nonexistent.hallucinated_tool",
+                "arguments_json": "{}",
+            })
+
+    monkeypatch.setattr(connector_selection.ControllerModels, "for_task", classmethod(lambda cls, *_a, **_kw: FakeModels()))
+    monkeypatch.setattr(connector_selection, "resolve_assistant_acp_adapter", lambda *_a, **_kw: None)
+
+    out = connector_selection.select_tool(state, channels.stores, task, Event())
+    assert calls == ["select-tool", "select-tool-repair"]
+    assert out["tool"] == "muse.solve"
+    assert "DeepHeart" in out["arguments"]["goal"]
+
