@@ -2347,6 +2347,125 @@ exports.chromium = {
         assert "snap.text.length >= 20" in script_src
 
 
+def test_muse_browser_modal_login_waits_for_cookie_and_logged_in_cookie_avoids_false_positive(tmp_path):
+    import shutil
+    import subprocess
+    from importlib.resources import files
+    from deepheart.workflows.bot_health import expected_auth_cookie_rule
+
+    node = shutil.which("node")
+    if not node:
+        return
+
+    driver_dir = tmp_path / "stub-playwright-modal"
+    driver_dir.mkdir()
+    (driver_dir / "index.js").write_text(
+        """
+const fs = require('node:fs');
+const path = require('node:path');
+exports.chromium = {
+  async launchPersistentContext(profileDir) {
+    const modeFile = path.join(profileDir, 'scenario.json');
+    const scenario = JSON.parse(fs.readFileSync(modeFile, 'utf8'));
+    let ticks = 0;
+    const page = {
+      isClosed: () => false,
+      async goto() {},
+      async evaluate() {
+        ticks += 1;
+        return {
+          final_url: scenario.final_url,
+          title: scenario.title,
+          text: scenario.text,
+          links: [],
+          login_suspected: scenario.dom_login_suspected,
+          login_path: false,
+          has_password_input: false,
+        };
+      },
+    };
+    return {
+      pages: () => [page],
+      newPage: async () => page,
+      cookies: async () => {
+        if (scenario.cookie_on_tick && ticks < scenario.cookie_on_tick) return [];
+        return scenario.cookies || [];
+      },
+      addCookies: async () => {},
+      clearCookies: async () => {},
+      close: async () => {},
+    };
+  },
+};
+""",
+        encoding="utf-8",
+    )
+    script_path = tmp_path / "muse_browser.cjs"
+    script_path.write_bytes(files("deepheart.capabilities.browser").joinpath("muse_browser.cjs").read_bytes())
+
+    # (a) Modal-login Xiaohongshu with >2000 chars background text waits until web_session appears on tick 2
+    xhs_prof = tmp_path / "xhs-prof"
+    xhs_prof.mkdir()
+    (xhs_prof / "scenario.json").write_text(
+        json.dumps({
+            "final_url": "https://www.xiaohongshu.com/explore",
+            "title": "小红书",
+            "text": "热门笔记 " * 400,
+            "dom_login_suspected": False,
+            "cookie_on_tick": 2,
+            "cookies": [{"name": "web_session", "value": "xhs-tok", "domain": ".xiaohongshu.com", "expires": 0}],
+        }),
+        encoding="utf-8",
+    )
+    xhs_cfg = tmp_path / "xhs-cfg.json"
+    xhs_cfg.write_text(
+        json.dumps({
+            "driver": str(driver_dir),
+            "browser": "/bin/true",
+            "profile": str(xhs_prof),
+            "url": "https://www.xiaohongshu.com",
+            "headed": True,
+            "wait_ms": 500,
+            "login_timeout_ms": 6000,
+            "expected_auth_cookies": expected_auth_cookie_rule(url="https://www.xiaohongshu.com"),
+        }),
+        encoding="utf-8",
+    )
+    p1 = subprocess.run([node, str(script_path), str(xhs_cfg)], capture_output=True, text=True, check=True)
+    out1 = json.loads(p1.stdout.strip().splitlines()[-1])
+    assert out1["status"] == "completed" and out1["login_suspected"] is False
+
+    # (b) Logged-in short page mentioning 扫码登录 / log in with valid UserToken must NOT false-trigger login_required
+    csdn_prof = tmp_path / "csdn-prof"
+    csdn_prof.mkdir()
+    (csdn_prof / "scenario.json").write_text(
+        json.dumps({
+            "final_url": "https://mp.csdn.net/mp_blog/creation/editor",
+            "title": "创作中心",
+            "text": "写文章 扫码登录分享 标题正文",
+            "dom_login_suspected": True,
+            "cookies": [{"name": "UserToken", "value": "real-csdn-tok", "domain": ".csdn.net", "expires": 0}],
+        }),
+        encoding="utf-8",
+    )
+    csdn_cfg = tmp_path / "csdn-cfg.json"
+    csdn_cfg.write_text(
+        json.dumps({
+            "driver": str(driver_dir),
+            "browser": "/bin/true",
+            "profile": str(csdn_prof),
+            "url": "https://mp.csdn.net/mp_blog/creation/editor",
+            "headed": False,
+            "wait_ms": 500,
+            "expected_auth_cookies": expected_auth_cookie_rule(url="https://mp.csdn.net/mp_blog/creation/editor"),
+        }),
+        encoding="utf-8",
+    )
+    p2 = subprocess.run([node, str(script_path), str(csdn_cfg)], capture_output=True, text=True, check=True)
+    out2 = json.loads(p2.stdout.strip().splitlines()[-1])
+    assert out2["status"] == "completed" and out2["login_suspected"] is False
+
+
 
 
 

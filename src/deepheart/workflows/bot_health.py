@@ -59,6 +59,7 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
     "csdn": {
         "platform_label": "CSDN",
         "login_url": "https://passport.csdn.net/login",
+        "verify_url": "https://mp.csdn.net/mp_blog/creation/editor",
         "session_name": "csdn-net",
         "supports_window": True,
         "supports_cookies": True,
@@ -73,6 +74,7 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
     "xiaohongshu": {
         "platform_label": "小红书",
         "login_url": "https://www.xiaohongshu.com",
+        "verify_url": "https://www.xiaohongshu.com",
         "session_name": "xiaohongshu-com",
         "supports_window": True,
         "supports_cookies": True,
@@ -87,6 +89,7 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
     "liepin": {
         "platform_label": "猎聘",
         "login_url": "https://www.liepin.com",
+        "verify_url": "https://www.liepin.com",
         "session_name": "liepin-com",
         "supports_window": True,
         "supports_cookies": True,
@@ -101,6 +104,7 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
     "github": {
         "platform_label": "GitHub",
         "login_url": "https://github.com/login",
+        "verify_url": "https://github.com/settings/profile",
         "session_name": "github-com",
         "supports_window": True,
         "supports_cookies": True,
@@ -115,6 +119,7 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
     "x": {
         "platform_label": "X / Twitter",
         "login_url": "https://x.com/i/flow/login",
+        "verify_url": "https://x.com/home",
         "session_name": "x-com",
         "supports_window": True,
         "supports_cookies": True,
@@ -129,6 +134,7 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
     "email": {
         "platform_label": "邮箱 (IMAP)",
         "login_url": "https://mail.qq.com",
+        "verify_url": None,
         "session_name": "mail",
         "supports_window": False,
         "supports_cookies": False,
@@ -141,6 +147,25 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
         "cookie_hint": "请输入邮箱地址和 IMAP 应用授权码（QQ/163 邮箱需在邮箱设置中开启 IMAP 并生成专用授权码，非登录密码）。",
     },
 }
+
+
+def expected_auth_cookie_rule(
+    *,
+    url: str = "",
+    session_name: str = "",
+    platform: str | None = None,
+) -> dict[str, Any] | None:
+    """Return domain/cookie-name verification rule for known sites (never values)."""
+    plat = (platform or "").strip().lower() or _infer_platform_from_url_or_session(url, session_name)
+    rule = _PLATFORM_COOKIE_RULES.get(plat or "")
+    if not rule:
+        return None
+    domains, auth_names, req_all = rule
+    return {
+        "domains": list(domains),
+        "names": sorted(auth_names),
+        "require_all": bool(req_all),
+    }
 
 
 def _infer_platform_from_url_or_session(url: str = "", session_name: str = "") -> str | None:
@@ -1467,6 +1492,35 @@ def sweep_bot_health(
 
     pending_alerts: list[dict[str, Any]] = []
 
+    if active_probe:
+        cookie_sessions = _scan_browser_cookie_sessions(state_dir, now=ts)
+        q = queue_for(state_dir, stores=stores)
+        checked_pairs: set[tuple[str, str]] = set()
+        for t in q.active_tasks():
+            if t.status != "paused":
+                continue
+            payload = t.payload if isinstance(t.payload, dict) else {}
+            t_bot = str(payload.get("bot_id") or "").strip()
+            if not t_bot or (bot_id and t_bot != bot_id):
+                continue
+            pdetail = t.pause_detail if isinstance(t.pause_detail, dict) else {}
+            if pdetail.get("kind") != "browser_login":
+                continue
+            plat = _infer_platform_from_pause_detail(pdetail)
+            if not plat or cookie_sessions.get(plat) != "valid":
+                continue
+            sess = str(pdetail.get("session_name") or "")
+            if (t_bot, sess) in checked_pairs:
+                continue
+            checked_pairs.add((t_bot, sess))
+            _resume_verified_browser_login_tasks(
+                state_dir,
+                stores=stores,
+                bot_id=t_bot,
+                session_name=sess,
+                verify_headless=True,
+            )
+
     m_healed, m_res = _sweep_mail_health(
         state_dir,
         muse_store,
@@ -1600,6 +1654,7 @@ def describe_incident_repair(incident: dict[str, Any], state_dir: Path | None = 
             "platform": platform,
             "platform_label": cfg["platform_label"],
             "login_url": cfg["login_url"],
+            "verify_url": cfg.get("verify_url"),
             "session_name": cfg["session_name"],
             "supports_window": bool(cfg["supports_window"]),
             "supports_cookies": bool(cfg["supports_cookies"]),
@@ -1728,10 +1783,11 @@ def repair_health_incident(
             raise ValueError("该告警不支持导入 Cookie。")
         from deepheart.workflows.muse import _parse_cookie_input, _run_muse_browser
 
-        parsed = _parse_cookie_input(cookies, login_url)
+        target_verify_url = str(repair_spec.get("verify_url") or login_url)
+        parsed = _parse_cookie_input(cookies, target_verify_url)
         res = _run_muse_browser(
             state_dir,
-            url=login_url,
+            url=target_verify_url,
             session_name=session_name,
             mode="inject_cookies",
             cookies=parsed,
@@ -1741,6 +1797,13 @@ def repair_health_incident(
             raise ValueError(
                 str(res.get("error") or "Cookie 写入未通过站点登录态检查，请确认包含有效的登录态 Cookie。")
             )
+        _resume_verified_browser_login_tasks(
+            state_dir,
+            stores=stores,
+            bot_id=bot_id,
+            session_name=session_name,
+            verify_headless=True,
+        )
         report = sweep_bot_health(state_dir, stores=stores, bot_id=bot_id, active_probe=True)
         still_open = muse_store.get_health_incident(incident_key)
         if still_open is not None and still_open["status"] != "resolved":

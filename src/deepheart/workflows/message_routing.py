@@ -542,8 +542,9 @@ def choose(root, channels, message, history, stopping):
             and handoff_bot != acting
             and not outcome.get("question")
             and (
-                len(competing_active_bots) >= 2
-                or (dialogue_turns and handoff_bot != dialogue_turns[-1].get("bot"))
+                not dialogue_turns
+                or len(competing_active_bots) >= 2
+                or handoff_bot != dialogue_turns[-1].get("bot")
             )
         ):
             return _build_bot_confirm(acting, request, eligible_confirm)

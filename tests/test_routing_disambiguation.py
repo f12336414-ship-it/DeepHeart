@@ -212,3 +212,31 @@ def test_clarify_decision_attaches_bot_confirm_for_numeric_reply(tmp_path, monke
     task = channels.status(k2)
     assert task.payload["bot_id"] == "auto-csdn"
     assert task.payload["request"] == "帮我看看教程"
+
+
+def test_cold_start_ambiguous_handoff_prompts_bot_selection(tmp_path, monkeypatch):
+    channels, store, _binding = _seed_qq_chat(tmp_path)
+
+    monkeypatch.setattr(
+        ControllerModels,
+        "structured",
+        lambda self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs: schema.model_validate(
+            {
+                "bot": "auto-csdn",
+                "action": "dispatch",
+                "tool": "",
+                "arguments": {},
+                "reply": "",
+            }
+        ),
+    )
+
+    k1 = store.receive("qq-app", "owner", "cold-1", "帮我发一篇文章", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k1, Event())
+    with sqlite3.connect(tmp_path / "notifications.sqlite") as con:
+        row = con.execute("SELECT content FROM chat_replies WHERE inbound=?", (k1,)).fetchone()
+    assert row is not None
+    assert "你想让谁来处理" in row[0]
+    assert "CSDN助手（@auto-csdn）" in row[0]
+    assert "派大星（@dafeiyu）" in row[0]
+

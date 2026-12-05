@@ -43,8 +43,46 @@ async function snapshot(page) {
       text,
       links,
       login_suspected: loginSuspected,
+      login_path: loginPath,
+      has_password_input: hasPasswordInput,
     };
   });
+}
+
+async function hasExpectedAuthCookies(context, rule) {
+  if (!rule || !Array.isArray(rule.names) || rule.names.length === 0) return null;
+  const nowSec = Date.now() / 1000;
+  const domains = Array.isArray(rule.domains) ? rule.domains.map(d => String(d).toLowerCase()) : [];
+  const wanted = new Set(rule.names.map(n => String(n).toLowerCase()));
+  const cookies = await context.cookies();
+  const found = new Set();
+  for (const c of cookies) {
+    const host = String(c.domain || '').replace(/^\./, '').toLowerCase();
+    const name = String(c.name || '').toLowerCase();
+    if (!wanted.has(name)) continue;
+    if (domains.length > 0 && !domains.some(dom => host === dom || host.endsWith('.' + dom) || host.includes(dom))) continue;
+    if (Number.isFinite(c.expires) && c.expires > 0 && c.expires <= nowSec) continue;
+    if (!String(c.value || '').trim()) continue;
+    found.add(name);
+  }
+  if (rule.require_all) {
+    for (const w of wanted) {
+      if (!found.has(w)) return false;
+    }
+    return true;
+  }
+  return found.size > 0;
+}
+
+async function evaluateSnapWithCookies(context, page, rule, mode, headed) {
+  const snap = await snapshot(page);
+  const authCookieOk = await hasExpectedAuthCookies(context, rule);
+  if (authCookieOk === true && !snap.login_path && !snap.has_password_input) {
+    snap.login_suspected = false;
+  } else if (authCookieOk === false && (headed || mode === 'inject_cookies')) {
+    snap.login_suspected = true;
+  }
+  return { snap, authCookieOk };
 }
 
 async function fillFirstVisible(page, selectors, value) {
@@ -166,14 +204,16 @@ async function main() {
     }
 
     let activePage = page;
-    let snap = await snapshot(activePage);
+    let evalState = await evaluateSnapWithCookies(context, activePage, config.expected_auth_cookies, mode, headed);
+    let snap = evalState.snap;
+    let authCookieOk = evalState.authCookieOk;
     if (headed && (snap.login_suspected || loginTimeoutMs > 0)) {
       const deadline = Date.now() + loginTimeoutMs;
       while (Date.now() < deadline) {
         const livePages = context.pages().filter(p => !p.isClosed());
         if (livePages.length === 0) break;
         activePage = livePages[livePages.length - 1];
-        if (!snap.login_suspected && snap.text.length >= 20) {
+        if (!snap.login_suspected && snap.text.length >= 20 && authCookieOk !== false) {
           break;
         }
         await delay(1500);
@@ -181,7 +221,9 @@ async function main() {
         if (nextLivePages.length === 0) break;
         activePage = nextLivePages[nextLivePages.length - 1];
         try {
-          snap = await snapshot(activePage);
+          evalState = await evaluateSnapWithCookies(context, activePage, config.expected_auth_cookies, mode, headed);
+          snap = evalState.snap;
+          authCookieOk = evalState.authCookieOk;
         } catch {
           // Page may be mid-navigation during OAuth/redirect; retry next tick.
         }
@@ -196,7 +238,8 @@ async function main() {
         await activePage.evaluate(() => window.scrollBy(0, Math.floor(window.innerHeight * 0.85)));
         await delay(1000);
       }
-      snap = await snapshot(activePage);
+      evalState = await evaluateSnapWithCookies(context, activePage, config.expected_auth_cookies, mode, headed);
+      snap = evalState.snap;
     }
 
     if (mode === 'inject_cookies' && snap.login_suspected && prevCookies !== null) {

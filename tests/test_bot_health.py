@@ -599,4 +599,71 @@ def test_retry_probe_verifies_live_cookies_and_resumes_paused_browser_login(tmp_
     assert MuseStore(tmp_path).get_health_incident("auth:auto-csdn:csdn-retry-probe-1")["status"] == "resolved"
 
 
+def test_cookie_repair_uses_verify_url_and_active_probe_resumes_paused_login(tmp_path, monkeypatch):
+    _seed_bots(tmp_path, ("auto-csdn",))
+    _seed_qq_boss_binding(tmp_path)
+    queue = queue_for(tmp_path)
+    queue.submit(
+        {"kind": "assistance", "bot_id": "auto-csdn", "request": "发 CSDN", "max_hops": 1, "snapshot_ids": []},
+        task_id="csdn-ck-verify-1",
+        pool="light",
+    )
+    lease = queue.claim("w-csdn-ck", pool="light")
+    assert lease is not None
+    queue.pause(
+        lease,
+        {
+            "kind": "browser_login",
+            "url": "https://mp.csdn.net/mp_blog/creation/editor",
+            "session_name": "csdn-net",
+            "summary": "访问 CSDN 需要登录。",
+        },
+    )
+    bot_health.sweep_bot_health(tmp_path)
+
+    import deepheart.workflows.muse as muse_wf
+
+    seen_urls: list[str] = []
+
+    def fake_browser(state_dir, *, url, session_name, mode="read", **_kw):
+        seen_urls.append(url)
+        if mode == "inject_cookies":
+            future_exp = (time.time() + 86400.0 + 11_644_473_600.0) * 1_000_000.0
+            _write_cookie_db(
+                state_dir / "muse-browser-profiles" / session_name,
+                [(".csdn.net", "UserToken", future_exp)],
+            )
+        return {"status": "completed", "login_suspected": False}
+
+    monkeypatch.setattr(muse_wf, "_run_muse_browser", fake_browser)
+    ck_res = bot_health.repair_health_incident(
+        tmp_path,
+        bot_id="auto-csdn",
+        incident_key="account:auto-csdn:csdn",
+        mode="cookies",
+        cookies="UserToken=valid-tok",
+    )
+    assert ck_res["result"] if "result" in ck_res else ck_res["started"] is True
+    assert seen_urls and seen_urls[0] == "https://mp.csdn.net/mp_blog/creation/editor"
+    assert all("passport.csdn.net/login" not in u for u in seen_urls)
+    assert queue.get("csdn-ck-verify-1").status == "queued"
+
+    # Also test sweep_bot_health(active_probe=True) auto-resumes paused browser_login once valid cookies exist
+    lease2 = queue.claim("w-csdn-ck2", pool="light")
+    assert lease2 is not None
+    queue.pause(
+        lease2,
+        {
+            "kind": "browser_login",
+            "url": "https://mp.csdn.net/mp_blog/creation/editor",
+            "session_name": "csdn-net",
+            "summary": "访问 CSDN 需要登录。",
+        },
+    )
+    rep = bot_health.sweep_bot_health(tmp_path, bot_id="auto-csdn", active_probe=True)
+    assert queue.get("csdn-ck-verify-1").status == "queued"
+    assert rep["sick_count"] == 0
+
+
+
 

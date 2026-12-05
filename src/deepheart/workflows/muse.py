@@ -2602,6 +2602,14 @@ def _run_muse_browser(
             "scroll_steps": max(0, min(3, int(scroll_steps))),
             "mode": mode,
         }
+        try:
+            from deepheart.workflows.bot_health import expected_auth_cookie_rule
+
+            cookie_rule = expected_auth_cookie_rule(url=safe_url, session_name=clean_session)
+            if cookie_rule is not None:
+                payload_cfg["expected_auth_cookies"] = cookie_rule
+        except Exception:  # noqa: BLE001
+            pass
         if cookies:
             payload_cfg["cookies"] = cookies
         if username:
