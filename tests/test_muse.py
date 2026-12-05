@@ -2341,6 +2341,11 @@ exports.chromium = {
         final_cookies = json.loads((profile_dir / "cookies.json").read_text(encoding="utf-8"))
         assert final_cookies == [{"name": "dc_tos", "value": "old"}]
 
+        subprocess.run([node, "--check", str(script_path)], check=True)
+        script_src = script_path.read_text(encoding="utf-8")
+        assert ".some(visible)" in script_src
+        assert "snap.text.length >= 20" in script_src
+
 
 
 

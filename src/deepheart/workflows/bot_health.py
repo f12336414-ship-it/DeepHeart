@@ -1628,6 +1628,63 @@ def describe_incident_repair(incident: dict[str, Any], state_dir: Path | None = 
     }
 
 
+def _resume_verified_browser_login_tasks(
+    state_dir: Path,
+    *,
+    stores: RuntimeStoreProvider | None,
+    bot_id: str,
+    session_name: str,
+    verify_headless: bool = False,
+) -> int:
+    """Verify (optional) and resume paused browser_login tasks matching bot_id + session_name."""
+    from deepheart.workflows.muse import _run_muse_browser
+
+    resumed = 0
+    try:
+        q = queue_for(state_dir, stores=stores)
+        for paused_task in q.active_tasks():
+            if paused_task.status != "paused":
+                continue
+            payload = paused_task.payload if isinstance(paused_task.payload, dict) else {}
+            if str(payload.get("bot_id") or "") != bot_id:
+                continue
+            pdetail = paused_task.pause_detail if isinstance(paused_task.pause_detail, dict) else {}
+            if pdetail.get("kind") != "browser_login":
+                continue
+            task_session = str(pdetail.get("session_name") or "")
+            if session_name and task_session != session_name:
+                continue
+            if verify_headless:
+                target_url = str(pdetail.get("url") or "")
+                if not target_url:
+                    continue
+                v_res = _run_muse_browser(
+                    state_dir,
+                    url=target_url,
+                    session_name=task_session or session_name,
+                    headed=False,
+                    scroll_steps=0,
+                )
+                if v_res.get("status") != "completed" or v_res.get("login_suspected"):
+                    continue
+            try:
+                q.resume(
+                    paused_task.task_id,
+                    {
+                        "kind": "browser_login",
+                        "pause_version": paused_task.pause_version,
+                        "mode": "cookies",
+                    },
+                    pause_version=paused_task.pause_version,
+                )
+                resumed += 1
+            except TaskConflict:
+                pass
+    except Exception:  # noqa: BLE001
+        pass
+    return resumed
+
+
 def repair_health_incident(
     state_dir: Path,
     *,
@@ -1653,8 +1710,18 @@ def repair_health_incident(
     session_name = str(repair_spec.get("session_name") or platform or bot_id)
 
     if mode == "retry_probe":
+        resumed_count = 0
+        if platform and _scan_browser_cookie_sessions(state_dir, now=time.time()).get(platform) == "valid":
+            resumed_count = _resume_verified_browser_login_tasks(
+                state_dir,
+                stores=stores,
+                bot_id=bot_id,
+                session_name=session_name,
+                verify_headless=True,
+            )
         report = sweep_bot_health(state_dir, stores=stores, bot_id=bot_id, active_probe=True)
-        return {"started": True, "mode": mode, "message": "已重新执行实时健康复检。", "report": report}
+        msg = "已验证登录态有效并恢复阻塞任务，健康复检已完成。" if resumed_count > 0 else "已重新执行实时健康复检。"
+        return {"started": True, "mode": mode, "resumed": resumed_count, "message": msg, "report": report}
 
     if mode == "cookies":
         if not repair_spec.get("supports_cookies") or not login_url:
@@ -1713,33 +1780,21 @@ def repair_health_incident(
                     scroll_steps=0,
                 )
                 if res.get("status") == "completed":
-                    try:
-                        q = queue_for(state_dir, stores=stores)
-                        for paused_task in q.active_tasks():
-                            if paused_task.status != "paused":
-                                continue
-                            payload = paused_task.payload if isinstance(paused_task.payload, dict) else {}
-                            if str(payload.get("bot_id") or "") != bot_id:
-                                continue
-                            pdetail = paused_task.pause_detail if isinstance(paused_task.pause_detail, dict) else {}
-                            if pdetail.get("kind") != "browser_login":
-                                continue
-                            if str(pdetail.get("session_name") or "") != session_name:
-                                continue
-                            try:
-                                q.resume(
-                                    paused_task.task_id,
-                                    {
-                                        "kind": "browser_login",
-                                        "pause_version": paused_task.pause_version,
-                                        "mode": "cookies",
-                                    },
-                                    pause_version=paused_task.pause_version,
-                                )
-                            except TaskConflict:
-                                pass
-                    except Exception:  # noqa: BLE001
-                        pass
+                    _resume_verified_browser_login_tasks(
+                        state_dir,
+                        stores=stores,
+                        bot_id=bot_id,
+                        session_name=session_name,
+                        verify_headless=False,
+                    )
+                elif platform and _scan_browser_cookie_sessions(state_dir, now=time.time()).get(platform) == "valid":
+                    _resume_verified_browser_login_tasks(
+                        state_dir,
+                        stores=stores,
+                        bot_id=bot_id,
+                        session_name=session_name,
+                        verify_headless=True,
+                    )
             finally:
                 with _ACTIVE_LOGIN_LOCK:
                     _ACTIVE_LOGIN_WINDOWS.discard(session_name)

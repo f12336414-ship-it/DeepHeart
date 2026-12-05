@@ -552,3 +552,51 @@ def test_paused_auth_task_blocks_false_account_recovery_notice(tmp_path):
     assert any("已康复 · CSDN助手" in msg for msg in _proactive_contents(tmp_path))
 
 
+def test_retry_probe_verifies_live_cookies_and_resumes_paused_browser_login(tmp_path, monkeypatch):
+    _seed_bots(tmp_path, ("auto-csdn",))
+    _seed_qq_boss_binding(tmp_path)
+    queue = queue_for(tmp_path)
+    queue.submit(
+        {"kind": "assistance", "bot_id": "auto-csdn", "request": "发 CSDN 教程", "max_hops": 1, "snapshot_ids": []},
+        task_id="csdn-retry-probe-1",
+        pool="light",
+    )
+    lease = queue.claim("w-csdn-retry", pool="light")
+    assert lease is not None
+    queue.pause(
+        lease,
+        {
+            "kind": "browser_login",
+            "url": "https://mp.csdn.net/mp_blog/creation/editor",
+            "session_name": "csdn-net",
+            "summary": "访问 CSDN 需要登录。",
+        },
+    )
+
+    future_exp = (time.time() + 86400.0 + 11_644_473_600.0) * 1_000_000.0
+    _write_cookie_db(
+        tmp_path / "muse-browser-profiles" / "csdn-net",
+        [(".csdn.net", "UserToken", future_exp)],
+    )
+    bot_health.sweep_bot_health(tmp_path)
+
+    import deepheart.workflows.muse as muse_wf
+
+    monkeypatch.setattr(
+        muse_wf,
+        "_run_muse_browser",
+        lambda *a, **kw: {"status": "completed", "login_suspected": False},
+    )
+    res = bot_health.repair_health_incident(
+        tmp_path,
+        bot_id="auto-csdn",
+        incident_key="auth:auto-csdn:csdn-retry-probe-1",
+        mode="retry_probe",
+    )
+    assert res["resumed"] == 1
+    assert queue.get("csdn-retry-probe-1").status == "queued"
+    assert MuseStore(tmp_path).get_health_incident("account:auto-csdn:csdn")["status"] == "resolved"
+    assert MuseStore(tmp_path).get_health_incident("auth:auto-csdn:csdn-retry-probe-1")["status"] == "resolved"
+
+
+

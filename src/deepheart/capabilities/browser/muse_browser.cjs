@@ -34,7 +34,7 @@ async function snapshot(page) {
     const path = location.pathname.toLowerCase();
     const loginPath = /\/(login|signin|sign-in|i\/flow\/login|passport|auth)(\/|$)/.test(path);
     const loginWords = /(sign in to x|log in to x|join x today|create account|sign in|log in|continue with (google|apple|phone)|email or username|phone, email, or username|happening now|扫码登录|请先登录|登录后查看|立即登录|注册或登录|登录或注册)/i;
-    const hasPasswordInput = !!document.querySelector('input[type="password"]');
+    const hasPasswordInput = Array.from(document.querySelectorAll('input[type="password"]')).some(visible);
     const loginSuspected = loginPath || (text.length < 1800 && (loginWords.test(text) || hasPasswordInput));
 
     return {
@@ -165,32 +165,38 @@ async function main() {
       await delay(Math.min(Math.max(waitMs, 500), 15000));
     }
 
-    let snap = await snapshot(page);
+    let activePage = page;
+    let snap = await snapshot(activePage);
     if (headed && (snap.login_suspected || loginTimeoutMs > 0)) {
       const deadline = Date.now() + loginTimeoutMs;
-      while (Date.now() < deadline && !page.isClosed()) {
-        if (!snap.login_suspected && snap.text.length >= 200) {
+      while (Date.now() < deadline) {
+        const livePages = context.pages().filter(p => !p.isClosed());
+        if (livePages.length === 0) break;
+        activePage = livePages[livePages.length - 1];
+        if (!snap.login_suspected && snap.text.length >= 20) {
           break;
         }
         await delay(1500);
-        if (page.isClosed()) break;
+        const nextLivePages = context.pages().filter(p => !p.isClosed());
+        if (nextLivePages.length === 0) break;
+        activePage = nextLivePages[nextLivePages.length - 1];
         try {
-          snap = await snapshot(page);
+          snap = await snapshot(activePage);
         } catch {
           // Page may be mid-navigation during OAuth/redirect; retry next tick.
         }
       }
-      if (!page.isClosed() && !snap.login_suspected) {
+      if (!activePage.isClosed() && !snap.login_suspected) {
         await delay(1500);
       }
     }
 
-    if (!page.isClosed() && !snap.login_suspected) {
+    if (!activePage.isClosed() && !snap.login_suspected) {
       for (let i = 0; i < scrollSteps; i++) {
-        await page.evaluate(() => window.scrollBy(0, Math.floor(window.innerHeight * 0.85)));
+        await activePage.evaluate(() => window.scrollBy(0, Math.floor(window.innerHeight * 0.85)));
         await delay(1000);
       }
-      snap = await snapshot(page);
+      snap = await snapshot(activePage);
     }
 
     if (mode === 'inject_cookies' && snap.login_suspected && prevCookies !== null) {
