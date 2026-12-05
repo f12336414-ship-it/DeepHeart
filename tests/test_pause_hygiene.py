@@ -257,3 +257,44 @@ def test_auto_cancelled_chat_task_retires_silently_without_chat_reply(tmp_path):
     assert auto_key not in replies
     assert states[manual_key] == "done"
     assert replies[manual_key] == "任务已取消。"
+
+
+def test_pause_hygiene_keeps_enable_heartbeat_approval_when_schedule_changes(tmp_path):
+    state = tmp_path / "state"
+    stores = SQLiteRuntimeStores(state)
+    _seed_active_bot(stores.registry(), "analyst")
+    ms = MuseStore(state)
+    now = 1_700_000_000.0
+    ms.upsert_heartbeat(
+        "analyst",
+        prompt="自主运营",
+        interval_minutes=180,
+        mode="autonomous",
+        active_start_hour=9,
+        active_end_hour=23,
+        now=now,
+    )
+    q = queue_for(state)
+    q.submit({"kind": "connection", "bot_id": "analyst"}, task_id="hb-change", pool="light")
+    lease = q.claim("w1", pool="light")
+    q.pause(
+        lease,
+        {
+            "kind": "approval_required",
+            "summary": "Switch schedule to 24/7",
+            "action": {
+                "kind": "enable_heartbeat",
+                "bot_id": "analyst",
+                "mode": "autonomous",
+                "active_start_hour": 0,
+                "active_end_hour": 24,
+                "interval_minutes": 60,
+            },
+            "action_sha256": "c" * 64,
+        },
+    )
+    _set_task_event_time(q, "hb-change", now - 20)
+
+    cancelled = sweep_paused_tasks(state, stores=stores, now=now)
+    assert cancelled == []
+    assert q.get("hb-change").status == "paused"

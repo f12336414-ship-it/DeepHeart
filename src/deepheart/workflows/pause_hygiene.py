@@ -58,6 +58,26 @@ def pause_ttl_policy() -> dict[str, int]:
     }
 
 
+_HEARTBEAT_MATCH_FIELDS = (
+    "active_start_hour",
+    "active_end_hour",
+    "interval_minutes",
+    "max_posts_per_day",
+    "max_engagements_per_day",
+    "min_post_cooldown_minutes",
+)
+
+
+def _heartbeat_matches_action(hb: dict[str, Any], action: dict[str, Any]) -> bool:
+    for key in _HEARTBEAT_MATCH_FIELDS:
+        val = action.get(key)
+        if val is None:
+            continue
+        if int(hb.get(key) or 0) != int(val):
+            return False
+    return True
+
+
 def _resolve_bot_id(payload: dict[str, Any]) -> str:
     kind = str(payload.get("kind") or "")
     if kind == "coding":
@@ -148,11 +168,11 @@ def sweep_paused_tasks(
             elif ak in {"enable_capability", "grant_capability"}:
                 needs_caps = True
 
-    active_heartbeats: set[tuple[str, str]] = set()
+    active_heartbeats: dict[tuple[str, str], list[dict[str, Any]]] = {}
     if needs_muse and (state_dir / "muse.sqlite").is_file():
         for hb in MuseStore(state_dir).list_heartbeats():
             if hb.get("enabled"):
-                active_heartbeats.add((str(hb.get("bot_id") or ""), str(hb.get("mode") or "chat")))
+                active_heartbeats.setdefault((str(hb.get("bot_id") or ""), str(hb.get("mode") or "chat")), []).append(hb)
 
     cap_entries: dict[tuple[str, str], dict[str, Any]] = {}
     if needs_caps:
@@ -201,7 +221,10 @@ def sweep_paused_tasks(
             if ak == "enable_heartbeat":
                 target_bot = str(action.get("bot_id") or bot_id).strip()
                 target_mode = str(action.get("mode") or "chat").strip()
-                if (target_bot, target_mode) in active_heartbeats:
+                if any(
+                    _heartbeat_matches_action(hb, action)
+                    for hb in active_heartbeats.get((target_bot, target_mode), ())
+                ):
                     decisions.append((task, "already_satisfied"))
                     continue
             elif ak == "create_specialist":

@@ -92,6 +92,7 @@ from .schemas import (
     ToggleProbeRequest,
     UiProfilePatch,
     UpdateAcpBindingsRequest,
+    UpdateOfficeScheduleRequest,
     UpdatePlaybookRequest,
     UpsertAcpAgentRequest,
     UpsertChannelProbeRequest,
@@ -1615,6 +1616,28 @@ class WebControlService:
             goal="老板手动处理完成",
             status="ok",
             summary=f"老板已确认解除告警：{prev['summary']}",
+        )
+        return self.office_live()
+
+    def office_update_schedule(self, bot_id: str, req: UpdateOfficeScheduleRequest) -> dict[str, Any]:
+        clean_id = bot_id.strip()
+        self._registry().get(clean_id)
+        if req.active_start_hour == req.active_end_hour:
+            raise ValueError("活跃时段起止小时不能相同。")
+        muse_store = MuseStore(self.state_dir)
+        hbs = muse_store.list_heartbeats(bot_id=clean_id)
+        hb = next((h for h in hbs if h.get("mode") == "autonomous"), None) or (hbs[0] if hbs else None)
+        if hb is None:
+            raise KeyError(f"Bot {clean_id!r} 尚未配置定时巡航。")
+        local_hour = datetime.fromtimestamp(time.time()).hour
+        in_now = _in_active_hours(local_hour, req.active_start_hour, req.active_end_hour)
+        muse_store.update_heartbeat_schedule(
+            str(hb["id"]),
+            active_start_hour=req.active_start_hour,
+            active_end_hour=req.active_end_hour,
+            interval_minutes=req.interval_minutes,
+            enabled=req.enabled,
+            wake_soon=in_now,
         )
         return self.office_live()
 

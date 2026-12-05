@@ -453,6 +453,60 @@ class MuseStore:
                 (float(next_run_at), heartbeat_id),
             )
 
+    def update_heartbeat_schedule(
+        self,
+        heartbeat_id: str,
+        *,
+        active_start_hour: int,
+        active_end_hour: int,
+        interval_minutes: int | None = None,
+        enabled: bool | None = None,
+        wake_soon: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        if not (0 <= active_start_hour <= 23) or not (1 <= active_end_hour <= 24) or active_start_hour == active_end_hour:
+            raise ValueError("活跃时段起止小时无效。")
+        if interval_minutes is not None and (
+            type(interval_minutes) is not int or not (1 <= interval_minutes <= _MAX_INTERVAL_MINUTES)
+        ):
+            raise ValueError(f"心跳间隔必须在 1 到 {_MAX_INTERVAL_MINUTES} 分钟之间。")
+        ts = time.time() if now is None else float(now)
+        with self._db.write() as conn:
+            row = conn.execute("SELECT * FROM bot_heartbeats WHERE id = ?", (heartbeat_id,)).fetchone()
+            if row is None:
+                return None
+            new_interval = interval_minutes if interval_minutes is not None else int(row["interval_minutes"])
+            new_enabled = int(bool(enabled)) if enabled is not None else int(row["enabled"])
+            if enabled is True and not row["enabled"]:
+                active = conn.execute("SELECT count(*) FROM bot_heartbeats WHERE enabled = 1").fetchone()[0]
+                if active >= _MAX_ACTIVE_HEARTBEATS:
+                    raise ValueError(f"最多同时启用 {_MAX_ACTIVE_HEARTBEATS} 个定时心跳。")
+            conn.execute(
+                """
+                UPDATE bot_heartbeats
+                SET active_start_hour = ?,
+                    active_end_hour = ?,
+                    interval_minutes = ?,
+                    enabled = ?
+                WHERE id = ?
+                """,
+                (active_start_hour, active_end_hour, new_interval, new_enabled, heartbeat_id),
+            )
+            if wake_soon and new_enabled == 1:
+                soon = ts + 30.0
+                conn.execute(
+                    """
+                    UPDATE bot_heartbeats
+                    SET next_run_at = CASE WHEN next_run_at > ? THEN ? ELSE next_run_at END,
+                        last_status = CASE WHEN last_status = 'sleep' THEN 'ok' ELSE last_status END,
+                        last_summary = CASE WHEN last_status = 'sleep' THEN '作息已调整，已起身返岗待命。' ELSE last_summary END
+                    WHERE id = ?
+                    """,
+                    (soon, soon, heartbeat_id),
+                )
+            updated = conn.execute("SELECT * FROM bot_heartbeats WHERE id = ?", (heartbeat_id,)).fetchone()
+            return _row_dict(updated) if updated is not None else None
+
     def log_activity(
         self,
         bot_id: str,

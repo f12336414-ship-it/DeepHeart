@@ -73,6 +73,7 @@ from .schemas import (
     ToggleProbeRequest,
     UiProfilePatch,
     UpdateAcpBindingsRequest,
+    UpdateOfficeScheduleRequest,
     UpdatePlaybookRequest,
     UpsertAcpAgentRequest,
     UpsertChannelProbeRequest,
@@ -633,6 +634,11 @@ def create_app(
             "/api/v1/office/bots/{office_bot_id}/wake",
             local_endpoint(service.office_wake_bot, with_binding=False),
             methods=["POST"],
+        ),
+        Route(
+            "/api/v1/office/bots/{office_bot_id}/schedule",
+            local_endpoint(service.office_update_schedule, UpdateOfficeScheduleRequest, with_binding=False),
+            methods=["PUT"],
         ),
         Route(
             "/api/v1/office/bots/{office_bot_id}/playbook",

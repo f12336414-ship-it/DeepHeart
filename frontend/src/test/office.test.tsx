@@ -809,4 +809,35 @@ describe("OfficeWorkspace", () => {
     fireEvent.click(within(editor).getByRole("button", { name: "回滚上一版" }));
     await waitFor(() => expect(rollbackPbSpy).toHaveBeenCalledWith("dafeiyu"));
   });
+
+  it("lets boss switch bot schedule to 24/7 always-on in one click from Coop tab", async () => {
+    vi.spyOn(api, "getOfficeLive").mockResolvedValue(sampleSnapshot);
+    const updatedSnapshot: OfficeLiveSnapshot = {
+      ...sampleSnapshot,
+      bots: sampleSnapshot.bots.map((b) =>
+        b.bot_id === "dafeiyu" && b.heartbeat
+          ? {
+              ...b,
+              state: "slacking",
+              heartbeat: { ...b.heartbeat, active_start_hour: 0, active_end_hour: 24, interval_minutes: 60 },
+            }
+          : b,
+      ),
+    };
+    const schedSpy = vi.spyOn(api, "updateOfficeSchedule").mockResolvedValue(updatedSnapshot);
+
+    render(<OfficeWorkspace onSelectBot={vi.fn()} onOpenApprovals={vi.fn()} onError={vi.fn()} />);
+    const detail = await screen.findByRole("region", { name: "派大星 实时档案" });
+    fireEvent.click(within(detail).getByRole("tab", { name: "协作与作息" }));
+
+    fireEvent.click(within(detail).getByRole("button", { name: "一键设为 7×24 全天不休息" }));
+    await waitFor(() =>
+      expect(schedSpy).toHaveBeenCalledWith("dafeiyu", {
+        active_start_hour: 0,
+        active_end_hour: 24,
+        interval_minutes: expect.any(Number),
+      }),
+    );
+    expect(await within(detail).findByText("7×24 全天无休")).toBeInTheDocument();
+  });
 });

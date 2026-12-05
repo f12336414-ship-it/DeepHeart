@@ -1002,3 +1002,42 @@ def test_create_bot_minimal_payload_auto_generates_id_and_prompt(tmp_path):
         )
         assert blank_res.status_code == 400
 
+
+def test_office_update_schedule_switches_to_24_7_and_wakes_sleeping_bot(tmp_path):
+    from deepheart.scheduling.muse_store import MuseStore
+
+    state = tmp_path / "state"
+    ms = MuseStore(state)
+    hb = ms.upsert_heartbeat(
+        "analyst",
+        prompt="自主巡航",
+        interval_minutes=180,
+        mode="autonomous",
+        active_start_hour=9,
+        active_end_hour=23,
+    )
+    ms.record_run(hb["id"], status="sleep", summary="已下班补觉")
+
+    app = create_app(state)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 5000)) as client:
+        res = client.put(
+            "/api/v1/office/bots/analyst/schedule",
+            json={"active_start_hour": 0, "active_end_hour": 24, "interval_minutes": 60},
+        )
+        assert res.status_code == 200, res.text
+        analyst = next(b for b in res.json()["bots"] if b["bot_id"] == "analyst")
+        assert analyst["heartbeat"]["active_start_hour"] == 0
+        assert analyst["heartbeat"]["active_end_hour"] == 24
+        assert analyst["heartbeat"]["interval_minutes"] == 60
+        assert analyst["state"] != "sleeping"
+
+    with TestClient(app, base_url="http://example.com", client=("127.0.0.1", 5000)) as non_local:
+        assert (
+            non_local.put(
+                "/api/v1/office/bots/analyst/schedule",
+                json={"active_start_hour": 0, "active_end_hour": 24},
+            ).status_code
+            == 403
+        )
+
+

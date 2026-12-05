@@ -105,6 +105,19 @@ export const api = {
       method: "POST",
       body: "{}",
     }),
+  updateOfficeSchedule: (
+    botId: string,
+    body: {
+      active_start_hour: number;
+      active_end_hour: number;
+      interval_minutes?: number;
+      enabled?: boolean;
+    },
+  ) =>
+    requestJson<OfficeLiveSnapshot>(`/api/v1/office/bots/${encodeURIComponent(botId)}/schedule`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
   upsertOfficeProbe: (body: {
     probe_id: string;
     name: string;

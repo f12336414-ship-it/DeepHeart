@@ -333,3 +333,10 @@ class UpdatePlaybookRequest(_StrictModel):
 
 class RollbackPlaybookRequest(_StrictModel):
     target_version: int | None = Field(default=None, ge=1)
+
+
+class UpdateOfficeScheduleRequest(_StrictModel):
+    active_start_hour: int = Field(ge=0, le=23)
+    active_end_hour: int = Field(ge=1, le=24)
+    interval_minutes: int | None = Field(default=None, ge=1, le=1440)
+    enabled: bool | None = None

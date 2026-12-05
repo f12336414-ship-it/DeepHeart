@@ -235,6 +235,7 @@ export function OfficeWorkspace({
   const [playbookReason, setPlaybookReason] = useState("");
   const [loadingPlaybook, setLoadingPlaybook] = useState(false);
   const loadedPlaybookKeyRef = useRef<string | null>(null);
+  const [scheduleDraft, setScheduleDraft] = useState({ start: 9, end: 23, interval: 60 });
 
   // Channel probe add form
   const [showAddProbe, setShowAddProbe] = useState(false);
@@ -352,6 +353,13 @@ export function OfficeWorkspace({
     setActionNotice(null);
     setConfirmDeleteBotId(null);
     if (!selectedBot) return;
+    if (selectedBot.heartbeat) {
+      setScheduleDraft({
+        start: selectedBot.heartbeat.active_start_hour,
+        end: selectedBot.heartbeat.active_end_hour,
+        interval: selectedBot.heartbeat.interval_minutes,
+      });
+    }
     if (selectedBot.bot_id !== "dafeiyu") {
       setDelegationForm((prev) => ({
         ...prev,
@@ -375,6 +383,21 @@ export function OfficeWorkspace({
       }
     }
   }, [selectedBot?.bot_id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Also keep scheduleDraft in sync when heartbeat values refresh
+  useEffect(() => {
+    if (!selectedBot?.heartbeat) return;
+    setScheduleDraft({
+      start: selectedBot.heartbeat.active_start_hour,
+      end: selectedBot.heartbeat.active_end_hour,
+      interval: selectedBot.heartbeat.interval_minutes,
+    });
+  }, [
+    selectedBot?.bot_id,
+    selectedBot?.heartbeat?.active_start_hour,
+    selectedBot?.heartbeat?.active_end_hour,
+    selectedBot?.heartbeat?.interval_minutes,
+  ]);
 
   // Lazily fetch BotDetail when opening the Persona & Tools tab
   useEffect(() => {
@@ -1457,11 +1480,15 @@ export function OfficeWorkspace({
                   {selectedBot.heartbeat ? (
                     <div className="office-schedule-box">
                       <div className="office-schedule-row">
-                        <span>拟人作息</span>
-                        <span className="mono">
-                          {String(selectedBot.heartbeat.active_start_hour).padStart(2, "0")}:00–
-                          {String(selectedBot.heartbeat.active_end_hour).padStart(2, "0")}:00（约{" "}
-                          {selectedBot.heartbeat.interval_minutes} 分/轮）
+                        <span>{t("office.schedule.title")}</span>
+                        <span className="row-inline" style={{ gap: 6 }}>
+                          {selectedBot.heartbeat.active_start_hour === 0 && selectedBot.heartbeat.active_end_hour === 24 ? (
+                            <span className="badge running">{t("office.schedule.allDayBadge")}</span>
+                          ) : null}
+                          <span className="mono">
+                            {String(selectedBot.heartbeat.active_start_hour).padStart(2, "0")}:00–
+                            {String(selectedBot.heartbeat.active_end_hour).padStart(2, "0")}:00 ({selectedBot.heartbeat.interval_minutes}m)
+                          </span>
                         </span>
                       </div>
                       <div className="office-schedule-row">
@@ -1478,6 +1505,121 @@ export function OfficeWorkspace({
                           {selectedBot.heartbeat.run_count} 次 · {selectedBot.custom_tools_count} 个自建工具
                         </span>
                       </div>
+                      <form
+                        style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 6, borderTop: "1px dashed var(--border)" }}
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const s = Math.max(0, Math.min(23, Math.trunc(Number(scheduleDraft.start))));
+                          const endH = Math.max(1, Math.min(24, Math.trunc(Number(scheduleDraft.end))));
+                          const iv = Math.max(1, Math.min(1440, Math.trunc(Number(scheduleDraft.interval) || 60)));
+                          if (s === endH) {
+                            onError("活跃时段起止小时不能相同");
+                            return;
+                          }
+                          void runOfficeAction(
+                            `schedule:${selectedBot.bot_id}`,
+                            () =>
+                              api.updateOfficeSchedule(selectedBot.bot_id, {
+                                active_start_hour: s,
+                                active_end_hour: endH,
+                                interval_minutes: iv,
+                              }),
+                            t("office.schedule.savedNotice", {
+                              name: selectedBot.name,
+                              start: String(s).padStart(2, "0"),
+                              end: String(endH).padStart(2, "0"),
+                            }),
+                          );
+                        }}
+                      >
+                        <div className="office-probe-form-grid">
+                          <label className="office-form-field">
+                            <span>{t("office.schedule.startHour")}</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={23}
+                              className="input"
+                              value={scheduleDraft.start}
+                              onChange={(e) =>
+                                setScheduleDraft((p) => ({ ...p, start: Number(e.target.value) }))
+                              }
+                            />
+                          </label>
+                          <label className="office-form-field">
+                            <span>{t("office.schedule.endHour")}</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={24}
+                              className="input"
+                              value={scheduleDraft.end}
+                              onChange={(e) =>
+                                setScheduleDraft((p) => ({ ...p, end: Number(e.target.value) }))
+                              }
+                            />
+                          </label>
+                          <label className="office-form-field">
+                            <span>{t("office.schedule.interval")}</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={1440}
+                              className="input"
+                              value={scheduleDraft.interval}
+                              onChange={(e) =>
+                                setScheduleDraft((p) => ({ ...p, interval: Number(e.target.value) }))
+                              }
+                            />
+                          </label>
+                        </div>
+                        <div className="row-inline" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                          {selectedBot.heartbeat.active_start_hour === 0 && selectedBot.heartbeat.active_end_hour === 24 ? (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={Boolean(busyTaskId)}
+                              onClick={() =>
+                                void runOfficeAction(
+                                  `schedule-day:${selectedBot.bot_id}`,
+                                  () =>
+                                    api.updateOfficeSchedule(selectedBot.bot_id, {
+                                      active_start_hour: 9,
+                                      active_end_hour: 23,
+                                      interval_minutes: scheduleDraft.interval || selectedBot.heartbeat?.interval_minutes || 60,
+                                    }),
+                                  t("office.schedule.savedNotice", { name: selectedBot.name, start: "09", end: "23" }),
+                                )
+                              }
+                            >
+                              {t("office.schedule.restoreDaytime")}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn btn-primary"
+                              disabled={Boolean(busyTaskId)}
+                              onClick={() =>
+                                void runOfficeAction(
+                                  `schedule-247:${selectedBot.bot_id}`,
+                                  () =>
+                                    api.updateOfficeSchedule(selectedBot.bot_id, {
+                                      active_start_hour: 0,
+                                      active_end_hour: 24,
+                                      interval_minutes: scheduleDraft.interval || selectedBot.heartbeat?.interval_minutes || 60,
+                                    }),
+                                  t("office.schedule.savedNotice", { name: selectedBot.name, start: "00", end: "24" }),
+                                )
+                              }
+                            >
+                              {t("office.schedule.enable247")}
+                            </button>
+                          )}
+                          <button type="submit" className="btn" disabled={Boolean(busyTaskId)}>
+                            {t("office.schedule.save")}
+                          </button>
+                        </div>
+                      </form>
                     </div>
                   ) : (
                     <div className="office-zone-empty" style={{ textAlign: "left" }}>
