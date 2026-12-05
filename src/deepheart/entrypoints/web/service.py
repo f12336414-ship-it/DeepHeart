@@ -19,7 +19,7 @@ from uuid import uuid4
 from deepheart.capabilities.documents.office_files import MAX_DELIVERABLE_BYTES
 from deepheart.capabilities.registry import CapabilityRegistry
 from deepheart.bots.recipes import approve_import, export_recipe, import_recipe, inspect_import
-from deepheart.bots.registry import BotCard, BotRegistry
+from deepheart.bots.registry import BotCard, BotRegistry, RegistryConflict
 from deepheart.bots import community
 from deepheart.capabilities.coding.runner import (
     ToolBlockedError,
@@ -73,12 +73,15 @@ from .schemas import (
     ImportRecipeRequest,
     IngestWebhookRequest,
     InspectAcpRequest,
+    OfficeHealthCheckRequest,
+    OfficeHealthRepairRequest,
     ProbeAcpAgentRequest,
     ProposeVersionRequest,
     PublishTaskRequest,
     QuickSetupAcpRequest,
     RejectCandidateRequest,
     ResumeTaskRequest,
+    RollbackPlaybookRequest,
     RunProbeRequest,
     StartAcpAuthRequest,
     SteerTaskRequest,
@@ -89,6 +92,7 @@ from .schemas import (
     ToggleProbeRequest,
     UiProfilePatch,
     UpdateAcpBindingsRequest,
+    UpdatePlaybookRequest,
     UpsertAcpAgentRequest,
     UpsertChannelProbeRequest,
     VersionActionRequest,
@@ -96,6 +100,7 @@ from .schemas import (
 
 
 def _card_dict(card: BotCard, registry: BotRegistry) -> dict[str, Any]:
+    is_builtin = registry.is_builtin(card.bot_id)
     return {
         "bot_id": card.bot_id,
         "name": card.name,
@@ -109,6 +114,8 @@ def _card_dict(card: BotCard, registry: BotRegistry) -> dict[str, Any]:
         "version": card.version,
         "model_tier": card.model_tier,
         "routing_tier": card.routing_tier,
+        "is_builtin": is_builtin,
+        "can_delete": not is_builtin,
     }
 
 
@@ -952,9 +959,11 @@ class WebControlService:
         recent_feed: list[dict[str, Any]] = []
         office_probes: list[dict[str, Any]] = []
         office_delegations: list[dict[str, Any]] = []
+        open_incidents_by_bot: dict[str, list[dict[str, Any]]] = {}
         bot_names = {card.bot_id: card.name for card in cards}
 
         if muse_store is not None:
+            open_incidents_by_bot = muse_store.open_incidents_by_bot()
             for hb in muse_store.list_heartbeats():
                 bid = hb["bot_id"]
                 existing = heartbeats_by_bot.get(bid)
@@ -1182,8 +1191,8 @@ class WebControlService:
                     state = "sleeping"
                     zone = "bedroom"
                     is_working = False
-                    activity_label = "下班睡觉中"
-                    speech_bubble = f"已下班钻被窝补觉啦（{start_h:02d}:00–{end_h:02d}:00 上班）"
+                    activity_label = "趴工位打盹"
+                    speech_bubble = f"已下班趴工位补觉啦（{start_h:02d}:00–{end_h:02d}:00 上班）"
                 elif last_status in {"script_error", "timeout", "failed", "blocked_dlp"} and (
                     last_run_at is None or ts - last_run_at <= 7200
                 ):
@@ -1217,26 +1226,70 @@ class WebControlService:
                     if hb.get("last_summary"):
                         speech_bubble = _safe_office_text(hb.get("last_summary"), limit=110)
                     else:
-                        speech_bubble = f"在茶水间歇会儿喝杯咖啡，约 {next_in_min} 分钟后继续巡航开工"
+                        speech_bubble = f"在工位偷闲喝杯咖啡，约 {next_in_min} 分钟后继续巡航开工"
             else:
                 state = "slacking"
                 zone = "lounge"
                 is_working = False
                 if card.bot_id == "coder":
-                    activity_label = "没需求·擦键盘摸鱼"
+                    activity_label = "没需求·工位擦键盘"
                 elif card.bot_id == "reviewer":
-                    activity_label = "等交作业·喝茶摸鱼"
+                    activity_label = "等交作业·工位摸鱼"
                 else:
-                    activity_label = "待命·茶水间摸鱼"
+                    activity_label = "待命·工位摸鱼"
                 if usage.last_used > 0:
-                    speech_bubble = "刚忙完一阵，正在茶水间泡咖啡等老板派活～"
+                    speech_bubble = "刚忙完一阵，正在工位喝咖啡等老板派活～"
                 else:
-                    speech_bubble = "今天还没收到新派单，正在茶水间快乐摸鱼中～"
+                    speech_bubble = "今天还没收到新派单，正在工位带薪摸鱼中～"
+
+            raw_incidents = open_incidents_by_bot.get(card.bot_id, [])
+            if raw_incidents:
+                from deepheart.workflows.bot_health import describe_incident_repair
+            else:
+                describe_incident_repair = None
+            safe_incidents = [
+                {
+                    "incident_key": str(inc["incident_key"]),
+                    "source_kind": str(inc["source_kind"]),
+                    "source_id": str(inc["source_id"]),
+                    "severity": str(inc["severity"]),
+                    "status": str(inc["status"]),
+                    "error_code": str(inc["error_code"]),
+                    "summary": _safe_office_text(inc.get("summary"), limit=200),
+                    "recovery_hint": _safe_office_text(inc.get("recovery_hint"), limit=180),
+                    "consecutive_failures": int(inc.get("consecutive_failures") or 1),
+                    "heal_attempts": int(inc.get("heal_attempts") or 0),
+                    "max_heal_attempts": int(inc.get("max_heal_attempts") or 0),
+                    "notified_count": int(inc.get("notified_count") or 0),
+                    "last_notified_at": float(inc["last_notified_at"]) if inc.get("last_notified_at") is not None else None,
+                    "last_seen_at": float(inc.get("last_seen_at") or ts),
+                    "repair": describe_incident_repair(inc) if describe_incident_repair is not None else None,
+                }
+                for inc in raw_incidents
+            ]
+            if any(inc["status"] == "needs_boss" for inc in safe_incidents):
+                health_status = "sick"
+                health_headline = "生病需老板介入"
+            elif safe_incidents:
+                health_status = "healing"
+                health_headline = "后台自动恢复中"
+            else:
+                health_status = "healthy"
+                health_headline = "健康在线"
+
+            if card.status == "active" and health_status == "sick" and state in {"slacking", "sleeping"}:
+                state = "error"
+                zone = "workshop"
+                is_working = False
+                activity_label = "生病待救·需老板介入"
+                speech_bubble = safe_incidents[0]["summary"] or speech_bubble
 
             summary_counts[state] += 1
             if card.status == "active":
                 summary_counts["total_active"] += 1
+                summary_counts[f"health_{health_status}"] += 1
 
+            is_builtin = registry.is_builtin(card.bot_id)
             office_bots.append(
                 {
                     "bot_id": card.bot_id,
@@ -1245,6 +1298,8 @@ class WebControlService:
                     "status": card.status,
                     "version": card.version,
                     "routing_tier": card.routing_tier,
+                    "is_builtin": is_builtin,
+                    "can_delete": not is_builtin,
                     "ui_profile": asdict(profile),
                     "active_tasks_count": len(bot_tasks),
                     "state": state,
@@ -1259,6 +1314,12 @@ class WebControlService:
                     "today_stats": today_stats,
                     "custom_tools_count": custom_tool_counts.get(card.bot_id, 0),
                     "recent_activities": recent_acts,
+                    "growth": muse_store.growth_diagnosis(card.bot_id, now=ts) if muse_store is not None else None,
+                    "health": {
+                        "status": health_status,
+                        "headline": health_headline,
+                        "incidents": safe_incidents,
+                    },
                 }
             )
 
@@ -1295,6 +1356,8 @@ class WebControlService:
                 "sleeping": summary_counts["sleeping"],
                 "error": summary_counts["error"],
                 "archived": summary_counts["archived"],
+                "sick": summary_counts["health_sick"],
+                "healing": summary_counts["health_healing"],
                 "online_workers": sum(int(pool.get("online") or 0) for pool in queue_workers.values()),
                 "probes_total": len(office_probes),
                 "probes_enabled": sum(1 for p in office_probes if p["enabled"]),
@@ -1491,6 +1554,97 @@ class WebControlService:
         snapshot = self.office_live()
         return {**snapshot, "delegation": delegation}
 
+    def office_check_health(self, req: OfficeHealthCheckRequest) -> dict[str, Any]:
+        from deepheart.workflows.bot_health import sweep_bot_health
+
+        report = sweep_bot_health(
+            self.state_dir,
+            stores=self._stores,
+            bot_id=req.bot_id.strip() if req.bot_id else None,
+            active_probe=True,
+        )
+        return {"report": report, "office": self.office_live()}
+
+    def office_repair_health_incident(self, req: OfficeHealthRepairRequest) -> dict[str, Any]:
+        from deepheart.workflows.bot_health import repair_health_incident
+
+        res = repair_health_incident(
+            self.state_dir,
+            bot_id=req.bot_id.strip(),
+            incident_key=req.incident_key.strip(),
+            mode=req.mode,
+            cookies=req.cookies,
+            token=req.token,
+            account=req.account,
+            secret=req.secret,
+            provider=req.provider,
+            stores=self._stores,
+        )
+        return {"result": res, "office": self.office_live()}
+
+    def office_resolve_health_incident(self, incident_key: str) -> dict[str, Any]:
+        muse_store = MuseStore(self.state_dir)
+        prev = muse_store.resolve_health_incident(
+            incident_key,
+            summary="老板已手动确认并处理完成",
+        )
+        if prev is None:
+            raise KeyError(f"找不到未关闭的健康告警 {incident_key!r}")
+        muse_store.log_activity(
+            str(prev["bot_id"]),
+            heartbeat_id=None,
+            action_type="health_ok",
+            goal="老板手动处理完成",
+            status="ok",
+            summary=f"老板已确认解除告警：{prev['summary']}",
+        )
+        return self.office_live()
+
+    def office_get_playbook(self, bot_id: str) -> dict[str, Any]:
+        clean_id = bot_id.strip()
+        self._registry().get(clean_id)
+        muse_store = MuseStore(self.state_dir)
+        return {
+            "bot_id": clean_id,
+            "current": muse_store.get_playbook(clean_id),
+            "versions": muse_store.list_playbook_versions(clean_id, limit=10),
+        }
+
+    def office_update_playbook(self, bot_id: str, req: UpdatePlaybookRequest) -> dict[str, Any]:
+        from deepheart.workflows.muse import _scan_egress_secrets
+
+        clean_id = bot_id.strip()
+        self._registry().get(clean_id)
+        if hits := _scan_egress_secrets(req.content, include_paths=False):
+            raise ValueError(f"Playbook 内容命中敏感凭据拦截规则（{', '.join(hits)}），请先移除密钥或 Token。")
+        muse_store = MuseStore(self.state_dir)
+        saved = muse_store.update_playbook(
+            clean_id,
+            req.content,
+            reason=req.reason,
+            source="owner",
+        )
+        return {
+            "bot_id": clean_id,
+            "current": saved,
+            "versions": muse_store.list_playbook_versions(clean_id, limit=10),
+            "office": self.office_live(),
+        }
+
+    def office_rollback_playbook(self, bot_id: str, req: RollbackPlaybookRequest) -> dict[str, Any]:
+        clean_id = bot_id.strip()
+        self._registry().get(clean_id)
+        muse_store = MuseStore(self.state_dir)
+        rolled = muse_store.rollback_playbook(clean_id, target_version=req.target_version)
+        if rolled is None:
+            raise ValueError("没有可回滚的历史 Playbook 版本。")
+        return {
+            "bot_id": clean_id,
+            "current": rolled,
+            "versions": muse_store.list_playbook_versions(clean_id, limit=10),
+            "office": self.office_live(),
+        }
+
     def office_approve_task(self, task_id: str, req: ApproveTaskRequest) -> dict[str, Any]:
         self._channels.approve(task_id, **req.model_dump(exclude_defaults=True))
         return self.office_live()
@@ -1674,6 +1828,52 @@ class WebControlService:
             raise PermissionError("Review the imported recipe before activating the bot")
         registry.set_archived(bot_id, False)
         return self.get_bot(bot_id)
+
+    def delete_bot(self, bot_id: str) -> dict[str, Any]:
+        from deepheart.runtime.errors import TaskNotFound
+        from deepheart.scheduling.capability_grants import CapabilityGrants
+        from deepheart.scheduling.scheduler import TaskConflict
+
+        registry = self._registry()
+        registry.get(bot_id)
+        if registry.is_builtin(bot_id):
+            raise PermissionError(f"内置核心 Bot {bot_id!r} 不允许删除，可使用归档功能隐藏。")
+
+        active_tasks = self._queue().active_tasks()
+        matching_tasks = [
+            task
+            for task in active_tasks
+            if isinstance(task.payload, dict) and task.payload.get("bot_id") == bot_id
+        ]
+        if any(task.status in {"queued", "running"} for task in matching_tasks):
+            raise RegistryConflict("该 Bot 仍有排队或执行中的任务，请先取消或等待完成后再删除。")
+
+        for task in matching_tasks:
+            if task.status == "paused":
+                try:
+                    self._channels.cancel(task.task_id, operation_id=f"delete-bot:{bot_id}:{task.task_id}")
+                except (TaskConflict, TaskNotFound, ValueError):
+                    pass
+
+        deleted_card = registry.delete(bot_id)
+        cleaned = MuseStore(self.state_dir).purge_bot(bot_id)
+        profile_removed = self._profiles.remove(bot_id)
+        cap_grants = 0
+        grants_db = CapabilityGrants(self.state_dir).db
+        with grants_db.write() as conn:
+            cap_grants = int(
+                conn.execute("DELETE FROM capability_permissions WHERE bot_id = ?", (bot_id,)).rowcount or 0
+            )
+        return {
+            "deleted": True,
+            "bot_id": deleted_card.bot_id,
+            "name": deleted_card.name,
+            "cleaned": {
+                **cleaned,
+                "ui_profile": int(profile_removed),
+                "capability_grants": cap_grants,
+            },
+        }
 
     def export_bot_recipe(self, bot_id: str) -> dict[str, Any]:
         card = self._registry().get(bot_id)

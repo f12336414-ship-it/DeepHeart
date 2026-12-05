@@ -272,11 +272,16 @@ describe("OfficeWorkspace", () => {
       <OfficeWorkspace onSelectBot={onSelectBot} onOpenApprovals={onOpenApprovals} onError={vi.fn()} />,
     );
 
-    expect(await screen.findByRole("region", { name: "工位区 · 埋头干活" })).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "茶水间 · 摸鱼歇会儿" })).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "汇报区与维修进化间" })).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "休息室 · 下班睡觉" })).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent("当前 1 位干活中 · 1 位茶水间摸鱼 · 1 位睡觉中 · 1 位等老板拍板");
+    expect(await screen.findByRole("region", { name: "全员工位区" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "数字员工实时办公室平面图" })).toBeInTheDocument();
+    expect(container.querySelector(".office-scene-svg")).not.toBeNull();
+    expect(container.querySelectorAll(".office-actor")).toHaveLength(4);
+    expect(screen.getByRole("region", { name: "蟹老板总控台与算力机房" })).toBeInTheDocument();
+    expect(screen.getByText("⚡ 干活中")).toBeInTheDocument();
+    expect(screen.getByText("☕ 摸鱼中")).toBeInTheDocument();
+    expect(screen.getByText("🌙 打盹中")).toBeInTheDocument();
+    expect(screen.getByText("✋ 等拍板")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("当前 1 位工位干活 · 1 位工位摸鱼 · 1 位工位打盹 · 1 位等老板拍板");
 
     // Defaults to selecting dafeiyu; detail panel reflects its Playbook & stats + wake button
     const detail = screen.getByRole("region", { name: "派大星 实时档案" });
@@ -357,7 +362,7 @@ describe("OfficeWorkspace", () => {
           status: "completed",
           result_summary: "已整理 3 个高星项目摘要",
           created_at: 1796397500,
-          updated_at: 1796397800,
+          updated_at: 1796398000,
         },
       ],
     };
@@ -366,9 +371,12 @@ describe("OfficeWorkspace", () => {
     const toggleSpy = vi.spyOn(api, "toggleOfficeProbe").mockResolvedValue(withChannels);
     const upsertSpy = vi.spyOn(api, "upsertOfficeProbe").mockResolvedValue(withChannels);
 
-    render(<OfficeWorkspace onSelectBot={vi.fn()} onOpenApprovals={vi.fn()} onError={vi.fn()} />);
+    const { container } = render(
+      <OfficeWorkspace onSelectBot={vi.fn()} onOpenApprovals={vi.fn()} onError={vi.fn()} />,
+    );
 
     const channelPanel = await screen.findByRole("region", { name: "全渠道探针与派单协同" });
+    expect(container.querySelector(".office-delegation-beam")).not.toBeNull();
     expect(within(channelPanel).getByText("AI 热点榜")).toBeInTheDocument();
     expect(within(channelPanel).getByText(/派大星 → Analyst/)).toBeInTheDocument();
     expect(within(channelPanel).getByText("回执：已整理 3 个高星项目摘要")).toBeInTheDocument();
@@ -402,5 +410,403 @@ describe("OfficeWorkspace", () => {
         }),
       ),
     );
+  });
+
+  it("supports per-employee direct dispatch, delegation, persona edit, and primary/archive actions", async () => {
+    vi.spyOn(api, "getOfficeLive").mockResolvedValue(sampleSnapshot);
+    const submitSpy = vi.spyOn(api, "submitReadonly").mockResolvedValue({} as never);
+    const dlgSpy = vi.spyOn(api, "dispatchOfficeDelegation").mockResolvedValue(sampleSnapshot);
+    const profileSpy = vi.spyOn(api, "updateBotProfile").mockResolvedValue({
+      bot_id: "dafeiyu",
+      ui_profile: { shape: "orbit", color: "rose", primary: true },
+    });
+    const archiveSpy = vi.spyOn(api, "archiveBot").mockResolvedValue({} as never);
+    const getBotSpy = vi.spyOn(api, "getBot").mockResolvedValue({
+      bot_id: "dafeiyu",
+      direct_task_mode: "readonly",
+      name: "派大星",
+      duty: "陪蟹老板干活与自主运营",
+      system_prompt: "旧版人设指令",
+      tools: [],
+      effective_tools: ["web_search", "browser_read"],
+      permissions: [],
+      lifecycle: "persistent",
+      status: "active",
+      version: 3,
+      model_tier: "workhorse",
+      routing_tier: "workhorse",
+      usage: { bot_id: "dafeiyu", task_id: null, last_used: 0, cooling: "active", pinned: false },
+      ui_profile: { shape: "orbit", color: "rose", primary: false },
+      active_tasks_count: 0,
+      quarantined_import: null,
+      versions: [],
+      performance: [],
+      optimization_trials: [],
+      skills: [],
+    });
+    const proposeSpy = vi.spyOn(api, "proposeBotVersion").mockResolvedValue({
+      bot_id: "dafeiyu",
+      direct_task_mode: "readonly",
+      name: "派大星",
+      duty: "全渠道变现总管",
+      system_prompt: "新版人设指令",
+      tools: [],
+      effective_tools: ["web_search"],
+      permissions: [],
+      lifecycle: "persistent",
+      status: "active",
+      version: 4,
+      model_tier: "reasoning",
+      routing_tier: "reasoning",
+      usage: { bot_id: "dafeiyu", task_id: null, last_used: 0, cooling: "active", pinned: false },
+      ui_profile: { shape: "orbit", color: "rose", primary: false },
+      active_tasks_count: 0,
+      quarantined_import: null,
+      versions: [],
+      performance: [],
+      optimization_trials: [],
+      skills: [],
+    });
+
+    render(<OfficeWorkspace onSelectBot={vi.fn()} onOpenApprovals={vi.fn()} onError={vi.fn()} />);
+
+    const detail = await screen.findByRole("region", { name: "派大星 实时档案" });
+
+    // Direct quick-assign from Tab 1 (直接交代活)
+    fireEvent.change(within(detail).getByPlaceholderText(/帮我查一下 GitHub/), {
+      target: { value: "帮我查一下 AI Agent 今日趋势并写摘要" },
+    });
+    fireEvent.click(within(detail).getByRole("button", { name: "直接派活" }));
+    await waitFor(() =>
+      expect(submitSpy).toHaveBeenCalledWith(
+        { request: "帮我查一下 AI Agent 今日趋势并写摘要", bot_id: "dafeiyu" },
+        true,
+      ),
+    );
+
+    // Tab 2: 协作与作息 (cross-bot delegation dispatch)
+    fireEvent.click(within(detail).getByRole("tab", { name: "协作与作息" }));
+    fireEvent.change(within(detail).getByPlaceholderText(/描述明确验收目标/), {
+      target: { value: "核查高热开源仓库并整理卖点" },
+    });
+    fireEvent.click(within(detail).getByRole("button", { name: "发送协作任务单" }));
+    await waitFor(() =>
+      expect(dlgSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          from_bot_id: "dafeiyu",
+          to_bot_id: "analyst",
+          goal: "核查高热开源仓库并整理卖点",
+        }),
+      ),
+    );
+
+    // Tab 3: 人设与能力 (load + save new bot version)
+    fireEvent.click(within(detail).getByRole("tab", { name: "人设与能力" }));
+    await waitFor(() => expect(getBotSpy).toHaveBeenCalledWith("dafeiyu"));
+    fireEvent.change(within(detail).getByLabelText("岗位职责"), {
+      target: { value: "全渠道变现总管" },
+    });
+    fireEvent.change(within(detail).getByLabelText("员工人设与工作指令 (System Prompt)"), {
+      target: { value: "新版人设指令" },
+    });
+    fireEvent.click(within(detail).getByRole("button", { name: "保存新版本并生效" }));
+    await waitFor(() =>
+      expect(proposeSpy).toHaveBeenCalledWith(
+        "dafeiyu",
+        expect.objectContaining({
+          expected_version: 3,
+          duty: "全渠道变现总管",
+          system_prompt: "新版人设指令",
+          promote_immediately: true,
+        }),
+      ),
+    );
+
+    // Set Primary & Archive actions
+    fireEvent.click(within(detail).getByRole("button", { name: "设为主助手" }));
+    await waitFor(() => expect(profileSpy).toHaveBeenCalledWith("dafeiyu", { primary: true }));
+
+    fireEvent.click(within(detail).getByRole("button", { name: "归档放假" }));
+    await waitFor(() => expect(archiveSpy).toHaveBeenCalledWith("dafeiyu"));
+  });
+
+  it("displays sick badges and allows health check sweep and manual incident resolution", async () => {
+    const sickSnapshot: OfficeLiveSnapshot = {
+      ...sampleSnapshot,
+      summary: {
+        ...sampleSnapshot.summary,
+        sick: 1,
+        error: 1,
+        slacking: 0,
+      },
+      bots: sampleSnapshot.bots.map((b) =>
+        b.bot_id === "dafeiyu"
+          ? {
+              ...b,
+              state: "error",
+              zone: "workshop",
+              activity_label: "生病待救·需老板介入",
+              speech_bubble: "qq.com 邮箱授权失败，请核对授权码",
+              health: {
+                status: "sick",
+                headline: "生病需老板介入",
+                incidents: [
+                  {
+                    incident_key: "mail:sub-1",
+                    source_kind: "mail_subscription",
+                    source_id: "sub-1",
+                    severity: "sick",
+                    status: "needs_boss",
+                    error_code: "imap_auth_failed",
+                    summary: "qq.com 邮箱授权失败，请核对授权码",
+                    recovery_hint: "请在授权页重新核对 IMAP 授权码。",
+                    consecutive_failures: 2,
+                    heal_attempts: 2,
+                    max_heal_attempts: 2,
+                    notified_count: 1,
+                    last_notified_at: 1796397900,
+                    last_seen_at: 1796398000,
+                    repair: {
+                      kind: "github_auth",
+                      platform: "github",
+                      platform_label: "GitHub",
+                      login_url: "https://github.com/login",
+                      session_name: "github-com",
+                      supports_window: true,
+                      supports_cookies: true,
+                      supports_token: true,
+                      supports_imap: false,
+                      cookie_hint: "推荐直接填写 GitHub Personal Access Token。",
+                      command_hint: null,
+                    },
+                  },
+                ],
+              },
+            }
+          : b,
+      ),
+    };
+    const healthySnapshot: OfficeLiveSnapshot = {
+      ...sampleSnapshot,
+      bots: sampleSnapshot.bots.map((b) =>
+        b.bot_id === "dafeiyu" ? { ...b, health: { status: "healthy", headline: "健康在线", incidents: [] } } : b,
+      ),
+    };
+
+    vi.spyOn(api, "getOfficeLive").mockResolvedValue(sickSnapshot);
+    const checkSpy = vi
+      .spyOn(api, "checkOfficeHealth")
+      .mockResolvedValue({ report: { checked_bots: 4 }, office: sickSnapshot });
+    const repairSpy = vi
+      .spyOn(api, "repairOfficeHealth")
+      .mockResolvedValue({
+        result: { started: true, mode: "token", message: "GitHub Token 校验通过并已保存！" },
+        office: healthySnapshot,
+      });
+    const resolveSpy = vi.spyOn(api, "resolveOfficeHealthIncident").mockResolvedValue(healthySnapshot);
+
+    render(<OfficeWorkspace onSelectBot={vi.fn()} onOpenApprovals={vi.fn()} onError={vi.fn()} />);
+
+    expect(await screen.findByText("🤒 生病求救")).toBeInTheDocument();
+    const alertBox = screen.getByRole("region", { name: "员工健康告警" });
+    expect(within(alertBox).getByText("已 QQ 呼叫老板")).toBeInTheDocument();
+    expect(within(alertBox).getByText(/qq.com 邮箱授权失败/)).toBeInTheDocument();
+
+    // Auto-expanded repair guide displays official login URL, browser window button & token form
+    const repairPanel = within(alertBox).getByLabelText("故障修复操作");
+    expect(within(repairPanel).getByRole("link", { name: /打开官网登录页/ })).toHaveAttribute(
+      "href",
+      "https://github.com/login",
+    );
+    expect(within(repairPanel).getByRole("button", { name: "弹出本机浏览器登录" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "全员体检" }));
+    await waitFor(() => expect(checkSpy).toHaveBeenCalledWith());
+
+    fireEvent.change(within(repairPanel).getByLabelText("GitHub Personal Access Token"), {
+      target: { value: "ghp_demo123" },
+    });
+    fireEvent.click(within(repairPanel).getByRole("button", { name: "验证并保存 Token" }));
+    await waitFor(() =>
+      expect(repairSpy).toHaveBeenCalledWith({
+        bot_id: "dafeiyu",
+        incident_key: "mail:sub-1",
+        mode: "token",
+        token: "ghp_demo123",
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("region", { name: "员工健康告警" })).not.toBeInTheDocument());
+    expect(resolveSpy).not.toHaveBeenCalled();
+  });
+
+  it("allows deleting custom bots with inline confirmation while hiding delete on builtin bots", async () => {
+    const withMeta: OfficeLiveSnapshot = {
+      ...sampleSnapshot,
+      bots: sampleSnapshot.bots.map((b) => ({
+        ...b,
+        is_builtin: b.bot_id === "coder" || b.bot_id === "analyst",
+        can_delete: b.bot_id !== "coder" && b.bot_id !== "analyst",
+      })),
+    };
+    const afterDelete: OfficeLiveSnapshot = {
+      ...withMeta,
+      bots: withMeta.bots.filter((b) => b.bot_id !== "dafeiyu"),
+    };
+
+    vi.spyOn(api, "getOfficeLive")
+      .mockResolvedValueOnce(withMeta)
+      .mockResolvedValue(afterDelete);
+    vi.spyOn(api, "getBot").mockResolvedValue({
+      bot_id: "dafeiyu",
+      direct_task_mode: "readonly",
+      name: "派大星",
+      duty: "自主运营",
+      system_prompt: "prompt",
+      tools: [],
+      effective_tools: [],
+      permissions: [],
+      lifecycle: "persistent",
+      status: "active",
+      version: 1,
+      model_tier: "fast",
+      routing_tier: "fast",
+      is_builtin: false,
+      can_delete: true,
+      usage: { bot_id: "dafeiyu", task_id: null, last_used: 0, cooling: "active", pinned: false },
+      ui_profile: { shape: "circle", color: "rose", primary: false },
+      active_tasks_count: 0,
+      quarantined_import: null,
+      versions: [],
+      performance: [],
+      optimization_trials: [],
+      skills: [],
+    });
+    const deleteSpy = vi.spyOn(api, "deleteBot").mockResolvedValue({
+      deleted: true,
+      bot_id: "dafeiyu",
+      name: "派大星",
+      cleaned: { heartbeats: 1, probes: 0, incidents: 0, ui_profile: 1 },
+    });
+    const onRefreshBots = vi.fn();
+
+    render(
+      <OfficeWorkspace
+        onSelectBot={vi.fn()}
+        onOpenApprovals={vi.fn()}
+        onRefreshBots={onRefreshBots}
+        onError={vi.fn()}
+      />,
+    );
+
+    const detail = await screen.findByRole("region", { name: "派大星 实时档案" });
+    fireEvent.click(within(detail).getByRole("button", { name: "删除" }));
+    expect(within(detail).getByText(/确认彻底删除「/)).toBeInTheDocument();
+
+    fireEvent.click(within(detail).getByRole("button", { name: "确认彻底删除" }));
+    await waitFor(() => expect(deleteSpy).toHaveBeenCalledWith("dafeiyu"));
+    await waitFor(() => expect(onRefreshBots).toHaveBeenCalled());
+
+    // Switch to builtin analyst; delete button must not appear
+    fireEvent.click(screen.getByRole("button", { name: /考勤列表/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Analyst/ }));
+    const analystDetail = await screen.findByRole("region", { name: "Analyst 实时档案" });
+    expect(within(analystDetail).queryByRole("button", { name: "删除" })).not.toBeInTheDocument();
+  });
+
+  it("loads, applies preset to, saves, and rolls back Playbook in the Persona tab", async () => {
+    vi.spyOn(api, "getOfficeLive").mockResolvedValue(sampleSnapshot);
+    vi.spyOn(api, "getBot").mockResolvedValue({
+      bot_id: "dafeiyu",
+      direct_task_mode: "readonly",
+      name: "派大星",
+      duty: "自主运营",
+      system_prompt: "prompt",
+      tools: [],
+      effective_tools: [],
+      permissions: [],
+      lifecycle: "persistent",
+      status: "active",
+      version: 3,
+      model_tier: "fast",
+      routing_tier: "fast",
+      is_builtin: false,
+      can_delete: true,
+      usage: { bot_id: "dafeiyu", task_id: null, last_used: 0, cooling: "active", pinned: false },
+      ui_profile: { shape: "circle", color: "rose", primary: false },
+      active_tasks_count: 0,
+      quarantined_import: null,
+      versions: [],
+      performance: [],
+      optimization_trials: [],
+      skills: [],
+    });
+    const pbV6 = {
+      bot_id: "dafeiyu",
+      version: 6,
+      source: "owner",
+      reason: "Initial",
+      created_at: 1796397000,
+      content: "Original X playbook rules",
+    };
+    const pbV5 = {
+      bot_id: "dafeiyu",
+      version: 5,
+      source: "owner",
+      reason: "Prev",
+      created_at: 1796396000,
+      content: "Older playbook",
+    };
+    const pbV7 = {
+      bot_id: "dafeiyu",
+      version: 7,
+      source: "owner",
+      reason: "切换中文犀利语气",
+      created_at: 1796470000,
+      content: "Updated content",
+    };
+    const getPbSpy = vi.spyOn(api, "getOfficePlaybook").mockResolvedValue({
+      bot_id: "dafeiyu",
+      current: pbV6,
+      versions: [pbV6, pbV5],
+    });
+    const updatePbSpy = vi.spyOn(api, "updateOfficePlaybook").mockResolvedValue({
+      bot_id: "dafeiyu",
+      current: pbV7,
+      versions: [pbV7, pbV6, pbV5],
+      office: sampleSnapshot,
+    });
+    const rollbackPbSpy = vi.spyOn(api, "rollbackOfficePlaybook").mockResolvedValue({
+      bot_id: "dafeiyu",
+      current: { ...pbV6, version: 8, source: "rollback" },
+      versions: [{ ...pbV6, version: 8, source: "rollback" }, pbV7, pbV6],
+      office: sampleSnapshot,
+    });
+
+    render(<OfficeWorkspace onSelectBot={vi.fn()} onOpenApprovals={vi.fn()} onError={vi.fn()} />);
+
+    const detail = await screen.findByRole("region", { name: "派大星 实时档案" });
+    fireEvent.click(within(detail).getByRole("tab", { name: "人设与能力" }));
+    await waitFor(() => expect(getPbSpy).toHaveBeenCalledWith("dafeiyu"));
+
+    const editor = within(detail).getByRole("form", { name: "运营手册编辑器" });
+    const textarea = within(editor).getByLabelText("运营手册与发帖语气 (Playbook)") as HTMLTextAreaElement;
+    await waitFor(() => expect(textarea.value).toBe("Original X playbook rules"));
+
+    fireEvent.click(within(editor).getByRole("button", { name: "+ 中文犀利吐槽" }));
+    expect(textarea.value).toContain("中文老程序员口吻");
+
+    fireEvent.change(within(editor).getByLabelText("本次修改说明（可选）"), {
+      target: { value: "切换中文犀利语气" },
+    });
+    fireEvent.click(within(editor).getByRole("button", { name: "保存运营手册并生效" }));
+    await waitFor(() =>
+      expect(updatePbSpy).toHaveBeenCalledWith("dafeiyu", {
+        content: expect.stringContaining("中文老程序员口吻"),
+        reason: "切换中文犀利语气",
+      }),
+    );
+
+    fireEvent.click(within(editor).getByRole("button", { name: "回滚上一版" }));
+    await waitFor(() => expect(rollbackPbSpy).toHaveBeenCalledWith("dafeiyu"));
   });
 });

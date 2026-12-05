@@ -1,0 +1,383 @@
+"""Tests for 0-token Bot health watchdog, real session/grant probing, and boss QQ escalation."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import sqlite3
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+
+from deepheart.bots.registry import BotCard
+from deepheart.capabilities.connections import ConnectionUnavailable, ImapConnector
+from deepheart.capabilities.notifications import mail
+from deepheart.entrypoints.web.schemas import OfficeHealthCheckRequest, OfficeHealthRepairRequest
+from deepheart.entrypoints.web.service import WebControlService
+from deepheart.runtime.connection_grants import GrantCipher
+from deepheart.scheduling.muse_store import MuseStore
+from deepheart.scheduling.notifications import Notifications
+from deepheart.scheduling.scheduler import queue_for
+from deepheart.workflows import bot_health
+from deepheart.workflows.runtime_stores import SQLiteRuntimeStores
+
+
+def _seed_bots(state_dir: Path, bot_ids: tuple[str, ...] = ("dafeiyu", "20261122email", "auto-csdn")) -> None:
+    meta = {
+        "dafeiyu": ("派大星", "陪老板聊天"),
+        "20261122email": ("邮箱通知", "邮箱通知"),
+        "auto-csdn": ("CSDN助手", "CSDN 发布与巡检"),
+        "auto-xiaohongshu": ("小红书助手", "小红书笔记运营"),
+        "auto-github": ("GitHub助手", "GitHub 项目互动"),
+    }
+    reg = SQLiteRuntimeStores(state_dir).registry()
+    for bid in bot_ids:
+        name, duty = meta[bid]
+        reg.register(
+            BotCard(
+                bot_id=bid,
+                name=name,
+                duty=duty,
+                system_prompt=f"{name} prompt",
+                tools=(),
+                permissions=frozenset(),
+            )
+        )
+
+
+def _seed_qq_boss_binding(state_dir: Path, *, bot_id: str = "dafeiyu") -> str:
+    notif = Notifications(state_dir)
+    binding = f"qq-binding-{bot_id}"
+    with notif.db.write() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO bindings(id, bot, channel, sealed) VALUES(?, ?, 'qq', ?)",
+            (binding, bot_id, b"sealed-token"),
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO chat_endpoints(binding, peer, bots, enabled) VALUES(?, ?, ?, 1)",
+            (binding, "qq-boss-1", json.dumps(["analyst", "dafeiyu", "20261122email", "auto-csdn", "auto-xiaohongshu", "auto-github"])),
+        )
+    return binding
+
+
+def _seed_mail_subscription(state_dir: Path, *, bot_id: str = "20261122email", error: str | None = "imap_read_failed") -> str:
+    notif = Notifications(state_dir)
+    binding = _seed_qq_boss_binding(state_dir, bot_id=bot_id)
+    plan = SimpleNamespace(endpoint="imap.qq.com", username_format="full")
+    sub_id = notif.subscribe(
+        bot_id,
+        "qq.com",
+        "boss@qq.com",
+        plan,
+        (1, 10),
+        "qq",
+        binding,
+        b"sealed-mail",
+    )
+    if error:
+        with notif.db.write() as con:
+            con.execute(
+                "UPDATE subscriptions SET error = ?, checked = ? WHERE id = ?",
+                (error, 1_700_000_000.0, sub_id),
+            )
+    return sub_id
+
+
+def _write_cookie_db(profile_dir: Path, cookies: list[tuple[str, str, float]]) -> None:
+    cookies_path = profile_dir / "Default" / "Cookies"
+    cookies_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(cookies_path) as con:
+        con.execute("CREATE TABLE IF NOT EXISTS cookies (host_key TEXT, name TEXT, expires_utc INTEGER)")
+        con.executemany("INSERT INTO cookies(host_key, name, expires_utc) VALUES(?, ?, ?)", cookies)
+
+
+def _proactive_contents(state_dir: Path) -> list[str]:
+    notif = Notifications(state_dir)
+    with notif.db.connect() as con:
+        rows = con.execute("SELECT content FROM notices WHERE sub LIKE 'health:%' ORDER BY rowid ASC").fetchall()
+    return [str(r["content"]) for r in rows]
+
+
+def test_mail_error_auto_heals_silently_without_waking_boss(tmp_path, monkeypatch):
+    _seed_bots(tmp_path, ("20261122email",))
+    sub_id = _seed_mail_subscription(tmp_path, bot_id="20261122email", error="imap_read_failed")
+    monkeypatch.setattr(mail, "changes", lambda _root, _sub: (1, []))
+
+    report = bot_health.sweep_bot_health(tmp_path, now=1_700_000_100.0)
+
+    assert report["healed"] == 1
+    assert report["escalated"] == 0
+    assert report["resolved"] == 1
+    assert report["open_incidents"] == 0
+    assert _proactive_contents(tmp_path) == []
+
+    inc = MuseStore(tmp_path).get_health_incident(f"mail:{sub_id}")
+    assert inc is not None
+    assert inc["status"] == "resolved"
+
+
+def test_persistent_mail_failure_escalates_once_with_cooldown_and_notifies_recovery(tmp_path, monkeypatch):
+    _seed_bots(tmp_path, ("20261122email",))
+    _seed_mail_subscription(tmp_path, bot_id="20261122email", error="imap_read_failed")
+
+    def fail_imap(_root, _sub):
+        raise OSError("timed out connecting to imap.qq.com")
+
+    monkeypatch.setattr(mail, "changes", fail_imap)
+
+    # First sweep: attempt 1 -> stays in healing, does not spam boss yet
+    r1 = bot_health.sweep_bot_health(tmp_path, now=1_700_000_100.0)
+    assert r1["escalated"] == 0
+    assert r1["healing_count"] == 1
+    assert _proactive_contents(tmp_path) == []
+
+    # Second sweep after heal cooldown: attempt 2 exhausts max_heal_attempts=2 -> escalates to QQ boss
+    r2 = bot_health.sweep_bot_health(tmp_path, now=1_700_000_300.0)
+    assert r2["escalated"] == 1
+    assert r2["sick_count"] == 1
+    msgs = _proactive_contents(tmp_path)
+    assert len(msgs) == 1
+    assert "员工生病告警" in msgs[0]
+    assert "邮箱" in msgs[0]
+
+    # Third sweep 10 minutes later: cooldown suppresses duplicate boss alert
+    r3 = bot_health.sweep_bot_health(tmp_path, now=1_700_000_900.0)
+    assert r3["escalated"] == 0
+    assert len(_proactive_contents(tmp_path)) == 1
+
+    # Later IMAP recovers -> active_probe heals & sends exactly 1 recovery notice
+    monkeypatch.setattr(mail, "changes", lambda _root, _sub: (1, []))
+    r4 = bot_health.sweep_bot_health(tmp_path, active_probe=True, now=1_700_001_000.0)
+    assert r4["resolved"] >= 1
+    msgs_after = _proactive_contents(tmp_path)
+    assert len(msgs_after) == 2
+    assert "已康复" in msgs_after[1]
+
+
+def test_auth_failure_on_passive_bot_escalates_immediately_and_shows_sick_in_office_live(tmp_path):
+    _seed_bots(tmp_path, ("auto-csdn",))
+    _seed_qq_boss_binding(tmp_path)
+    _write_cookie_db(
+        tmp_path / "muse-browser-profiles" / "csdn",
+        [(".csdn.net", "UserToken", (1_700_005_000.0 + 11_644_473_600.0) * 1_000_000.0)],
+    )
+
+    queue = queue_for(tmp_path)
+    task = queue.submit(
+        {"kind": "assistance", "bot_id": "auto-csdn", "request": "发一篇 CSDN", "max_hops": 2, "snapshot_ids": []},
+        task_id="csdn-auth-fail-1",
+        pool="light",
+        priority=2,
+    )
+    lease = queue.claim("worker-test", pool="light")
+    assert lease is not None and lease.task.task_id == task.task_id
+    queue.fail(lease, "CSDN 返回 401 unauthorized：Cookie 已过期，请重新登录账号")
+
+    report = bot_health.sweep_bot_health(tmp_path, now=1_700_002_000.0)
+    assert report["escalated"] == 1
+    assert report["sick_count"] == 1
+    msgs = _proactive_contents(tmp_path)
+    assert len(msgs) == 1
+    assert "CSDN助手" in msgs[0]
+
+    svc = WebControlService(tmp_path, stores=SQLiteRuntimeStores(tmp_path))
+    live = svc.office_live(now=1_700_002_010.0)
+    by_id = {b["bot_id"]: b for b in live["bots"]}
+    assert by_id["auto-csdn"]["state"] == "error"
+    assert by_id["auto-csdn"]["health"]["status"] == "sick"
+    assert by_id["auto-csdn"]["health"]["incidents"][0]["error_code"] == "auth_expired"
+    assert live["summary"]["sick"] == 1
+
+    after_resolve = svc.office_resolve_health_incident("task:auto-csdn")
+    after_by_id = {b["bot_id"]: b for b in after_resolve["bots"]}
+    assert after_by_id["auto-csdn"]["health"]["status"] == "healthy"
+    assert after_by_id["auto-csdn"]["state"] == "slacking"
+
+
+def test_channel_probe_error_retries_and_escalates_when_still_broken(tmp_path, monkeypatch):
+    _seed_bots(tmp_path, ("dafeiyu",))
+    _seed_qq_boss_binding(tmp_path)
+    MuseStore(tmp_path).upsert_probe(
+        "probe-csdn",
+        name="CSDN 评论探针",
+        channel="csdn",
+        kind="http_feed",
+        target_bot_id="dafeiyu",
+        config={"url": "https://example.com/rss"},
+        now=1_700_000_000.0,
+    )
+    MuseStore(tmp_path).record_probe_check(
+        "probe-csdn",
+        status="error",
+        summary="HTTP 502 Bad Gateway",
+        had_event=False,
+        now=1_700_000_050.0,
+    )
+
+    calls = 0
+
+    def fake_poll(_state_dir, _probe, *, stores=None, now=None):
+        nonlocal calls
+        calls += 1
+        MuseStore(tmp_path).record_probe_check(
+            "probe-csdn", status="error", summary="HTTP 502 Bad Gateway", had_event=False, now=now
+        )
+        return {"status": "error", "summary": "HTTP 502 Bad Gateway"}
+
+    monkeypatch.setattr(bot_health, "run_probe_once", fake_poll)
+
+    r1 = bot_health.sweep_bot_health(tmp_path, now=1_700_000_100.0)
+    assert calls == 1
+    assert r1["escalated"] == 0
+
+    r2 = bot_health.sweep_bot_health(tmp_path, now=1_700_000_400.0)
+    assert calls == 2
+    assert r2["escalated"] == 1
+    assert any("CSDN 评论探针" in m for m in _proactive_contents(tmp_path))
+
+    svc = WebControlService(tmp_path, stores=SQLiteRuntimeStores(tmp_path))
+    res = svc.office_check_health(OfficeHealthCheckRequest(bot_id="dafeiyu"))
+    assert res["report"]["sick_count"] >= 1
+    assert "office" in res
+
+
+def test_platform_missing_cookies_batched_alert_and_recovers_on_login(tmp_path):
+    _seed_bots(tmp_path, ("auto-csdn", "auto-xiaohongshu", "auto-github"))
+    _seed_qq_boss_binding(tmp_path)
+    # Anonymous github logged_in=no cookie must NOT count as authenticated
+    _write_cookie_db(
+        tmp_path / "muse-browser-profiles" / "github-com",
+        [(".github.com", "logged_in", (1_700_010_000.0 + 11_644_473_600.0) * 1_000_000.0)],
+    )
+
+    r1 = bot_health.sweep_bot_health(tmp_path, now=1_700_003_000.0)
+    assert r1["sick_count"] == 3
+    assert r1["escalated"] == 3
+    # Consolidated into ONE multi-bot QQ summary alert instead of spamming 3 messages
+    msgs = _proactive_contents(tmp_path)
+    assert len(msgs) == 1
+    assert "共 3 项异常" in msgs[0]
+    assert "CSDN助手" in msgs[0]
+    assert "小红书助手" in msgs[0]
+    assert "GitHub助手" in msgs[0]
+
+    # Now user logs in CSDN -> valid UserToken cookie resolves CSDN incident + sends recovery notice
+    _write_cookie_db(
+        tmp_path / "muse-browser-profiles" / "csdn",
+        [(".csdn.net", "UserToken", (1_700_020_000.0 + 11_644_473_600.0) * 1_000_000.0)],
+    )
+    r2 = bot_health.sweep_bot_health(tmp_path, now=1_700_003_100.0)
+    assert r2["sick_count"] == 2
+    assert r2["resolved"] == 1
+    msgs_after = _proactive_contents(tmp_path)
+    assert len(msgs_after) == 2
+    assert "已康复 · CSDN助手" in msgs_after[1]
+
+
+def test_direct_connection_grant_failure_without_subscription_marks_bot_sick(tmp_path, monkeypatch):
+    _seed_bots(tmp_path, ("20261122email",))
+    _seed_qq_boss_binding(tmp_path, bot_id="20261122email")
+    cipher = GrantCipher(tmp_path)
+    queue = queue_for(tmp_path)
+    ct = cipher.seal_account("20261122email", "imap", "163.com", "local", "acct-1", ["imap.163.com", "u@163.com", "bad-secret"])
+    with queue._db.write() as conn:  # noqa: SLF001
+        conn.execute(
+            "INSERT INTO connection_accounts(binding, bot_id, connector, provider, account, ciphertext) VALUES(?, ?, ?, ?, ?, ?)",
+            ("local", "20261122email", "imap", "163.com", "acct-1", ct),
+        )
+
+    def fail_login(_self, _plan, _acct, _secret):
+        raise ConnectionUnavailable("邮箱服务未接受本次授权，请确认 IMAP 已开启且使用的是应用授权码。")
+
+    monkeypatch.setattr(ImapConnector, "_inbox", fail_login)
+
+    r1 = bot_health.sweep_bot_health(tmp_path, active_probe=True, now=1_700_004_000.0)
+    assert r1["sick_count"] == 1
+    assert r1["escalated"] == 1
+    svc = WebControlService(tmp_path, stores=SQLiteRuntimeStores(tmp_path))
+    live = svc.office_live(now=1_700_004_010.0)
+    email_bot = next(b for b in live["bots"] if b["bot_id"] == "20261122email")
+    assert email_bot["state"] == "error"
+    assert email_bot["health"]["status"] == "sick"
+    assert email_bot["health"]["incidents"][0]["error_code"] == "auth_expired"
+    assert email_bot["health"]["incidents"][0]["repair"]["supports_imap"] is True
+
+
+def test_repair_center_cookies_token_and_imap_flows(tmp_path, monkeypatch):
+    _seed_bots(tmp_path, ("auto-csdn", "auto-github", "20261122email"))
+    _seed_qq_boss_binding(tmp_path)
+    bot_health.sweep_bot_health(tmp_path, now=1_700_005_000.0)
+
+    svc = WebControlService(tmp_path, stores=SQLiteRuntimeStores(tmp_path))
+    live = svc.office_live(now=1_700_005_005.0)
+    by_id = {b["bot_id"]: b for b in live["bots"]}
+    assert by_id["auto-csdn"]["health"]["incidents"][0]["repair"]["supports_window"] is True
+    assert by_id["auto-csdn"]["health"]["incidents"][0]["repair"]["supports_cookies"] is True
+    assert by_id["auto-github"]["health"]["incidents"][0]["repair"]["supports_token"] is True
+    assert by_id["20261122email"]["health"]["incidents"][0]["repair"]["supports_imap"] is True
+
+    # 1. Cookie repair for CSDN
+    import deepheart.workflows.muse as muse_wf
+
+    def fake_run_browser(state_dir, *, url, session_name, mode="read", cookies=None, **_kwargs):
+        assert mode == "inject_cookies"
+        assert cookies and any(c["name"] == "UserToken" for c in cookies)
+        future_exp = (time.time() + 86400.0 + 11_644_473_600.0) * 1_000_000.0
+        _write_cookie_db(
+            state_dir / "muse-browser-profiles" / session_name,
+            [(".csdn.net", "UserToken", future_exp)],
+        )
+        return {"status": "completed"}
+
+    monkeypatch.setattr(muse_wf, "_run_muse_browser", fake_run_browser)
+    csdn_res = svc.office_repair_health_incident(
+        OfficeHealthRepairRequest(
+            bot_id="auto-csdn",
+            incident_key="account:auto-csdn:csdn",
+            mode="cookies",
+            cookies="UserToken=valid-tok",
+        )
+    )
+    assert csdn_res["result"]["started"] is True
+    csdn_after = next(b for b in csdn_res["office"]["bots"] if b["bot_id"] == "auto-csdn")
+    assert csdn_after["health"]["status"] == "healthy"
+
+    # 2. Token repair for GitHub
+    monkeypatch.setattr(
+        httpx,
+        "get",
+        lambda *_a, **_kw: SimpleNamespace(status_code=200, json=lambda: {"login": "crab-boss"}),
+    )
+    gh_res = svc.office_repair_health_incident(
+        OfficeHealthRepairRequest(
+            bot_id="auto-github",
+            incident_key="account:auto-github:github",
+            mode="token",
+            token="ghp_testtoken123",
+        )
+    )
+    assert "crab-boss" in gh_res["result"]["message"]
+    gh_after = next(b for b in gh_res["office"]["bots"] if b["bot_id"] == "auto-github")
+    assert gh_after["health"]["status"] == "healthy"
+
+    # 3. IMAP repair for email bot
+    @contextlib.contextmanager
+    def ok_inbox(_self, _plan, _acct, _secret):
+        yield (None, None, {b"EXISTS": 1})
+
+    monkeypatch.setattr(ImapConnector, "discover", lambda _self, p: SimpleNamespace(provider=p, endpoint="imap.qq.com"))
+    monkeypatch.setattr(ImapConnector, "_inbox", ok_inbox)
+    mail_res = svc.office_repair_health_incident(
+        OfficeHealthRepairRequest(
+            bot_id="20261122email",
+            incident_key="account:20261122email:email",
+            mode="imap",
+            account="boss@qq.com",
+            secret="authcode-1234",
+        )
+    )
+    assert mail_res["result"]["started"] is True
+    mail_after = next(b for b in mail_res["office"]["bots"] if b["bot_id"] == "20261122email")
+    assert mail_after["health"]["status"] == "healthy"

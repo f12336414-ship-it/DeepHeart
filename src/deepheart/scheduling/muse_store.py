@@ -136,6 +136,61 @@ CREATE TABLE IF NOT EXISTS bot_delegations (
 );
 CREATE INDEX IF NOT EXISTS bot_delegations_recent ON bot_delegations (created_at DESC);
 CREATE INDEX IF NOT EXISTS bot_delegations_child ON bot_delegations (child_task_id);
+CREATE TABLE IF NOT EXISTS bot_health_incidents (
+    incident_key TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('healing', 'needs_boss', 'resolved')),
+    error_code TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    recovery_hint TEXT NOT NULL DEFAULT '',
+    consecutive_failures INTEGER NOT NULL DEFAULT 1,
+    heal_attempts INTEGER NOT NULL DEFAULT 0,
+    max_heal_attempts INTEGER NOT NULL DEFAULT 2,
+    last_heal_at REAL,
+    last_notified_at REAL,
+    notified_count INTEGER NOT NULL DEFAULT 0,
+    first_seen_at REAL NOT NULL,
+    last_seen_at REAL NOT NULL,
+    resolved_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_bot_health_bot_status ON bot_health_incidents (bot_id, status, last_seen_at DESC);
+CREATE TABLE IF NOT EXISTS bot_kpi_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    handle TEXT NOT NULL DEFAULT '',
+    followers INTEGER NOT NULL DEFAULT 0,
+    following INTEGER NOT NULL DEFAULT 0,
+    posts_total INTEGER NOT NULL DEFAULT 0,
+    avg_views REAL NOT NULL DEFAULT 0.0,
+    total_views INTEGER NOT NULL DEFAULT 0,
+    total_engagements INTEGER NOT NULL DEFAULT 0,
+    metrics_json TEXT,
+    recorded_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bot_kpi_bot_time ON bot_kpi_snapshots (bot_id, channel, recorded_at DESC);
+CREATE TABLE IF NOT EXISTS bot_experiments (
+    experiment_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    track TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT 'x',
+    hypothesis TEXT NOT NULL,
+    success_criteria TEXT NOT NULL,
+    stop_loss_hours INTEGER NOT NULL DEFAULT 48,
+    stop_loss_posts INTEGER NOT NULL DEFAULT 5,
+    status TEXT NOT NULL CHECK (status IN ('active', 'succeeded', 'failed', 'pivoted')),
+    baseline_followers INTEGER NOT NULL DEFAULT 0,
+    latest_followers INTEGER NOT NULL DEFAULT 0,
+    posts_count INTEGER NOT NULL DEFAULT 0,
+    avg_views REAL NOT NULL DEFAULT 0.0,
+    verdict_note TEXT NOT NULL DEFAULT '',
+    started_at REAL NOT NULL,
+    ended_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_bot_experiments_bot_status ON bot_experiments (bot_id, status, started_at DESC);
 """
 
 
@@ -473,6 +528,34 @@ class MuseStore:
             rows = conn.execute(
                 "SELECT * FROM bot_activity_log WHERE bot_id = ? ORDER BY created_at DESC, id DESC LIMIT ?",
                 (bot_id.strip(), max(1, int(limit))),
+            ).fetchall()
+            return [_row_dict(r) for r in rows]
+
+    def recent_published_posts(
+        self,
+        bot_id: str,
+        *,
+        days: int = 30,
+        limit: int = 30,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return recent published social posts/events (including event-triggered X posts) within N days."""
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - max(1, int(days)) * 86400.0
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM bot_activity_log
+                WHERE bot_id = ? AND created_at >= ? AND status = 'ok'
+                  AND (
+                    action_type = 'post'
+                    OR summary LIKE '%x.com/%/status/%'
+                    OR summary LIKE '%twitter.com/%/status/%'
+                  )
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (bot_id.strip(), cutoff, max(1, int(limit))),
             ).fetchall()
             return [_row_dict(r) for r in rows]
 
@@ -982,3 +1065,556 @@ class MuseStore:
                     (max(1, int(limit)),),
                 ).fetchall()
             return [_row_dict(r) for r in rows]
+
+    def get_health_incident(self, incident_key: str) -> dict[str, Any] | None:
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM bot_health_incidents WHERE incident_key = ?",
+                (incident_key.strip(),),
+            ).fetchone()
+            return _row_dict(row) if row is not None else None
+
+    def record_health_failure(
+        self,
+        incident_key: str,
+        *,
+        bot_id: str,
+        source_kind: str,
+        source_id: str,
+        error_code: str,
+        summary: str,
+        recovery_hint: str = "",
+        severity: str = "sick",
+        max_heal_attempts: int = 2,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        key = incident_key.strip()
+        clean_bot = bot_id.strip()
+        clean_summary = summary.strip()[:600]
+        clean_hint = recovery_hint.strip()[:400]
+        limit = max(0, int(max_heal_attempts))
+        with self._db.write() as conn:
+            existing = conn.execute(
+                "SELECT * FROM bot_health_incidents WHERE incident_key = ?",
+                (key,),
+            ).fetchone()
+            if existing is None or existing["status"] == "resolved":
+                status = "needs_boss" if limit <= 0 else "healing"
+                row = conn.execute(
+                    """
+                    INSERT INTO bot_health_incidents (
+                        incident_key, bot_id, source_kind, source_id, severity, status,
+                        error_code, summary, recovery_hint, consecutive_failures,
+                        heal_attempts, max_heal_attempts, last_heal_at, last_notified_at,
+                        notified_count, first_seen_at, last_seen_at, resolved_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, NULL, NULL, 0, ?, ?, NULL)
+                    ON CONFLICT(incident_key) DO UPDATE SET
+                        bot_id = excluded.bot_id,
+                        source_kind = excluded.source_kind,
+                        source_id = excluded.source_id,
+                        severity = excluded.severity,
+                        status = excluded.status,
+                        error_code = excluded.error_code,
+                        summary = excluded.summary,
+                        recovery_hint = excluded.recovery_hint,
+                        consecutive_failures = 1,
+                        heal_attempts = 0,
+                        max_heal_attempts = excluded.max_heal_attempts,
+                        last_heal_at = NULL,
+                        last_notified_at = NULL,
+                        notified_count = 0,
+                        first_seen_at = excluded.first_seen_at,
+                        last_seen_at = excluded.last_seen_at,
+                        resolved_at = NULL
+                    RETURNING *
+                    """,
+                    (
+                        key,
+                        clean_bot,
+                        source_kind.strip()[:48],
+                        source_id.strip()[:120],
+                        severity.strip()[:24],
+                        status,
+                        error_code.strip()[:64],
+                        clean_summary,
+                        clean_hint,
+                        limit,
+                        ts,
+                        ts,
+                    ),
+                ).fetchone()
+                return _row_dict(row)
+
+            eff_max = min(int(existing["max_heal_attempts"]), limit)
+            heal_attempts = int(existing["heal_attempts"])
+            next_status = "needs_boss" if (eff_max <= 0 or heal_attempts >= eff_max or existing["status"] == "needs_boss") else "healing"
+            row = conn.execute(
+                """
+                UPDATE bot_health_incidents
+                SET severity = ?,
+                    status = ?,
+                    error_code = ?,
+                    summary = ?,
+                    recovery_hint = ?,
+                    consecutive_failures = consecutive_failures + 1,
+                    max_heal_attempts = ?,
+                    last_seen_at = ?
+                WHERE incident_key = ?
+                RETURNING *
+                """,
+                (
+                    severity.strip()[:24],
+                    next_status,
+                    error_code.strip()[:64],
+                    clean_summary,
+                    clean_hint,
+                    eff_max,
+                    ts,
+                    key,
+                ),
+            ).fetchone()
+            return _row_dict(row)
+
+    def mark_health_heal_attempted(
+        self,
+        incident_key: str,
+        *,
+        status: str = "healing",
+        summary: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        ts = time.time() if now is None else float(now)
+        key = incident_key.strip()
+        with self._db.write() as conn:
+            row = conn.execute(
+                """
+                UPDATE bot_health_incidents
+                SET heal_attempts = heal_attempts + 1,
+                    last_heal_at = ?,
+                    last_seen_at = ?,
+                    status = ?,
+                    summary = coalesce(?, summary)
+                WHERE incident_key = ? AND status != 'resolved'
+                RETURNING *
+                """,
+                (ts, ts, status, summary.strip()[:600] if summary else None, key),
+            ).fetchone()
+            return _row_dict(row) if row is not None else None
+
+    def mark_health_notified(self, incident_key: str, *, now: float | None = None) -> dict[str, Any] | None:
+        ts = time.time() if now is None else float(now)
+        key = incident_key.strip()
+        with self._db.write() as conn:
+            row = conn.execute(
+                """
+                UPDATE bot_health_incidents
+                SET status = 'needs_boss',
+                    last_notified_at = ?,
+                    notified_count = notified_count + 1,
+                    last_seen_at = ?
+                WHERE incident_key = ? AND status != 'resolved'
+                RETURNING *
+                """,
+                (ts, ts, key),
+            ).fetchone()
+            return _row_dict(row) if row is not None else None
+
+    def resolve_health_incident(
+        self,
+        incident_key: str,
+        *,
+        summary: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Resolve an open incident and return the prior open state (or None if not open)."""
+        ts = time.time() if now is None else float(now)
+        key = incident_key.strip()
+        with self._db.write() as conn:
+            prev = conn.execute(
+                "SELECT * FROM bot_health_incidents WHERE incident_key = ? AND status != 'resolved'",
+                (key,),
+            ).fetchone()
+            if prev is None:
+                return None
+            prev_dict = _row_dict(prev)
+            conn.execute(
+                """
+                UPDATE bot_health_incidents
+                SET status = 'resolved',
+                    resolved_at = ?,
+                    last_seen_at = ?,
+                    summary = coalesce(?, summary)
+                WHERE incident_key = ?
+                """,
+                (ts, ts, summary.strip()[:600] if summary else None, key),
+            )
+            return prev_dict
+
+    def list_health_incidents(
+        self,
+        *,
+        bot_id: str | None = None,
+        include_resolved: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if not include_resolved:
+            clauses.append("status != 'resolved'")
+        if bot_id:
+            clauses.append("bot_id = ?")
+            params.append(bot_id.strip())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM bot_health_incidents {where_sql} ORDER BY CASE status WHEN 'needs_boss' THEN 0 WHEN 'healing' THEN 1 ELSE 2 END, last_seen_at DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._db.connect() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [_row_dict(r) for r in rows]
+
+    def open_incidents_by_bot(self) -> dict[str, list[dict[str, Any]]]:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for item in self.list_health_incidents(include_resolved=False, limit=200):
+            grouped.setdefault(str(item["bot_id"]), []).append(item)
+        return grouped
+
+    def record_kpi_snapshot(
+        self,
+        bot_id: str,
+        channel: str,
+        *,
+        handle: str = "",
+        followers: int = 0,
+        following: int = 0,
+        posts_total: int = 0,
+        avg_views: float = 0.0,
+        total_views: int = 0,
+        total_engagements: int = 0,
+        metrics: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        clean_bot = (bot_id or "").strip()
+        clean_channel = (channel or "x").strip()[:32] or "x"
+        if not clean_bot:
+            raise ValueError("bot_id is required")
+        ts = time.time() if now is None else float(now)
+        encoded_metrics = json.dumps(metrics, ensure_ascii=False)[:4000] if metrics is not None else None
+        with self._db.write() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO bot_kpi_snapshots (
+                    bot_id, channel, handle, followers, following, posts_total,
+                    avg_views, total_views, total_engagements, metrics_json, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING *
+                """,
+                (
+                    clean_bot,
+                    clean_channel,
+                    str(handle or "").strip()[:80],
+                    max(0, int(followers)),
+                    max(0, int(following)),
+                    max(0, int(posts_total)),
+                    round(max(0.0, float(avg_views)), 2),
+                    max(0, int(total_views)),
+                    max(0, int(total_engagements)),
+                    encoded_metrics,
+                    ts,
+                ),
+            ).fetchone()
+            conn.execute(
+                """
+                UPDATE bot_experiments
+                SET latest_followers = ?, avg_views = ?
+                WHERE bot_id = ? AND channel = ? AND status = 'active'
+                """,
+                (max(0, int(followers)), round(max(0.0, float(avg_views)), 2), clean_bot, clean_channel),
+            )
+            return _row_dict(row)
+
+    def list_kpi_snapshots(
+        self,
+        bot_id: str,
+        *,
+        channel: str | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        clean_bot = (bot_id or "").strip()
+        with self._db.connect() as conn:
+            if channel:
+                rows = conn.execute(
+                    "SELECT * FROM bot_kpi_snapshots WHERE bot_id = ? AND channel = ? ORDER BY recorded_at DESC, id DESC LIMIT ?",
+                    (clean_bot, channel.strip(), max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM bot_kpi_snapshots WHERE bot_id = ? ORDER BY recorded_at DESC, id DESC LIMIT ?",
+                    (clean_bot, max(1, int(limit))),
+                ).fetchall()
+            return [_row_dict(r) for r in rows]
+
+    def start_experiment(
+        self,
+        bot_id: str,
+        *,
+        track: str,
+        channel: str = "x",
+        hypothesis: str,
+        success_criteria: str,
+        stop_loss_hours: int = 48,
+        stop_loss_posts: int = 5,
+        baseline_followers: int | None = None,
+        pivot_reason: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        clean_bot = (bot_id or "").strip()
+        clean_track = (track or "").strip()[:80]
+        clean_channel = (channel or "x").strip()[:32] or "x"
+        clean_hyp = (hypothesis or "").strip()[:400]
+        clean_criteria = (success_criteria or "").strip()[:300]
+        if not clean_bot or not clean_track or not clean_hyp or not clean_criteria:
+            raise ValueError("bot_id, track, hypothesis, and success_criteria are required")
+        ts = time.time() if now is None else float(now)
+        clamped_hours = max(6, min(336, int(stop_loss_hours)))
+        clamped_posts = max(2, min(50, int(stop_loss_posts)))
+        with self._db.write() as conn:
+            conn.execute(
+                """
+                UPDATE bot_experiments
+                SET status = 'pivoted',
+                    ended_at = ?,
+                    verdict_note = CASE
+                        WHEN verdict_note = '' THEN ?
+                        ELSE verdict_note
+                    END
+                WHERE bot_id = ? AND status = 'active'
+                """,
+                (ts, (pivot_reason or "已止损切换至新赛道实验").strip()[:400], clean_bot),
+            )
+            base_f = baseline_followers
+            if base_f is None:
+                latest = conn.execute(
+                    "SELECT followers FROM bot_kpi_snapshots WHERE bot_id = ? AND channel = ? ORDER BY recorded_at DESC, id DESC LIMIT 1",
+                    (clean_bot, clean_channel),
+                ).fetchone()
+                base_f = int(latest["followers"]) if latest is not None else 0
+            base_f = max(0, int(base_f))
+            exp_id = identity("exp", clean_bot, clean_track, f"{ts:.6f}")[:20]
+            row = conn.execute(
+                """
+                INSERT INTO bot_experiments (
+                    experiment_id, bot_id, track, channel, hypothesis, success_criteria,
+                    stop_loss_hours, stop_loss_posts, status, baseline_followers, latest_followers,
+                    posts_count, avg_views, verdict_note, started_at, ended_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, 0, 0.0, '', ?, NULL)
+                RETURNING *
+                """,
+                (
+                    exp_id,
+                    clean_bot,
+                    clean_track,
+                    clean_channel,
+                    clean_hyp,
+                    clean_criteria,
+                    clamped_hours,
+                    clamped_posts,
+                    base_f,
+                    base_f,
+                    ts,
+                ),
+            ).fetchone()
+            return _row_dict(row)
+
+    def conclude_experiment(
+        self,
+        bot_id: str,
+        experiment_id: str,
+        *,
+        status: str,
+        verdict_note: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        clean_bot = (bot_id or "").strip()
+        clean_id = (experiment_id or "").strip()
+        clean_status = (status or "").strip()
+        if clean_status not in {"succeeded", "failed", "pivoted"}:
+            raise ValueError("status must be succeeded, failed, or pivoted")
+        ts = time.time() if now is None else float(now)
+        with self._db.write() as conn:
+            row = conn.execute(
+                """
+                UPDATE bot_experiments
+                SET status = ?, verdict_note = ?, ended_at = coalesce(ended_at, ?)
+                WHERE bot_id = ? AND experiment_id = ?
+                RETURNING *
+                """,
+                (clean_status, (verdict_note or "").strip()[:400], ts, clean_bot, clean_id),
+            ).fetchone()
+            return _row_dict(row) if row is not None else None
+
+    def list_experiments(self, bot_id: str, *, limit: int = 15) -> list[dict[str, Any]]:
+        clean_bot = (bot_id or "").strip()
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM bot_experiments WHERE bot_id = ? ORDER BY started_at DESC LIMIT ?",
+                (clean_bot, max(1, int(limit))),
+            ).fetchall()
+            return [_row_dict(r) for r in rows]
+
+    def growth_diagnosis(self, bot_id: str, *, now: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        clean_bot = (bot_id or "").strip()
+        kpis = self.list_kpi_snapshots(clean_bot, limit=20)
+        posts = self.recent_published_posts(clean_bot, days=30, limit=30, now=ts)
+        experiments = self.list_experiments(clean_bot, limit=15)
+
+        with self._db.connect() as conn:
+            pivot_row = conn.execute(
+                """
+                SELECT created_at FROM bot_activity_log
+                WHERE bot_id = ? AND action_type = 'strategy_pivot' AND status = 'ok'
+                ORDER BY created_at DESC, id DESC LIMIT 1
+                """,
+                (clean_bot,),
+            ).fetchone()
+
+        latest_kpi = kpis[0] if kpis else None
+        hours_since_last_kpi = (
+            round(max(0.0, (ts - float(latest_kpi["recorded_at"])) / 3600.0), 2)
+            if latest_kpi is not None
+            else None
+        )
+        needs_kpi_refresh = latest_kpi is None or (hours_since_last_kpi is not None and hours_since_last_kpi >= 6.0)
+
+        posts_last_48h = sum(1 for p in posts if float(p.get("created_at") or 0.0) >= ts - 48 * 3600.0)
+        posts_last_7d = sum(1 for p in posts if float(p.get("created_at") or 0.0) >= ts - 7 * 86400.0)
+
+        followers_delta_48h = 0
+        if latest_kpi is not None:
+            same_channel = [k for k in kpis if k.get("channel") == latest_kpi.get("channel")]
+            window_48h = [k for k in same_channel if float(k["recorded_at"]) >= ts - 48 * 3600.0]
+            baseline_snap = window_48h[-1] if len(window_48h) >= 2 else (same_channel[-1] if len(same_channel) >= 2 else latest_kpi)
+            followers_delta_48h = int(latest_kpi["followers"]) - int(baseline_snap["followers"])
+
+        active_exp = next((e for e in experiments if e.get("status") == "active"), None)
+        if active_exp is not None:
+            posts_since_start = sum(
+                1 for p in posts if float(p.get("created_at") or 0.0) >= float(active_exp["started_at"])
+            )
+            hours_elapsed = round(max(0.0, (ts - float(active_exp["started_at"])) / 3600.0), 1)
+            active_exp = {
+                **active_exp,
+                "posts_count": posts_since_start,
+                "hours_elapsed": hours_elapsed,
+            }
+
+        failed_or_pivoted_tracks: list[str] = []
+        seen_tracks: set[str] = set()
+        for exp in experiments:
+            if exp.get("status") in {"failed", "pivoted"}:
+                tr = str(exp.get("track") or "").strip()
+                if tr and tr not in seen_tracks:
+                    seen_tracks.add(tr)
+                    failed_or_pivoted_tracks.append(tr)
+
+        hours_since_last_pivot = (
+            round(max(0.0, (ts - float(pivot_row["created_at"])) / 3600.0), 2)
+            if pivot_row is not None
+            else None
+        )
+        pivot_cooldown_active = hours_since_last_pivot is not None and hours_since_last_pivot < 6.0
+
+        stagnation_detected = False
+        stagnation_reason = ""
+        if latest_kpi is not None:
+            if active_exp is not None:
+                exp_gain = int(latest_kpi["followers"]) - int(active_exp["baseline_followers"])
+                hit_window = (
+                    float(active_exp["hours_elapsed"]) >= int(active_exp["stop_loss_hours"])
+                    or int(active_exp["posts_count"]) >= int(active_exp["stop_loss_posts"])
+                )
+                if hit_window and exp_gain <= 0 and float(latest_kpi["avg_views"]) < 50.0:
+                    stagnation_detected = True
+                    stagnation_reason = (
+                        f"当前实验赛道「{active_exp['track']}」已运行 {active_exp['hours_elapsed']}h / "
+                        f"发帖 {active_exp['posts_count']} 条，粉丝净增 {exp_gain}，均播 {latest_kpi['avg_views']:.1f} (<50)，触发止损线。"
+                    )
+            else:
+                if (
+                    (posts_last_48h >= 2 or posts_last_7d >= 3)
+                    and int(latest_kpi["followers"]) <= 0
+                    and followers_delta_48h <= 0
+                    and float(latest_kpi["avg_views"]) < 30.0
+                ):
+                    stagnation_detected = True
+                    stagnation_reason = (
+                        f"近48h发帖 {posts_last_48h} 篇（近7天 {posts_last_7d} 篇），当前粉丝 {latest_kpi['followers']}（48h净增 {followers_delta_48h}），"
+                        f"近期均播仅 {latest_kpi['avg_views']:.1f}，旧单发打法无自然流量，必须止损换赛道。"
+                    )
+
+        recommended_action = (
+            "strategy_pivot"
+            if (stagnation_detected and not pivot_cooldown_active)
+            else ("review" if needs_kpi_refresh and posts_last_7d > 0 else "continue")
+        )
+        return {
+            "latest_kpi": latest_kpi,
+            "hours_since_last_kpi": hours_since_last_kpi,
+            "needs_kpi_refresh": needs_kpi_refresh,
+            "posts_last_48h": posts_last_48h,
+            "posts_last_7d": posts_last_7d,
+            "followers_delta_48h": followers_delta_48h,
+            "active_experiment": active_exp,
+            "recent_experiments": experiments[:6],
+            "failed_or_pivoted_tracks": failed_or_pivoted_tracks,
+            "hours_since_last_pivot": hours_since_last_pivot,
+            "pivot_cooldown_active": pivot_cooldown_active,
+            "stagnation_detected": stagnation_detected,
+            "stagnation_reason": stagnation_reason,
+            "recommended_action": recommended_action,
+        }
+
+    def purge_bot(self, bot_id: str) -> dict[str, int]:
+        """Remove scheduled probes, heartbeats, health alerts, tools, playbooks, and logs for a deleted bot."""
+        clean_id = (bot_id or "").strip()
+        if not clean_id:
+            return {
+                "probes": 0,
+                "heartbeats": 0,
+                "incidents": 0,
+                "playbooks": 0,
+                "custom_tools": 0,
+                "activities": 0,
+                "delegations": 0,
+            }
+        with self._db.write() as conn:
+            conn.execute(
+                "DELETE FROM channel_probe_seen WHERE probe_id IN (SELECT probe_id FROM channel_probes WHERE target_bot_id = ?)",
+                (clean_id,),
+            )
+            probes = conn.execute("DELETE FROM channel_probes WHERE target_bot_id = ?", (clean_id,)).rowcount
+            conn.execute("UPDATE channel_probes SET coordinator_bot_id = NULL WHERE coordinator_bot_id = ?", (clean_id,))
+            heartbeats = conn.execute("DELETE FROM bot_heartbeats WHERE bot_id = ?", (clean_id,)).rowcount
+            incidents = conn.execute("DELETE FROM bot_health_incidents WHERE bot_id = ?", (clean_id,)).rowcount
+            playbooks = conn.execute("DELETE FROM bot_playbooks WHERE bot_id = ?", (clean_id,)).rowcount
+            custom_tools = conn.execute("DELETE FROM custom_tools WHERE bot_id = ?", (clean_id,)).rowcount
+            activities = conn.execute("DELETE FROM bot_activity_log WHERE bot_id = ?", (clean_id,)).rowcount
+            kpis = conn.execute("DELETE FROM bot_kpi_snapshots WHERE bot_id = ?", (clean_id,)).rowcount
+            experiments = conn.execute("DELETE FROM bot_experiments WHERE bot_id = ?", (clean_id,)).rowcount
+            delegations = conn.execute(
+                "DELETE FROM bot_delegations WHERE from_bot_id = ? OR to_bot_id = ?",
+                (clean_id, clean_id),
+            ).rowcount
+        return {
+            "probes": int(probes or 0),
+            "heartbeats": int(heartbeats or 0),
+            "incidents": int(incidents or 0),
+            "playbooks": int(playbooks or 0),
+            "custom_tools": int(custom_tools or 0),
+            "activities": int(activities or 0),
+            "kpis": int(kpis or 0),
+            "experiments": int(experiments or 0),
+            "delegations": int(delegations or 0),
+        }

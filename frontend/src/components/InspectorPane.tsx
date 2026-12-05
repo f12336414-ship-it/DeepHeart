@@ -19,6 +19,7 @@ interface InspectorPaneProps {
   onOpenAcpWorkspace?: () => void;
   onRefreshTask: (taskId: string) => Promise<void>;
   onRefreshBot: (botId: string) => Promise<void>;
+  onDeleteBot?: (botId: string) => Promise<void>;
   onError: (msg: string) => void;
 }
 
@@ -35,6 +36,7 @@ export function InspectorPane({
   onOpenAcpWorkspace,
   onRefreshTask,
   onRefreshBot,
+  onDeleteBot,
   onError,
 }: InspectorPaneProps) {
   const [frozenEvents, setFrozenEvents] = useState<TaskEvent[] | null>(null);
@@ -275,6 +277,7 @@ export function InspectorPane({
             acp={acp}
             onOpenAcpWorkspace={onOpenAcpWorkspace}
             onUpdated={onRefreshBot}
+            onDeleted={onDeleteBot}
             onError={onError}
           />
         ) : null}

@@ -97,14 +97,26 @@ export function App() {
     }
   };
 
+  const handleBotDeleted = async (botId: string) => {
+    try {
+      if (centerView.kind === "bot" && centerView.botId === botId) {
+        setCenterView({ kind: "office" });
+      }
+      await refreshCore();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const visibleTasks = centerView.kind === "approvals"
     ? tasks.filter(task => task.pending_approval || task.pause_detail) : tasks;
 
   const activeBotSummary = centerView.kind === "bot" ? bots.find((b) => b.bot_id === centerView.botId) ?? null : null;
-  const showInspector = inspectorOpen && centerView.kind !== "capabilities" && centerView.kind !== "office";
+  const isOfficeView = centerView.kind === "office";
+  const showInspector = inspectorOpen && centerView.kind !== "capabilities" && !isOfficeView;
 
   return (
-    <div className={`app-shell${showInspector ? "" : " inspector-collapsed"}`}>
+    <div className={`app-shell${showInspector ? "" : " inspector-collapsed"}${isOfficeView ? " office-immersive" : ""}`}>
       <Sidebar
         bots={bots}
         health={health}
@@ -112,6 +124,7 @@ export function App() {
         approvalCount={approvalCount}
         liveState={liveState}
         mobileOpen={mobileMenuOpen}
+        compactRail={isOfficeView}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onSelectView={setCenterView}
         onSelectBot={(botId) => {
@@ -235,6 +248,10 @@ export function App() {
                 void selectBot(botId, false);
               }}
               onOpenApprovals={() => setCenterView({ kind: "approvals" })}
+              onOpenCreateBot={() => setCreateBotOpen(true)}
+              onRefreshBots={() => {
+                void refreshCore();
+              }}
               onError={setError}
             />
           ) : centerView.kind === "capabilities" ? (
@@ -316,6 +333,7 @@ export function App() {
           await refreshCore();
           await selectBot(botId);
         }}
+        onDeleteBot={handleBotDeleted}
         onError={setError}
       />
 

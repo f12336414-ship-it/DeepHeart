@@ -193,6 +193,7 @@ class CodingWorker:
         self._next_reflection_sweep = 0.0
         self._next_heartbeat_sweep = 0.0
         self._next_probe_sweep = 0.0
+        self._next_health_sweep = 0.0
         self._next_pause_sweep = 0.0
         self._next_presence = 0.0
 
@@ -230,6 +231,13 @@ class CodingWorker:
             if (self.state_dir / "muse.sqlite").is_file():
                 from deepheart.workflows.channel_probes import sweep_due_probes
                 sweep_due_probes(self.state_dir, stores=self._stores, limit=2)
+        if self._sweep_background and self.pool == "light" and time.monotonic() >= self._next_health_sweep:
+            self._next_health_sweep = time.monotonic() + 60
+            try:
+                from deepheart.workflows.bot_health import sweep_bot_health
+                sweep_bot_health(self.state_dir, stores=self._stores)
+            except Exception:
+                pass
         if self._sweep_background and self.pool == "light" and time.monotonic() >= self._next_pause_sweep:
             self._next_pause_sweep = time.monotonic() + 60
             from deepheart.workflows.pause_hygiene import sweep_paused_tasks

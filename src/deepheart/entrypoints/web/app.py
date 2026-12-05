@@ -54,12 +54,15 @@ from .schemas import (
     ImportRecipeRequest,
     IngestWebhookRequest,
     InspectAcpRequest,
+    OfficeHealthCheckRequest,
+    OfficeHealthRepairRequest,
     ProbeAcpAgentRequest,
     ProposeVersionRequest,
     PublishTaskRequest,
     QuickSetupAcpRequest,
     RejectCandidateRequest,
     ResumeTaskRequest,
+    RollbackPlaybookRequest,
     RunProbeRequest,
     StartAcpAuthRequest,
     SteerTaskRequest,
@@ -70,6 +73,7 @@ from .schemas import (
     ToggleProbeRequest,
     UiProfilePatch,
     UpdateAcpBindingsRequest,
+    UpdatePlaybookRequest,
     UpsertAcpAgentRequest,
     UpsertChannelProbeRequest,
     VersionActionRequest,
@@ -220,6 +224,8 @@ def create_app(
                 args.append(request.path_params["office_bot_id"])
             if "probe_id" in request.path_params:
                 args.append(request.path_params["probe_id"])
+            if "incident_key" in request.path_params:
+                args.append(request.path_params["incident_key"])
             if schema is not None:
                 if request.headers.get("content-type", "").split(";")[0] != "application/json":
                     raise HTTPException(415, "请使用 JSON 提交能力配置。")
@@ -327,6 +333,9 @@ def create_app(
 
     async def api_revive_bot(request: Request) -> dict[str, Any]:
         return await _run_sync(service.revive_bot, request.path_params["bot_id"])
+
+    async def api_delete_bot(request: Request) -> dict[str, Any]:
+        return await _run_sync(service.delete_bot, request.path_params["bot_id"])
 
     async def api_export_bot_recipe(request: Request) -> dict[str, Any]:
         return await _run_sync(service.export_bot_recipe, request.path_params["bot_id"])
@@ -625,6 +634,21 @@ def create_app(
             local_endpoint(service.office_wake_bot, with_binding=False),
             methods=["POST"],
         ),
+        Route(
+            "/api/v1/office/bots/{office_bot_id}/playbook",
+            local_endpoint(service.office_get_playbook, with_binding=False),
+            methods=["GET"],
+        ),
+        Route(
+            "/api/v1/office/bots/{office_bot_id}/playbook",
+            local_endpoint(service.office_update_playbook, UpdatePlaybookRequest, with_binding=False),
+            methods=["PUT"],
+        ),
+        Route(
+            "/api/v1/office/bots/{office_bot_id}/playbook/rollback",
+            local_endpoint(service.office_rollback_playbook, RollbackPlaybookRequest, with_binding=False),
+            methods=["POST"],
+        ),
         Route("/api/v1/office/probes", local_endpoint(service.office_list_probes, with_binding=False), methods=["GET"]),
         Route(
             "/api/v1/office/probes",
@@ -656,6 +680,21 @@ def create_app(
             local_endpoint(service.office_dispatch_delegation, DispatchDelegationRequest, with_binding=False),
             methods=["POST"],
         ),
+        Route(
+            "/api/v1/office/health/check",
+            local_endpoint(service.office_check_health, OfficeHealthCheckRequest, with_binding=False),
+            methods=["POST"],
+        ),
+        Route(
+            "/api/v1/office/health/repair",
+            local_endpoint(service.office_repair_health_incident, OfficeHealthRepairRequest, with_binding=False),
+            methods=["POST"],
+        ),
+        Route(
+            "/api/v1/office/health/incidents/{incident_key:path}/resolve",
+            local_endpoint(service.office_resolve_health_incident, with_binding=False),
+            methods=["POST"],
+        ),
         Route("/api/v1/capabilities", local_endpoint(service.capability_inventory), methods=["GET"]),
         Route("/api/v1/capabilities/discover", local_endpoint(service.discover_capabilities, DiscoverCapabilityRequest),
               methods=["POST"]),
@@ -684,6 +723,7 @@ def create_app(
         Route("/api/v1/bots", _handle(api_create_bot), methods=["POST"]),
         Route("/api/v1/bots/import", _handle(api_import_bot_recipe), methods=["POST"]),
         Route("/api/v1/bots/{bot_id}", _handle(api_get_bot), methods=["GET"]),
+        Route("/api/v1/bots/{bot_id}", _handle(api_delete_bot), methods=["DELETE"]),
         Route("/api/v1/bots/{bot_id}/profile", _handle(api_patch_bot_profile), methods=["PATCH"]),
         Route("/api/v1/bots/{bot_id}/versions", _handle(api_propose_bot_version), methods=["POST"]),
         Route("/api/v1/bots/{bot_id}/versions/{version:int}/promote", _handle(api_promote_bot_version), methods=["POST"]),

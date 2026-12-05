@@ -808,3 +808,149 @@ def test_office_wake_bot_enqueues_heartbeat_task(tmp_path):
 
     with TestClient(app, base_url="http://example.com", client=("127.0.0.1", 5000)) as non_local:
         assert non_local.post("/api/v1/office/bots/dafeiyu/wake", json={}).status_code == 403
+
+
+def test_delete_custom_bot_and_protect_builtin(tmp_path):
+    from deepheart.scheduling.muse_store import MuseStore
+    from deepheart.scheduling.scheduler import queue_for
+
+    state = tmp_path / "state"
+    app = create_app(state)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 5000)) as client:
+        created = client.post(
+            "/api/v1/bots",
+            json={
+                "bot_id": "temp-cleaner",
+                "name": "Temp Cleaner",
+                "duty": "Temporary bot to delete",
+                "system_prompt": "Run one-off checks cleanly.",
+                "tools": [],
+                "permissions": [],
+            },
+        )
+        assert created.status_code == 201, created.text
+        assert created.json()["is_builtin"] is False
+        assert created.json()["can_delete"] is True
+
+        roster = {b["bot_id"]: b for b in client.get("/api/v1/bots").json()}
+        assert roster["analyst"]["is_builtin"] is True
+        assert roster["analyst"]["can_delete"] is False
+        assert roster["temp-cleaner"]["is_builtin"] is False
+        assert roster["temp-cleaner"]["can_delete"] is True
+
+        live = {b["bot_id"]: b for b in client.get("/api/v1/office/live").json()["bots"]}
+        assert live["analyst"]["can_delete"] is False
+        assert live["temp-cleaner"]["can_delete"] is True
+
+        patched_profile = client.patch("/api/v1/bots/temp-cleaner/profile", json={"color": "amber"})
+        assert patched_profile.status_code == 200
+
+        ms = MuseStore(state)
+        ms.upsert_heartbeat("temp-cleaner", "巡检", 60, mode="autonomous", active_start_hour=0, active_end_hour=24)
+        ms.upsert_probe(
+            probe_id="temp-probe",
+            name="Temp Probe",
+            channel="rss",
+            kind="http_feed",
+            target_bot_id="temp-cleaner",
+            config={"url": "https://example.com/feed.xml"},
+        )
+        ms.record_health_failure(
+            incident_key="account:temp-cleaner:demo",
+            bot_id="temp-cleaner",
+            source_kind="channel_account",
+            source_id="demo",
+            severity="sick",
+            error_code="account_not_logged_in",
+            summary="未登录",
+            recovery_hint="去登录",
+            max_heal_attempts=0,
+        )
+
+        # Builtin core bots cannot be deleted
+        assert client.delete("/api/v1/bots/analyst").status_code == 403
+        assert client.get("/api/v1/bots/analyst").status_code == 200
+
+        # Non-existent bot returns 404
+        assert client.delete("/api/v1/bots/does-not-exist").status_code == 404
+
+        # Queued / running tasks block deletion with 409
+        q = queue_for(state)
+        queued_task = q.submit(
+            {"kind": "readonly", "bot_id": "temp-cleaner", "request": "still queued"},
+            pool="light",
+        )
+        blocked = client.delete("/api/v1/bots/temp-cleaner")
+        assert blocked.status_code == 409
+        q.cancel(queued_task.task_id)
+
+        deleted = client.delete("/api/v1/bots/temp-cleaner")
+        assert deleted.status_code == 200, deleted.text
+        payload = deleted.json()
+        assert payload["deleted"] is True
+        assert payload["bot_id"] == "temp-cleaner"
+        assert payload["cleaned"]["heartbeats"] >= 1
+        assert payload["cleaned"]["probes"] >= 1
+        assert payload["cleaned"]["incidents"] >= 1
+        assert payload["cleaned"]["ui_profile"] >= 1
+
+        assert client.get("/api/v1/bots/temp-cleaner").status_code == 404
+        assert all(b["bot_id"] != "temp-cleaner" for b in client.get("/api/v1/office/live").json()["bots"])
+        assert ms.list_heartbeats(bot_id="temp-cleaner") == []
+        assert ms.list_probes() == []
+        assert ms.list_health_incidents(bot_id="temp-cleaner", include_resolved=True) == []
+
+        # Re-creating the same bot_id after deletion succeeds without stale fingerprint collision
+        recreated = client.post(
+            "/api/v1/bots",
+            json={
+                "bot_id": "temp-cleaner",
+                "name": "Temp Cleaner v2",
+                "duty": "Re-hired bot",
+                "system_prompt": "Fresh prompt.",
+                "tools": [],
+                "permissions": [],
+            },
+        )
+        assert recreated.status_code == 201, recreated.text
+
+
+def test_office_playbook_get_update_and_rollback(tmp_path):
+    state = tmp_path / "state"
+    app = create_app(state)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 5000)) as client:
+        res0 = client.get("/api/v1/office/bots/analyst/playbook")
+        assert res0.status_code == 200
+        assert res0.json()["current"] is None
+
+        upd1 = client.put(
+            "/api/v1/office/bots/analyst/playbook",
+            json={"content": "v1: 英文硬核工程师风格", "reason": "初始设定"},
+        )
+        assert upd1.status_code == 200, upd1.text
+        assert upd1.json()["current"]["version"] == 1
+
+        # Secrets in playbook content must be blocked by DLP guard
+        bad_secret = client.put(
+            "/api/v1/office/bots/analyst/playbook",
+            json={"content": "Use token ghp_1234567890abcdefghijklmnop"},
+        )
+        assert bad_secret.status_code == 400
+
+        upd2 = client.put(
+            "/api/v1/office/bots/analyst/playbook",
+            json={"content": "v2: 改为中文犀利吐槽风格", "reason": "改语气"},
+        )
+        assert upd2.status_code == 200
+        assert upd2.json()["current"]["version"] == 2
+        assert len(upd2.json()["versions"]) == 2
+
+        rb = client.post("/api/v1/office/bots/analyst/playbook/rollback", json={})
+        assert rb.status_code == 200, rb.text
+        assert rb.json()["current"]["version"] == 3
+        assert rb.json()["current"]["content"] == "v1: 英文硬核工程师风格"
+        assert rb.json()["current"]["source"] == "rollback"
+
+    with TestClient(app, base_url="http://example.com", client=("127.0.0.1", 5000)) as non_local:
+        assert non_local.get("/api/v1/office/bots/analyst/playbook").status_code == 403
+        assert non_local.put("/api/v1/office/bots/analyst/playbook", json={"content": "hack"}).status_code == 403

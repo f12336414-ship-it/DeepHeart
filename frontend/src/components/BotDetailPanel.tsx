@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Archive, ArchiveRestore, Download, Plug, RotateCcw, ShieldCheck, Star, UploadCloud } from "lucide-react";
+import { Archive, ArchiveRestore, Download, Plug, RotateCcw, ShieldCheck, Star, Trash2, UploadCloud } from "lucide-react";
 import { api } from "../api/client";
 import type { AcpStatusInfo, AvatarColor, AvatarShape, BotDetail, ModelTier } from "../api/types";
 import { BotAvatar } from "./BotAvatar";
@@ -13,10 +13,11 @@ interface BotDetailPanelProps {
   acp?: AcpStatusInfo | null;
   onOpenAcpWorkspace?: () => void;
   onUpdated: (botId: string) => Promise<void>;
+  onDeleted?: (botId: string) => Promise<void>;
   onError: (msg: string) => void;
 }
 
-export function BotDetailPanel({ bot, acp, onOpenAcpWorkspace, onUpdated, onError }: BotDetailPanelProps) {
+export function BotDetailPanel({ bot, acp, onOpenAcpWorkspace, onUpdated, onDeleted, onError }: BotDetailPanelProps) {
   const [name, setName] = useState("");
   const [duty, setDuty] = useState("");
   const [prompt, setPrompt] = useState("");
@@ -29,6 +30,7 @@ export function BotDetailPanel({ bot, acp, onOpenAcpWorkspace, onUpdated, onErro
   const [reviewer, setReviewer] = useState("operator");
   const [importEvidence, setImportEvidence] = useState("ui:reviewed");
   const [exportedRecipe, setExportedRecipe] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   useEffect(() => {
     if (!bot) return;
@@ -37,6 +39,7 @@ export function BotDetailPanel({ bot, acp, onOpenAcpWorkspace, onUpdated, onErro
     setPrompt(bot.system_prompt);
     setModelTier(bot.model_tier ?? "");
     setExportedRecipe(null);
+    setConfirmDelete(false);
   }, [bot?.bot_id, bot?.version, bot?.status]);
 
   if (!bot) {
@@ -146,6 +149,24 @@ export function BotDetailPanel({ bot, acp, onOpenAcpWorkspace, onUpdated, onErro
     }
   };
 
+  const handleDelete = async () => {
+    setBusy(true);
+    try {
+      await api.deleteBot(bot.bot_id);
+      setConfirmDelete(false);
+      await onDeleted?.(bot.bot_id);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const canDelete =
+    typeof bot.can_delete === "boolean"
+      ? bot.can_delete
+      : !bot.is_builtin && !["coder", "reviewer", "analyst"].includes(bot.bot_id);
+
   const quarantine = bot.quarantined_import;
 
   return (
@@ -184,8 +205,35 @@ export function BotDetailPanel({ bot, acp, onOpenAcpWorkspace, onUpdated, onErro
                 </>
               )}
             </button>
+            {canDelete ? (
+              <button
+                type="button"
+                className="btn btn-danger-subtle"
+                disabled={busy}
+                onClick={() => setConfirmDelete((v) => !v)}
+              >
+                <Trash2 size={13} aria-hidden="true" /> 删除
+              </button>
+            ) : null}
           </div>
         </div>
+
+        {confirmDelete && canDelete ? (
+          <div className="banner-error" role="alert" style={{ marginTop: 10 }}>
+            <div style={{ flex: 1, fontSize: "0.78rem", lineHeight: 1.4 }}>
+              确认彻底删除「<strong>{bot.name}</strong>」(<span className="mono">@{bot.bot_id}</span>
+              )？将清理其巡航、探针、健康告警与外观配置，且不可恢复。
+            </div>
+            <div className="row-inline" style={{ gap: 6 }}>
+              <button type="button" className="btn btn-danger" disabled={busy} onClick={() => void handleDelete()}>
+                确认彻底删除
+              </button>
+              <button type="button" className="btn" disabled={busy} onClick={() => setConfirmDelete(false)}>
+                取消
+              </button>
+            </div>
+          </div>
+        ) : null}
 
         <div className="row-inline" style={{ marginTop: 10, gap: 6 }}>
           <span className="badge">默认档位: {bot.routing_tier}</span>

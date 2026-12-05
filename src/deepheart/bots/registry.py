@@ -15,6 +15,8 @@ from deepheart.runtime.models.model_router import MODEL_TIERS
 from deepheart.runtime.storage.store import _json, _SQLite
 
 
+BUILTIN_BOT_IDS = frozenset({"coder", "reviewer", "analyst"})
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS community_bot_sources (
     bot_id TEXT PRIMARY KEY NOT NULL, source_id TEXT UNIQUE NOT NULL
@@ -397,6 +399,46 @@ class BotRegistry:
             conn.execute("UPDATE bot_usage SET cooling = 'active', last_used = ? WHERE task_scope = ? AND bot_id = ?",
                          (time.time(), scope, bot_id))
             return _decode(active)
+
+    def is_builtin(self, bot_id: str) -> bool:
+        if bot_id in BUILTIN_BOT_IDS:
+            return True
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT operation_id, creator_id FROM bot_registry WHERE task_scope = '' AND bot_id = ?",
+                (bot_id,),
+            ).fetchone()
+        return row is not None and row["operation_id"] == f"seed/{bot_id}" and row["creator_id"] is None
+
+    def delete(self, bot_id: str) -> BotCard:
+        """Permanently delete a non-builtin persistent bot and its registry/audit records."""
+        with self._db.write() as conn:
+            row = conn.execute(
+                "SELECT * FROM bot_registry WHERE task_scope = '' AND bot_id = ?",
+                (bot_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown bot: {bot_id!r}")
+            if bot_id in BUILTIN_BOT_IDS or (row["operation_id"] == f"seed/{bot_id}" and row["creator_id"] is None):
+                raise PermissionError(f"内置核心 Bot {bot_id!r} 不允许删除，可使用归档功能隐藏。")
+            card = _decode(row)
+            # community_receipt_errors has a foreign key to community_bot_installs(bot_id).
+            conn.execute("DELETE FROM community_receipt_errors WHERE bot_id = ?", (bot_id,))
+            conn.execute("DELETE FROM community_bot_installs WHERE bot_id = ?", (bot_id,))
+            conn.execute("DELETE FROM community_bot_sources WHERE bot_id = ?", (bot_id,))
+            has_imported = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'imported_bot_recipes' AND type = 'table'"
+            ).fetchone()
+            if has_imported is not None:
+                conn.execute("DELETE FROM imported_bot_recipes WHERE bot_id = ?", (bot_id,))
+            conn.execute("DELETE FROM bot_cold_storage WHERE task_scope = '' AND bot_id = ?", (bot_id,))
+            conn.execute("DELETE FROM bot_registration_fingerprints WHERE task_scope = '' AND bot_id = ?", (bot_id,))
+            conn.execute("DELETE FROM bot_version_requests WHERE task_scope = '' AND bot_id = ?", (bot_id,))
+            conn.execute("DELETE FROM bot_version_events WHERE task_scope = '' AND bot_id = ?", (bot_id,))
+            conn.execute("DELETE FROM bot_versions WHERE task_scope = '' AND bot_id = ?", (bot_id,))
+            conn.execute("DELETE FROM bot_usage WHERE task_scope = '' AND bot_id = ?", (bot_id,))
+            conn.execute("DELETE FROM bot_registry WHERE task_scope = '' AND bot_id = ?", (bot_id,))
+            return card
 
     def usage(self, bot_id: str, *, task_id: str | None = None) -> BotUsage:
         with self._db.connect() as conn:

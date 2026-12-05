@@ -309,3 +309,27 @@ class DispatchDelegationRequest(_StrictModel):
     to_bot_id: str = Field(min_length=1, max_length=64)
     channel: str = Field(default="", max_length=48)
     goal: str = Field(min_length=1, max_length=1200)
+
+
+class OfficeHealthCheckRequest(_StrictModel):
+    bot_id: str | None = Field(default=None, max_length=64)
+
+
+class OfficeHealthRepairRequest(_StrictModel):
+    bot_id: str = Field(min_length=1, max_length=64)
+    incident_key: str = Field(min_length=1, max_length=200)
+    mode: Literal["window", "cookies", "token", "imap", "retry_probe"]
+    cookies: str = Field(default="", max_length=50_000)
+    token: str = Field(default="", max_length=2048)
+    account: str = Field(default="", max_length=320)
+    secret: str = Field(default="", max_length=2048)
+    provider: str = Field(default="", max_length=120)
+
+
+class UpdatePlaybookRequest(_StrictModel):
+    content: str = Field(min_length=1, max_length=4000)
+    reason: str = Field(default="网页控制台更新运营手册与语气", max_length=300)
+
+
+class RollbackPlaybookRequest(_StrictModel):
+    target_version: int | None = Field(default=None, ge=1)

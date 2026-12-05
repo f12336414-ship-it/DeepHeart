@@ -61,3 +61,49 @@ def changes(root, sub):
         # Some IMAP servers expose a new UID before updating the SELECT UIDNEXT response.
         uids = sorted({uid for uid in client.search(["UID", f"{start}:*"]) if uid >= start})
         return validity, uids[:200]
+
+
+def fetch_previews(root, sub, uids, *, limit: int = 5, text_limit: int = 600) -> list[dict]:
+    """Read bounded header+excerpt previews for newly arrived UIDs without marking seen."""
+    target_uids = sorted({int(u) for u in uids if int(u) > 0})[-max(1, int(limit)):]
+    if not target_uids:
+        return []
+    from deepheart.capabilities.mailbox import _BODY, _literal, _message
+
+    plan = ConnectionPlan(sub["provider"], sub["endpoint"], "只读收件箱", username_format=sub["username_format"])
+    try:
+        with _granted_inbox(
+            root,
+            sub["bot"],
+            sub["provider"],
+            sub["account"],
+            plan,
+            sub.get("account_binding"),
+            original_subscription=sub["id"],
+        ) as (_, client, folder):
+            if _value(folder, b"UIDVALIDITY") != sub["validity"]:
+                return []
+            if not hasattr(client, "fetch"):
+                return []
+            rows = client.fetch(target_uids, [_BODY])
+    except Exception:
+        return []
+
+    previews: list[dict] = []
+    for uid in target_uids:
+        row = rows.get(uid)
+        if not isinstance(row, dict):
+            continue
+        try:
+            raw = _literal(row, b"BODY[]")
+            msg = _message(raw, True, text_limit=text_limit)
+        except Exception:
+            continue
+        previews.append({
+            "uid": uid,
+            "subject": msg.get("subject") or "（无主题）",
+            "from": msg.get("from") or "（未知发件人）",
+            "date": msg.get("date") or "",
+            "excerpt": msg.get("excerpt") or "",
+        })
+    return previews

@@ -12,6 +12,7 @@ import type {
   CapabilityInventory,
   CommunityRecipe,
   CommunitySource,
+  DeleteBotResponse,
   DiscoveredAcpProvider,
   GcReport,
   HealthInfo,
@@ -19,6 +20,7 @@ import type {
   MemoryEntry,
   ModelTier,
   OfficeLiveSnapshot,
+  OfficePlaybookResponse,
   RoleToolName,
   TaskDetail,
   TaskEvent,
@@ -137,6 +139,46 @@ export const api = {
     requestJson<OfficeLiveSnapshot>(`/api/v1/office/probes/${encodeURIComponent(probeId)}`, {
       method: "DELETE",
     }),
+  dispatchOfficeDelegation: (body: {
+    from_bot_id?: string;
+    to_bot_id: string;
+    channel?: string;
+    goal: string;
+  }) =>
+    requestJson<OfficeLiveSnapshot>("/api/v1/office/delegations", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  checkOfficeHealth: (botId?: string | null) =>
+    requestJson<{ report: Record<string, unknown>; office: OfficeLiveSnapshot }>("/api/v1/office/health/check", {
+      method: "POST",
+      body: JSON.stringify({ bot_id: botId ?? null }),
+    }),
+  resolveOfficeHealthIncident: (incidentKey: string) =>
+    requestJson<OfficeLiveSnapshot>(
+      `/api/v1/office/health/incidents/${incidentKey.split("/").map(encodeURIComponent).join("/")}/resolve`,
+      {
+        method: "POST",
+        body: "{}",
+      },
+    ),
+  repairOfficeHealth: (body: {
+    bot_id: string;
+    incident_key: string;
+    mode: "window" | "cookies" | "token" | "imap" | "retry_probe";
+    cookies?: string;
+    token?: string;
+    account?: string;
+    secret?: string;
+    provider?: string;
+  }) =>
+    requestJson<{ result: { started: boolean; mode: string; message: string }; office: OfficeLiveSnapshot }>(
+      "/api/v1/office/health/repair",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
   ingestOfficeWebhook: (
     probeId: string,
     body: {
@@ -238,6 +280,9 @@ export const api = {
 
   reviveBot: (botId: string) =>
     requestJson<BotDetail>(`/api/v1/bots/${encodeURIComponent(botId)}/revive`, { method: "POST", body: "{}" }),
+
+  deleteBot: (botId: string) =>
+    requestJson<DeleteBotResponse>(`/api/v1/bots/${encodeURIComponent(botId)}`, { method: "DELETE" }),
 
   exportBotRecipe: (botId: string) =>
     requestJson<Record<string, unknown>>(`/api/v1/bots/${encodeURIComponent(botId)}/export`),
@@ -577,6 +622,21 @@ export const api = {
   cancelAcpAuthSession: (sessionId: string) =>
     requestJson<AcpAuthSessionSnapshot>(`/api/v1/acp/auth/sessions/${encodeURIComponent(sessionId)}`, {
       method: "DELETE",
+    }),
+
+  getOfficePlaybook: (botId: string) =>
+    requestJson<OfficePlaybookResponse>(`/api/v1/office/bots/${encodeURIComponent(botId)}/playbook`),
+
+  updateOfficePlaybook: (botId: string, body: { content: string; reason?: string }) =>
+    requestJson<OfficePlaybookResponse>(`/api/v1/office/bots/${encodeURIComponent(botId)}/playbook`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
+
+  rollbackOfficePlaybook: (botId: string, targetVersion?: number) =>
+    requestJson<OfficePlaybookResponse>(`/api/v1/office/bots/${encodeURIComponent(botId)}/playbook/rollback`, {
+      method: "POST",
+      body: JSON.stringify(targetVersion ? { target_version: targetVersion } : {}),
     }),
 
   revokeAcpAgent: (agentId: string) =>

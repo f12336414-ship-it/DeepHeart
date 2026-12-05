@@ -145,3 +145,13 @@ class UiProfileStore:
             raw[bot_id] = asdict(profile)
             self._write_raw(raw)
             return profile
+
+    def remove(self, bot_id: str) -> bool:
+        """Delete any persisted UI appearance override for a deleted bot."""
+        with self._lock:
+            raw = self._read_raw()
+            if bot_id not in raw:
+                return False
+            del raw[bot_id]
+            self._write_raw(raw)
+            return True

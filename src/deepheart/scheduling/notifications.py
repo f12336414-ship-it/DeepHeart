@@ -226,7 +226,18 @@ class Notifications:
                             (bot,))
             return bool(changed.rowcount)
 
-    def commit_page(self, sub, validity, uids, clock=time.time):
+    def eligible_targets(self, sub_id: str, validity: int, uids: list[int]) -> list[str]:
+        if not uids:
+            return []
+        max_uid = max(int(u) for u in uids)
+        with self.db.connect() as con:
+            rows = con.execute(
+                "SELECT binding FROM targets WHERE sub=? AND validity=? AND after_uid < ?",
+                (sub_id, validity, max_uid),
+            ).fetchall()
+            return [str(r["binding"]) for r in rows if r["binding"]]
+
+    def commit_page(self, sub, validity, uids, clock=time.time, *, create_notices: bool = True):
         now = clock()
         with self.db.write() as con:
             row = con.execute("SELECT * FROM subscriptions WHERE " + _CURRENT_SCAN, sub).fetchone()
@@ -236,22 +247,23 @@ class Notifications:
                 con.execute("UPDATE subscriptions SET error='mailbox_identity_changed',active=0,checked=? WHERE id=?",
                             (now, row["id"]))
                 return
-            targets = con.execute("SELECT binding,after_uid FROM targets WHERE sub=? AND validity=?",
-                                  (row["id"], validity)).fetchall()
-            for uid in sorted(set(uids)):
-                if uid <= row["last_uid"]:
-                    continue
-                notice = identity(row["id"], validity, uid)
-                content = f"DeepHeart 邮箱通知：你的收件箱收到了一封新邮件。\n通知编号 FB-{notice[:10]}"
-                con.execute("INSERT OR IGNORE INTO notices(id,sub,uid,created,content,validity) VALUES(?,?,?,?,?,?)",
-                            (notice, row["id"], uid, now, content, validity))
-                for dest in targets:
-                    if uid <= dest["after_uid"]:
+            if create_notices:
+                targets = con.execute("SELECT binding,after_uid FROM targets WHERE sub=? AND validity=?",
+                                      (row["id"], validity)).fetchall()
+                for uid in sorted(set(uids)):
+                    if uid <= row["last_uid"]:
                         continue
-                    binding = dest["binding"]
-                    con.execute("""INSERT OR IGNORE INTO deliveries(id,notice,binding,state,expires,next_try)
-                                   VALUES(?,?,?,'pending',?,0)""",
-                                (identity(notice, binding), notice, binding, now + row["retention"]))
+                    notice = identity(row["id"], validity, uid)
+                    content = f"DeepHeart 邮箱通知：你的收件箱收到了一封新邮件。\n通知编号 FB-{notice[:10]}"
+                    con.execute("INSERT OR IGNORE INTO notices(id,sub,uid,created,content,validity) VALUES(?,?,?,?,?,?)",
+                                (notice, row["id"], uid, now, content, validity))
+                    for dest in targets:
+                        if uid <= dest["after_uid"]:
+                            continue
+                        binding = dest["binding"]
+                        con.execute("""INSERT OR IGNORE INTO deliveries(id,notice,binding,state,expires,next_try)
+                                       VALUES(?,?,?,'pending',?,0)""",
+                                    (identity(notice, binding), notice, binding, now + row["retention"]))
             con.execute("UPDATE subscriptions SET last_uid=?,checked=?,error=NULL WHERE id=?",
                         (max([row["last_uid"], *uids]), now, row["id"]))
 

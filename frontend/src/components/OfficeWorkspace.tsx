@@ -1,39 +1,54 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
-  Coffee,
+  Activity,
+  Archive,
+  ArchiveRestore,
+  BookOpen,
+  CheckCircle2,
   Cpu,
+  ExternalLink,
   GitBranch,
-  Laptop,
+  HeartPulse,
   LayoutGrid,
-  MessageSquare,
-  Moon,
   Pause,
   Play,
   Plus,
   Radio,
   RefreshCw,
+  RotateCcw,
   RotateCw,
+  Send,
+  Sparkles,
+  Star,
   Table2,
   Trash2,
-  UserCheck,
+  UserPlus,
   Wrench,
+  KeyRound,
+  MonitorPlay,
 } from "lucide-react";
 import { api } from "../api/client";
 import type {
+  BotDetail,
+  ModelTier,
   OfficeBotSnapshot,
   OfficeBotState,
   OfficeLiveSnapshot,
+  OfficePlaybookResponse,
 } from "../api/types";
 import { BotAvatar } from "./BotAvatar";
 import { OfficeCharacter } from "./OfficeCharacter";
+import { OfficeFloorPlan, type OfficeFilterMode } from "./OfficeFloorPlan";
 
-type FilterMode = "all" | "working" | "slacking" | "attention";
+type FilterMode = OfficeFilterMode;
 type ViewMode = "rooms" | "table";
+type PersonTab = "dispatch" | "coop" | "persona" | "logs";
 
 interface OfficeWorkspaceProps {
   onSelectBot: (botId: string) => void;
   onOpenApprovals: () => void;
+  onOpenCreateBot?: () => void;
+  onRefreshBots?: () => void;
   onError: (message: string | null) => void;
 }
 
@@ -55,12 +70,17 @@ const ACTION_TYPE_LABEL: Record<string, string> = {
   research: "深度调研",
   review: "数据复盘",
   evolve: "工具进化",
+  strategy_pivot: "止损换道",
   build_tool: "造新工具",
   event: "事件响应",
+  mail_event: "新邮件处理",
   delegate: "总管派单",
   delegate_exec: "专职接单",
   delegate_review: "回执验收",
   rest: "休息摸鱼",
+  health_heal: "后台自修",
+  health_alert: "生病告警",
+  health_ok: "康复恢复",
 };
 
 const WAKE_SOURCE_LABEL: Record<string, string> = {
@@ -97,6 +117,35 @@ const ACTION_KIND_LABEL: Record<string, string> = {
   check_projects: "只读核对项目",
 };
 
+const QUICK_PROMPT_PRESETS = [
+  "巡检一次当前负责渠道的最新动态并向我汇报",
+  "去全网调研今天值得跟进的 AI / 开源变现机会",
+  "复盘最近 3 次动作数据并给出下一步优化建议",
+];
+
+const PLAYBOOK_TONE_PRESETS: { label: string; snippet: string }[] = [
+  {
+    label: "英文硬核工程师",
+    snippet:
+      "## Tone & Language (X Public Posts & Replies)\n- Write 100% idiomatic English from a 10+ year senior systems engineer perspective: concise, direct, grounded in latency/cost/trade-offs.\n- Zero Chinese and zero private-chat roleplay catchphrases in public posts.",
+  },
+  {
+    label: "中文犀利吐槽",
+    snippet:
+      "## 发帖与评论语气\n- 公开帖与评论使用中文老程序员口吻：直击痛点、少废话、带真实对比数据或工程踩坑判断，禁止空洞吹捧。",
+  },
+  {
+    label: "精简要点汇报",
+    snippet:
+      "## 汇报格式\n- 通知和汇总控制在 3–5 条精简要点内，先给结论和关键数据，再附可执行下一步建议。",
+  },
+  {
+    label: "邮件过滤广告并总结正文",
+    snippet:
+      "## 新邮件处理规则\n- 收到 mail_arrival 事件后：账号安全/验证码/账单/订单/真人工作沟通必须提炼【发件人】【主题】【核心内容摘要】立刻通知老板；\n- 纯营销推广、订阅简报、促销广告在 answer 开头输出 `[SILENT] 广告推广已忽略` 进行静默过滤。",
+  },
+];
+
 function resolveApproveLabel(actionKind: string | null, registryApproval: boolean): string {
   if (registryApproval && actionKind === "enable_capability") return "登记并以后允许";
   if (registryApproval && actionKind === "grant_capability") return "以后允许";
@@ -127,16 +176,65 @@ function formatPolicyHint(policy?: { interactive_ttl_seconds: number; approval_t
   return `交互 ${interHours}h / 审批 ${approvalHours}h 超时自动取消 · 重复或已生效项自动清理`;
 }
 
-export function OfficeWorkspace({ onSelectBot, onOpenApprovals, onError }: OfficeWorkspaceProps) {
+function isReadonlyEmployee(bot: OfficeBotSnapshot): boolean {
+  return bot.bot_id !== "coder" && bot.bot_id !== "reviewer";
+}
+
+const BUILTIN_BOT_IDS = new Set(["coder", "reviewer", "analyst"]);
+
+function canDeleteBot(bot: { bot_id: string; is_builtin?: boolean; can_delete?: boolean }): boolean {
+  if (typeof bot.can_delete === "boolean") return bot.can_delete;
+  if (typeof bot.is_builtin === "boolean") return !bot.is_builtin;
+  return !BUILTIN_BOT_IDS.has(bot.bot_id);
+}
+
+export function OfficeWorkspace({
+  onSelectBot,
+  onOpenApprovals,
+  onOpenCreateBot,
+  onRefreshBots,
+  onError,
+}: OfficeWorkspaceProps) {
   const [snapshot, setSnapshot] = useState<OfficeLiveSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
+  const [personTab, setPersonTab] = useState<PersonTab>("dispatch");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [showArchived, setShowArchived] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>("rooms");
   const [motionPaused, setMotionPaused] = useState(false);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
+  const [confirmDeleteBotId, setConfirmDeleteBotId] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [clarifyInputs, setClarifyInputs] = useState<Record<string, string>>({});
+  const [expandedRepairKey, setExpandedRepairKey] = useState<string | null>(null);
+  const [repairCookies, setRepairCookies] = useState<Record<string, string>>({});
+  const [repairToken, setRepairToken] = useState<Record<string, string>>({});
+  const [repairImap, setRepairImap] = useState<Record<string, { account: string; secret: string }>>({});
+
+  // Per-employee direct task & delegation state
+  const [quickTaskText, setQuickTaskText] = useState("");
+  const [delegationForm, setDelegationForm] = useState({
+    to_bot_id: "auto-github",
+    channel: "github",
+    goal: "",
+  });
+
+  // Per-employee Persona & Tools state
+  const [botDetail, setBotDetail] = useState<BotDetail | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [personaDraft, setPersonaDraft] = useState<{
+    duty: string;
+    model_tier: ModelTier;
+    system_prompt: string;
+  }>({ duty: "", model_tier: "fast", system_prompt: "" });
+  const [playbookData, setPlaybookData] = useState<OfficePlaybookResponse | null>(null);
+  const [playbookDraft, setPlaybookDraft] = useState("");
+  const [playbookReason, setPlaybookReason] = useState("");
+  const [loadingPlaybook, setLoadingPlaybook] = useState(false);
+  const loadedPlaybookKeyRef = useRef<string | null>(null);
+
+  // Channel probe add form
   const [showAddProbe, setShowAddProbe] = useState(false);
   const [probeForm, setProbeForm] = useState({
     probe_id: "",
@@ -154,13 +252,18 @@ export function OfficeWorkspace({ onSelectBot, onOpenApprovals, onError }: Offic
   });
   const abortRef = useRef<AbortController | null>(null);
 
-  const runOfficeAction = async (taskId: string, action: () => Promise<OfficeLiveSnapshot>) => {
+  const runOfficeAction = async (
+    taskId: string,
+    action: () => Promise<OfficeLiveSnapshot>,
+    successMsg?: string,
+  ) => {
     if (busyTaskId) return;
     setBusyTaskId(taskId);
     try {
       const next = await action();
       setSnapshot(next);
       onError(null);
+      if (successMsg) setActionNotice(successMsg);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -242,80 +345,101 @@ export function OfficeWorkspace({ onSelectBot, onOpenApprovals, onError }: Offic
     );
   }, [snapshot, filteredBots, selectedBotId]);
 
-  const groupedZones = useMemo(() => {
-    const workstation: OfficeBotSnapshot[] = [];
-    const lounge: OfficeBotSnapshot[] = [];
-    const studioAlert: OfficeBotSnapshot[] = [];
-    const bedroom: OfficeBotSnapshot[] = [];
-    const archived: OfficeBotSnapshot[] = [];
-
-    for (const bot of filteredBots) {
-      if (bot.zone === "workstation") workstation.push(bot);
-      else if (bot.zone === "meeting" || bot.zone === "workshop") studioAlert.push(bot);
-      else if (bot.zone === "bedroom") bedroom.push(bot);
-      else if (bot.zone === "archived") archived.push(bot);
-      else lounge.push(bot);
+  // Clear stale transient notice when switching employees
+  useEffect(() => {
+    setActionNotice(null);
+    setConfirmDeleteBotId(null);
+    if (!selectedBot) return;
+    if (selectedBot.bot_id !== "dafeiyu") {
+      setDelegationForm((prev) => ({
+        ...prev,
+        to_bot_id: selectedBot.bot_id,
+        channel: selectedBot.bot_id.replace(/^auto-/, "").slice(0, 24) || selectedBot.bot_id,
+      }));
+    } else {
+      const specialists = (snapshot?.bots ?? []).filter(
+        (b) => b.status === "active" && b.bot_id !== "dafeiyu" && isReadonlyEmployee(b),
+      );
+      if (specialists.length > 0) {
+        setDelegationForm((prev) => {
+          const validPrev = specialists.some((b) => b.bot_id === prev.to_bot_id);
+          const nextTo = validPrev ? prev.to_bot_id : specialists[0].bot_id;
+          return {
+            ...prev,
+            to_bot_id: nextTo,
+            channel: validPrev && prev.channel ? prev.channel : nextTo.replace(/^auto-/, "").slice(0, 24),
+          };
+        });
+      }
     }
-    return { workstation, lounge, studioAlert, bedroom, archived };
-  }, [filteredBots]);
+  }, [selectedBot?.bot_id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const renderBotCard = (bot: OfficeBotSnapshot) => {
-    const badge = STATE_BADGE[bot.state];
-    const isSelected = selectedBot?.bot_id === bot.bot_id;
-    return (
-      <button
-        key={bot.bot_id}
-        type="button"
-        className={`office-bot-card office-bot-card--${bot.state}${isSelected ? " is-selected" : ""}`}
-        aria-pressed={isSelected}
-        onClick={() => setSelectedBotId(bot.bot_id)}
-      >
-        <div className="office-bot-bubble" title={bot.speech_bubble}>
-          {bot.speech_bubble}
-        </div>
-        <div className="office-bot-stage">
-          <OfficeCharacter
-            botId={bot.bot_id}
-            name={bot.name}
-            color={bot.ui_profile.color}
-            state={bot.state}
-            size={74}
-          />
-        </div>
-        <div className="office-bot-footer">
-          <div className="office-bot-name-row">
-            <span className="office-bot-name">{bot.name}</span>
-            <span className={`office-state-pill ${badge.toneClass}`}>{badge.text}</span>
-          </div>
-          <div className="office-bot-activity">{bot.activity_label}</div>
-          <div className="office-bot-meta">
-            <span>@{bot.bot_id}</span>
-            {bot.current_task?.wake_source && WAKE_SOURCE_LABEL[bot.current_task.wake_source] ? (
-              <span className="office-wake-pill">
-                {WAKE_SOURCE_LABEL[bot.current_task.wake_source]}
-              </span>
-            ) : bot.heartbeat?.enabled ? (
-              <span>
-                {bot.is_working
-                  ? "巡航执行中"
-                  : `下轮 ${formatCountdown(bot.heartbeat.next_run_in_seconds)}`}
-              </span>
-            ) : bot.today_stats.total > 0 ? (
-              <span>今日 {bot.today_stats.total} 动</span>
-            ) : (
-              <span>{bot.routing_tier}</span>
-            )}
-          </div>
-        </div>
-      </button>
-    );
-  };
+  // Lazily fetch BotDetail when opening the Persona & Tools tab
+  useEffect(() => {
+    if (!selectedBot || personTab !== "persona") return;
+    if (botDetail && botDetail.bot_id === selectedBot.bot_id && botDetail.version === selectedBot.version) {
+      return;
+    }
+    let cancelled = false;
+    setLoadingDetail(true);
+    void api
+      .getBot(selectedBot.bot_id)
+      .then((detail) => {
+        if (cancelled) return;
+        setBotDetail(detail);
+        setPersonaDraft({
+          duty: detail.duty,
+          model_tier: (detail.model_tier ?? detail.routing_tier) as ModelTier,
+          system_prompt: detail.system_prompt,
+        });
+      })
+      .catch((err) => {
+        if (!cancelled) onError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingDetail(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [personTab, selectedBot, botDetail, onError]);
+
+  // Lazily fetch Playbook content & history when opening Persona & Rules tab
+  useEffect(() => {
+    if (!selectedBot || personTab !== "persona") return;
+    const key = `${selectedBot.bot_id}:${selectedBot.playbook?.version ?? "none"}`;
+    if (loadedPlaybookKeyRef.current === key) return;
+    loadedPlaybookKeyRef.current = key;
+    let cancelled = false;
+    setLoadingPlaybook(true);
+    void api
+      .getOfficePlaybook(selectedBot.bot_id)
+      .then((res) => {
+        if (cancelled) return;
+        setPlaybookData(res);
+        setPlaybookDraft(res.current?.content ?? "");
+        setPlaybookReason("");
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setPlaybookData(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPlaybook(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [personTab, selectedBot]);
 
   if (loading && !snapshot) {
     return <div className="empty-state">正在推开办公室大门，查看每个 Bot 是在干活还是摸鱼…</div>;
   }
 
   const summary = snapshot?.summary;
+  const activeSpecialists = (snapshot?.bots ?? []).filter(
+    (b) => b.status === "active" && b.bot_id !== "dafeiyu" && isReadonlyEmployee(b),
+  );
 
   return (
     <div
@@ -326,9 +450,10 @@ export function OfficeWorkspace({ onSelectBot, onOpenApprovals, onError }: Offic
       <section className="office-patrol-bar" aria-label="老板巡视看板">
         <div className="office-patrol-left">
           <div className="office-live-summary">
+            <span className="office-live-beacon" aria-hidden="true" />
             <span role="status" aria-atomic="true" className="office-status-announce">
               {summary
-                ? `当前 ${summary.working} 位干活中 · ${summary.slacking} 位茶水间摸鱼 · ${summary.sleeping} 位睡觉中${
+                ? `当前 ${summary.working} 位工位干活 · ${summary.slacking} 位工位摸鱼 · ${summary.sleeping} 位工位打盹${
                     summary.needs_boss > 0 ? ` · ${summary.needs_boss} 位等老板拍板` : ""
                   }${summary.error > 0 ? ` · ${summary.error} 位卡壳待修` : ""}`
                 : "正在同步工位实况…"}
@@ -372,6 +497,30 @@ export function OfficeWorkspace({ onSelectBot, onOpenApprovals, onError }: Offic
         </div>
 
         <div className="office-patrol-actions">
+          {onOpenCreateBot ? (
+            <button type="button" className="btn btn-primary" onClick={onOpenCreateBot}>
+              <UserPlus size={14} aria-hidden="true" />
+              招聘员工
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="btn"
+            disabled={Boolean(busyTaskId)}
+            onClick={() =>
+              void runOfficeAction(
+                "health-sweep:all",
+                async () => {
+                  const res = await api.checkOfficeHealth();
+                  return res.office;
+                },
+                "已完成全员渠道与账号健康体检。",
+              )
+            }
+          >
+            <HeartPulse size={14} aria-hidden="true" />
+            全员体检
+          </button>
           <div className="office-segmented" role="group" aria-label="视图模式">
             <button
               type="button"
@@ -412,7 +561,7 @@ export function OfficeWorkspace({ onSelectBot, onOpenApprovals, onError }: Offic
       </section>
 
       <div className="office-main-grid">
-        {/* Left: Illustrated Floor Plan or Semantic Attendance Table */}
+        {/* Left/Center: 2.5D Office Floor Plan + Channels & All-Hands Feed below */}
         <div className="office-floor-column">
           {viewMode === "table" ? (
             <div className="office-table-card">
@@ -466,435 +615,52 @@ export function OfficeWorkspace({ onSelectBot, onOpenApprovals, onError }: Offic
               </table>
             </div>
           ) : (
-            <div className="office-rooms-stack">
-              {/* Zone 1: Workstations */}
-              <section className="office-zone office-zone--work" aria-label="工位区 · 埋头干活">
-                <header className="office-zone-head">
-                  <div className="office-zone-title">
-                    <Laptop size={16} aria-hidden="true" />
-                    <h2>工位区 · 埋头干活</h2>
-                    <span className="badge">{groupedZones.workstation.length}</span>
-                  </div>
-                  <span className="office-zone-hint">电脑屏幕亮着，正在执行任务或排队热身</span>
-                </header>
-                {groupedZones.workstation.length > 0 ? (
-                  <div className="office-bot-grid">{groupedZones.workstation.map(renderBotCard)}</div>
-                ) : (
-                  <div className="office-zone-empty">工位当前空空如也——没人加班，都在歇着呢～</div>
-                )}
-              </section>
-
-              {/* Zone 2: Boss Reporting & Self-Evolve Workshop (always prominent when occupied) */}
-              {(groupedZones.studioAlert.length > 0 || filterMode === "all" || filterMode === "attention") && (
-                <section className="office-zone office-zone--alert" aria-label="汇报区与维修进化间">
-                  <header className="office-zone-head">
-                    <div className="office-zone-title">
-                      <AlertTriangle size={16} aria-hidden="true" />
-                      <h2>汇报区 & 维修进化间</h2>
-                      <span className="badge">{groupedZones.studioAlert.length}</span>
-                    </div>
-                    <span className="office-zone-hint">
-                      等蟹老板拍板，或进维修间自修（{formatPolicyHint(snapshot?.pause_policy)}）
-                    </span>
-                  </header>
-                  {groupedZones.studioAlert.length > 0 ? (
-                    <div className="office-bot-grid">{groupedZones.studioAlert.map(renderBotCard)}</div>
-                  ) : (
-                    <div className="office-zone-empty">当前风平浪静，没人卡壳也没有待老板拍板的急事。</div>
-                  )}
-                </section>
-              )}
-
-              {/* Zone 3: Tea & Coffee Slacking Lounge */}
-              <section className="office-zone office-zone--lounge" aria-label="茶水间 · 摸鱼歇会儿">
-                <header className="office-zone-head">
-                  <div className="office-zone-title">
-                    <Coffee size={16} aria-hidden="true" />
-                    <h2>茶水间 · 摸鱼歇会儿</h2>
-                    <span className="badge">{groupedZones.lounge.length}</span>
-                  </div>
-                  <span className="office-zone-hint">泡咖啡、刷动态、等下一轮闹钟或老板派新活</span>
-                </header>
-                {groupedZones.lounge.length > 0 ? (
-                  <div className="office-bot-grid">{groupedZones.lounge.map(renderBotCard)}</div>
-                ) : (
-                  <div className="office-zone-empty">茶水间一个人都没有，全员卷起来了！</div>
-                )}
-              </section>
-
-              {/* Zone 4: Sleep Pod */}
-              {(groupedZones.bedroom.length > 0 || filterMode === "all") && (
-              <section className="office-zone office-zone--sleep" aria-label="休息室 · 下班睡觉">
-                  <header className="office-zone-head">
-                    <div className="office-zone-title">
-                      <Moon size={16} aria-hidden="true" />
-                      <h2>休息室 · 下班睡觉</h2>
-                      <span className="badge">{groupedZones.bedroom.length}</span>
-                    </div>
-                    <span className="office-zone-hint">不在拟人作息活跃时段内，正在关灯补觉</span>
-                  </header>
-                  {groupedZones.bedroom.length > 0 ? (
-                    <div className="office-bot-grid">{groupedZones.bedroom.map(renderBotCard)}</div>
-                  ) : (
-                    <div className="office-zone-empty">目前无人睡觉，都在上班时间或待命中。</div>
-                  )}
-                </section>
-              )}
-
-              {/* Zone 5: All-Channel 0-Token Probes & Star-Topology Delegations */}
-              <section className="office-zone office-zone--channels" aria-label="全渠道探针与派单协同">
-                <header className="office-zone-head">
-                  <div className="office-zone-title">
-                    <Radio size={16} aria-hidden="true" />
-                    <h2>全渠道探针与派单协同</h2>
-                    <span className="badge">{(snapshot?.probes ?? []).length}</span>
-                  </div>
-                  <div className="row-inline">
-                    <span className="office-zone-hint">
-                      0-token 盯盘监听 · 有真信号才唤醒 · 星型派单防死循环
-                    </span>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => setShowAddProbe((v) => !v)}
-                    >
-                      <Plus size={14} aria-hidden="true" />
-                      {showAddProbe ? "收起表单" : "接入新渠道探针"}
-                    </button>
-                  </div>
-                </header>
-
-                {showAddProbe ? (
-                  <form
-                    className="office-probe-form"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const cleanId = probeForm.probe_id.trim();
-                      if (!cleanId || !probeForm.name.trim() || !probeForm.channel.trim()) return;
-                      const cfg: Record<string, unknown> = {};
-                      if (probeForm.kind === "http_feed") {
-                        cfg.url = probeForm.url.trim();
-                        if (probeForm.items_path.trim()) cfg.items_path = probeForm.items_path.trim();
-                        if (probeForm.keywords.trim()) {
-                          cfg.keywords = probeForm.keywords
-                            .split(",")
-                            .map((s) => s.trim())
-                            .filter(Boolean);
-                        }
-                        cfg.seed_on_first_run = true;
-                      } else if (probeForm.kind === "script") {
-                        cfg.project = probeForm.project.trim();
-                        cfg.command = probeForm.command.trim().split(/\s+/).filter(Boolean);
-                        cfg.seed_on_first_run = true;
-                      }
-                      void runOfficeAction(`upsert-probe:${cleanId}`, async () => {
-                        const next = await api.upsertOfficeProbe({
-                          probe_id: cleanId,
-                          name: probeForm.name.trim(),
-                          channel: probeForm.channel.trim(),
-                          kind: probeForm.kind,
-                          target_bot_id: probeForm.target_bot_id,
-                          coordinator_bot_id: "dafeiyu",
-                          interval_seconds: probeForm.interval_seconds,
-                          max_wakes_per_hour: probeForm.max_wakes_per_hour,
-                          config: cfg,
-                        });
-                        setShowAddProbe(false);
-                        setProbeForm((prev) => ({
-                          ...prev,
-                          probe_id: "",
-                          name: "",
-                          channel: "",
-                          url: "",
-                          items_path: "",
-                          keywords: "",
-                          project: "",
-                          command: "",
-                        }));
-                        return next;
-                      });
-                    }}
-                  >
-                    <div className="office-probe-form-grid">
-                      <label className="office-form-field">
-                        <span>探针 ID</span>
-                        <input
-                          className="input"
-                          required
-                          placeholder="如 probe-github-ai"
-                          value={probeForm.probe_id}
-                          onChange={(e) => setProbeForm((p) => ({ ...p, probe_id: e.target.value }))}
-                        />
-                      </label>
-                      <label className="office-form-field">
-                        <span>名称</span>
-                        <input
-                          className="input"
-                          required
-                          placeholder="如 GitHub 赏金巡检"
-                          value={probeForm.name}
-                          onChange={(e) => setProbeForm((p) => ({ ...p, name: e.target.value }))}
-                        />
-                      </label>
-                      <label className="office-form-field">
-                        <span>渠道标签</span>
-                        <input
-                          className="input"
-                          required
-                          placeholder="如 github / x / rss"
-                          value={probeForm.channel}
-                          onChange={(e) => setProbeForm((p) => ({ ...p, channel: e.target.value }))}
-                        />
-                      </label>
-                      <label className="office-form-field">
-                        <span>探针类型</span>
-                        <select
-                          className="input"
-                          value={probeForm.kind}
-                          onChange={(e) =>
-                            setProbeForm((p) => ({
-                              ...p,
-                              kind: e.target.value as "http_feed" | "webhook" | "script",
-                            }))
-                          }
-                        >
-                          <option value="http_feed">HTTP / RSS / JSON API</option>
-                          <option value="webhook">Webhook 推送</option>
-                          <option value="script">沙箱脚本探针</option>
-                        </select>
-                      </label>
-                      <label className="office-form-field">
-                        <span>唤醒接收 Bot</span>
-                        <select
-                          className="input"
-                          value={probeForm.target_bot_id}
-                          onChange={(e) => setProbeForm((p) => ({ ...p, target_bot_id: e.target.value }))}
-                        >
-                          {(snapshot?.bots ?? [])
-                            .filter((b) => b.status === "active" && b.bot_id !== "coder" && b.bot_id !== "reviewer")
-                            .map((b) => (
-                              <option key={b.bot_id} value={b.bot_id}>
-                                {b.name} (@{b.bot_id})
-                              </option>
-                            ))}
-                        </select>
-                      </label>
-                      <label className="office-form-field">
-                        <span>间隔(秒) / 每小时上限</span>
-                        <div className="row-inline">
-                          <input
-                            type="number"
-                            className="input"
-                            min={30}
-                            max={86400}
-                            value={probeForm.interval_seconds}
-                            onChange={(e) =>
-                              setProbeForm((p) => ({ ...p, interval_seconds: Number(e.target.value) || 300 }))
-                            }
-                          />
-                          <input
-                            type="number"
-                            className="input"
-                            min={1}
-                            max={60}
-                            value={probeForm.max_wakes_per_hour}
-                            onChange={(e) =>
-                              setProbeForm((p) => ({ ...p, max_wakes_per_hour: Number(e.target.value) || 4 }))
-                            }
-                          />
-                        </div>
-                      </label>
-                    </div>
-                    {probeForm.kind === "http_feed" ? (
-                      <div className="office-probe-form-grid">
-                        <label className="office-form-field" style={{ gridColumn: "span 2" }}>
-                          <span>源 URL (RSS / Atom / JSON API)</span>
-                          <input
-                            className="input"
-                            required
-                            placeholder="https://hn.algolia.com/api/v1/search_by_date?tags=story"
-                            value={probeForm.url}
-                            onChange={(e) => setProbeForm((p) => ({ ...p, url: e.target.value }))}
-                          />
-                        </label>
-                        <label className="office-form-field">
-                          <span>JSON 列表路径 (可选)</span>
-                          <input
-                            className="input"
-                            placeholder="hits 或 items"
-                            value={probeForm.items_path}
-                            onChange={(e) => setProbeForm((p) => ({ ...p, items_path: e.target.value }))}
-                          />
-                        </label>
-                        <label className="office-form-field">
-                          <span>关键词过滤 (逗号分隔, 可选)</span>
-                          <input
-                            className="input"
-                            placeholder="agent, llm, bounty"
-                            value={probeForm.keywords}
-                            onChange={(e) => setProbeForm((p) => ({ ...p, keywords: e.target.value }))}
-                          />
-                        </label>
-                      </div>
-                    ) : null}
-                    {probeForm.kind === "script" ? (
-                      <div className="office-probe-form-grid">
-                        <label className="office-form-field">
-                          <span>沙箱项目名</span>
-                          <input
-                            className="input"
-                            required
-                            placeholder="如 x-test-poster"
-                            value={probeForm.project}
-                            onChange={(e) => setProbeForm((p) => ({ ...p, project: e.target.value }))}
-                          />
-                        </label>
-                        <label className="office-form-field" style={{ gridColumn: "span 2" }}>
-                          <span>探针命令</span>
-                          <input
-                            className="input"
-                            required
-                            placeholder="node x_poster.cjs check-mentions --json"
-                            value={probeForm.command}
-                            onChange={(e) => setProbeForm((p) => ({ ...p, command: e.target.value }))}
-                          />
-                        </label>
-                      </div>
-                    ) : null}
-                    <div className="row-inline" style={{ justifyContent: "flex-end", marginTop: 8 }}>
-                      <button type="submit" className="btn btn-primary" disabled={Boolean(busyTaskId)}>
-                        保存并启用探针
-                      </button>
-                    </div>
-                  </form>
-                ) : null}
-
-                <div className="office-channel-columns">
-                  <div className="office-channel-block">
-                    <h3 className="office-subheading">0-token 渠道监听器</h3>
-                    {(snapshot?.probes ?? []).length > 0 ? (
-                      <ul className="office-probe-list">
-                        {(snapshot?.probes ?? []).map((probe) => (
-                          <li key={probe.probe_id} className="office-probe-item">
-                            <div className="office-probe-top">
-                              <div className="row-inline">
-                                <strong>{probe.name}</strong>
-                                <span className="office-action-tag">{probe.channel}</span>
-                                <span className="badge mono">{PROBE_KIND_LABEL[probe.kind] ?? probe.kind}</span>
-                              </div>
-                              <span className="mono muted" style={{ fontSize: "0.75rem" }}>
-                                → {probe.target_bot_name} · 本小时 {probe.wakes_1h}/{probe.max_wakes_per_hour} 次 · 累计{" "}
-                                {probe.events_total}
-                              </span>
-                            </div>
-                            <div className="office-probe-summary">
-                              {probe.last_status ? (
-                                <span className={`mono office-act-status status-${probe.last_status}`}>
-                                  [{probe.last_status}]{" "}
-                                </span>
-                              ) : null}
-                              {probe.last_summary || "等待首次探测或外部推送"}
-                            </div>
-                            <div className="office-probe-actions">
-                              {probe.kind !== "webhook" ? (
-                                <button
-                                  type="button"
-                                  className="btn"
-                                  disabled={Boolean(busyTaskId)}
-                                  onClick={() =>
-                                    void runOfficeAction(`probe-run:${probe.probe_id}`, () =>
-                                      api.runOfficeProbe(probe.probe_id),
-                                    )
-                                  }
-                                >
-                                  立即探测
-                                </button>
-                              ) : null}
-                              <button
-                                type="button"
-                                className="btn"
-                                disabled={Boolean(busyTaskId)}
-                                onClick={() =>
-                                  void runOfficeAction(`probe-toggle:${probe.probe_id}`, () =>
-                                    api.toggleOfficeProbe(probe.probe_id, !probe.enabled),
-                                  )
-                                }
-                              >
-                                {probe.enabled ? "暂停" : "启用"}
-                              </button>
-                              <button
-                                type="button"
-                                className="btn btn-danger-subtle"
-                                aria-label={`删除探针 ${probe.name}`}
-                                disabled={Boolean(busyTaskId)}
-                                onClick={() =>
-                                  void runOfficeAction(`probe-del:${probe.probe_id}`, () =>
-                                    api.deleteOfficeProbe(probe.probe_id),
-                                  )
-                                }
-                              >
-                                <Trash2 size={13} aria-hidden="true" />
-                              </button>
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <div className="office-zone-empty">暂未接入外部探针，点右上角可随时挂载 RSS / API / Webhook。</div>
-                    )}
-                  </div>
-
-                  <div className="office-channel-block">
-                    <h3 className="office-subheading">
-                      <GitBranch size={13} aria-hidden="true" style={{ marginRight: 4, verticalAlign: "-2px" }} />
-                      总管 ↔ 专职任务单流转
-                    </h3>
-                    {(snapshot?.delegations ?? []).length > 0 ? (
-                      <ul className="office-probe-list">
-                        {(snapshot?.delegations ?? []).slice(0, 6).map((dlg) => (
-                          <li key={dlg.delegation_id} className="office-probe-item">
-                            <div className="office-probe-top">
-                              <span className="office-delegation-route">
-                                {dlg.from_bot_name} → {dlg.to_bot_name}
-                              </span>
-                              <span className="office-action-tag">{dlg.channel}</span>
-                              <span className={`mono office-act-status status-${dlg.status}`}>
-                                {DELEGATION_STATUS_LABEL[dlg.status] ?? dlg.status}
-                              </span>
-                            </div>
-                            <div className="office-probe-summary">{dlg.goal}</div>
-                            {dlg.result_summary ? (
-                              <div className="office-delegation-receipt">回执：{dlg.result_summary}</div>
-                            ) : null}
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <div className="office-zone-empty">暂无跨 Bot 派单记录；总管拆解任务单后会在这里实时显示回执进度。</div>
-                    )}
-                  </div>
-                </div>
-              </section>
-
-              {/* Zone 5: Archived (only if showArchived) */}
-              {showArchived && groupedZones.archived.length > 0 ? (
-                <section className="office-zone office-zone--archived" aria-label="已归档长假区">
-                  <header className="office-zone-head">
-                    <div className="office-zone-title">
-                      <UserCheck size={16} aria-hidden="true" />
-                      <h2>长假归档区</h2>
-                      <span className="badge">{groupedZones.archived.length}</span>
-                    </div>
-                  </header>
-                  <div className="office-bot-grid">{groupedZones.archived.map(renderBotCard)}</div>
-                </section>
-              ) : null}
-            </div>
+            <OfficeFloorPlan
+              bots={snapshot?.bots ?? []}
+              delegations={snapshot?.delegations ?? []}
+              selectedBotId={selectedBot?.bot_id ?? null}
+              filterMode={filterMode}
+              showArchived={showArchived}
+              motionPaused={motionPaused}
+              generatedAt={snapshot?.generated_at ?? Date.now() / 1000}
+              onSelectBot={(id) => setSelectedBotId(id)}
+            />
           )}
+
+          {/* Slim Room & Telemetry HUD Footer under the Floor Plan */}
+          <div className="office-hud-footer" aria-label="办公室遥测概览">
+            <div className="office-hud-item">
+              <span className="office-hud-dot is-work" aria-hidden="true" />
+              <span>工位干活</span>
+              <strong className="mono">{summary?.working ?? 0}</strong>
+            </div>
+            <div className="office-hud-item">
+              <span className="office-hud-dot is-alert" aria-hidden="true" />
+              <span>拍板 / 报错</span>
+              <strong className="mono">{(summary?.needs_boss ?? 0) + (summary?.error ?? 0)}</strong>
+            </div>
+            <div className="office-hud-item">
+              <span className="office-hud-dot is-lounge" aria-hidden="true" />
+              <span>工位摸鱼</span>
+              <strong className="mono">{summary?.slacking ?? 0}</strong>
+            </div>
+            <div className="office-hud-item">
+              <span className="office-hud-dot is-sleep" aria-hidden="true" />
+              <span>工位打盹</span>
+              <strong className="mono">{summary?.sleeping ?? 0}</strong>
+            </div>
+            <div className="office-hud-item office-hud-item--right">
+              <span>0-token 探针</span>
+              <strong className="mono">{(snapshot?.probes ?? []).length}</strong>
+              <span aria-hidden="true">·</span>
+              <span>协同任务单</span>
+              <strong className="mono">{(snapshot?.delegations ?? []).length}</strong>
+            </div>
+          </div>
         </div>
 
-        {/* Right: Selected Bot Live Dossier + All-Hands Office Ticker */}
-        <aside className="office-side-column" aria-label="工位详情与全员播报">
+        {/* Center/Right Col 2: Dedicated Per-Employee Interactive Action Desk */}
+        <aside className="office-side-column" aria-label="员工个人操作台">
           {selectedBot ? (
             <section className="office-detail-card" aria-label={`${selectedBot.name} 实时档案`}>
               <div className="office-detail-head">
@@ -903,7 +669,7 @@ export function OfficeWorkspace({ onSelectBot, onOpenApprovals, onError }: Offic
                   name={selectedBot.name}
                   color={selectedBot.ui_profile.color}
                   state={selectedBot.state}
-                  size={68}
+                  size={66}
                 />
                 <div className="office-detail-title">
                   <div className="row-inline" style={{ justifyContent: "space-between", width: "100%" }}>
@@ -920,13 +686,441 @@ export function OfficeWorkspace({ onSelectBot, onOpenApprovals, onError }: Offic
                 </div>
               </div>
 
-              <div className="office-detail-speech">
-                <div style={{ fontWeight: 600, fontSize: "0.82rem", marginBottom: 4 }}>
-                  当前动态：{selectedBot.activity_label}
-                </div>
-                <div style={{ fontSize: "0.85rem" }}>{selectedBot.speech_bubble}</div>
+              {/* Per-Employee Quick Management Strip */}
+              <div className="office-person-header-actions">
+                {selectedBot.status === "active" && !selectedBot.ui_profile.primary && isReadonlyEmployee(selectedBot) ? (
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={Boolean(busyTaskId)}
+                    onClick={() =>
+                      void runOfficeAction(
+                        `primary:${selectedBot.bot_id}`,
+                        async () => {
+                          await api.updateBotProfile(selectedBot.bot_id, { primary: true });
+                          onRefreshBots?.();
+                          return api.getOfficeLive();
+                        },
+                        `已将「${selectedBot.name}」设为默认主助手。`,
+                      )
+                    }
+                  >
+                    <Star size={13} aria-hidden="true" />
+                    设为主助手
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={Boolean(busyTaskId)}
+                  onClick={() =>
+                    void runOfficeAction(
+                      `archive:${selectedBot.bot_id}`,
+                      async () => {
+                        if (selectedBot.status === "active") {
+                          await api.archiveBot(selectedBot.bot_id);
+                        } else {
+                          await api.reviveBot(selectedBot.bot_id);
+                        }
+                        onRefreshBots?.();
+                        return api.getOfficeLive();
+                      },
+                      selectedBot.status === "active"
+                        ? `已安排「${selectedBot.name}」长假归档。`
+                        : `已召回「${selectedBot.name}」返岗。`,
+                    )
+                  }
+                >
+                  {selectedBot.status === "active" ? (
+                    <>
+                      <Archive size={13} aria-hidden="true" />
+                      归档放假
+                    </>
+                  ) : (
+                    <>
+                      <ArchiveRestore size={13} aria-hidden="true" />
+                      复活返岗
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={Boolean(busyTaskId)}
+                  onClick={() =>
+                    void runOfficeAction(
+                      `health-check:${selectedBot.bot_id}`,
+                      async () => {
+                        const res = await api.checkOfficeHealth(selectedBot.bot_id);
+                        return res.office;
+                      },
+                      `已完成「${selectedBot.name}」的即时健康复检。`,
+                    )
+                  }
+                >
+                  <Activity size={13} aria-hidden="true" />
+                  一键体检
+                </button>
+                <button type="button" className="btn" onClick={() => onSelectBot(selectedBot.bot_id)}>
+                  <ExternalLink size={13} aria-hidden="true" />
+                  独立对话页
+                </button>
+                {canDeleteBot(selectedBot) ? (
+                  <button
+                    type="button"
+                    className="btn btn-danger-subtle"
+                    disabled={Boolean(busyTaskId)}
+                    onClick={() =>
+                      setConfirmDeleteBotId((cur) => (cur === selectedBot.bot_id ? null : selectedBot.bot_id))
+                    }
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                    删除
+                  </button>
+                ) : null}
               </div>
 
+              {confirmDeleteBotId === selectedBot.bot_id && canDeleteBot(selectedBot) ? (
+                <div className="office-delete-confirm" role="alert">
+                  <div style={{ fontSize: "0.78rem", lineHeight: 1.45 }}>
+                    确认彻底删除「<strong>{selectedBot.name}</strong>」(<span className="mono">@{selectedBot.bot_id}</span>
+                    )？将一并清理其定时巡航、渠道探针、健康告警与外观配置，且不可恢复。
+                  </div>
+                  <div className="row-inline" style={{ gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      disabled={Boolean(busyTaskId)}
+                      onClick={() =>
+                        void runOfficeAction(
+                          `delete:${selectedBot.bot_id}`,
+                          async () => {
+                            await api.deleteBot(selectedBot.bot_id);
+                            setConfirmDeleteBotId(null);
+                            setSelectedBotId(null);
+                            onRefreshBots?.();
+                            return api.getOfficeLive();
+                          },
+                          `已彻底删除「${selectedBot.name}」。`,
+                        )
+                      }
+                    >
+                      确认彻底删除
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={Boolean(busyTaskId)}
+                      onClick={() => setConfirmDeleteBotId(null)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {selectedBot.health && selectedBot.health.incidents.length > 0 ? (
+                <section className="office-health-alert-box" aria-label="员工健康告警">
+                  <div className="office-pending-head">
+                    <strong>
+                      {selectedBot.health.status === "sick" ? "🤒 员工生病待救" : "🩺 后台自动恢复中"} (
+                      {selectedBot.health.incidents.length})
+                    </strong>
+                    <span className="muted" style={{ fontSize: "0.73rem" }}>
+                      {selectedBot.health.headline}
+                    </span>
+                  </div>
+                  <ul className="office-pending-list">
+                    {selectedBot.health.incidents.map((inc, idx) => {
+                      const repair = inc.repair;
+                      const isExpanded =
+                        expandedRepairKey === inc.incident_key ||
+                        (expandedRepairKey === null && idx === 0 && selectedBot.health!.incidents.length === 1);
+                      const cookieVal = repairCookies[inc.incident_key] ?? "";
+                      const tokenVal = repairToken[inc.incident_key] ?? "";
+                      const imapVal = repairImap[inc.incident_key] ?? { account: "", secret: "" };
+                      return (
+                        <li key={inc.incident_key} className="office-pending-item">
+                          <div className="office-timeline-meta">
+                            <span className="office-action-tag">{inc.source_kind}</span>
+                            <span className="badge mono">{inc.error_code}</span>
+                            <span className="mono muted">
+                              自愈 {inc.heal_attempts}/{inc.max_heal_attempts}
+                            </span>
+                            {inc.notified_count > 0 ? (
+                              <span className="badge paused">已 QQ 呼叫老板</span>
+                            ) : null}
+                          </div>
+                          <div className="office-pending-summary">{inc.summary}</div>
+                          {inc.recovery_hint ? (
+                            <div className="muted" style={{ fontSize: "0.75rem" }}>
+                              建议：{inc.recovery_hint}
+                            </div>
+                          ) : null}
+
+                          <div className="office-pending-actions">
+                            {repair ? (
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                onClick={() =>
+                                  setExpandedRepairKey((prev) =>
+                                    prev === inc.incident_key ? "__none__" : inc.incident_key,
+                                  )
+                                }
+                              >
+                                <Wrench size={13} aria-hidden="true" />
+                                {isExpanded ? "收起修复面板" : "去登录 / 修复"}
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={Boolean(busyTaskId)}
+                              onClick={() =>
+                                void runOfficeAction(
+                                  `health-recheck:${inc.incident_key}`,
+                                  async () => {
+                                    const res = await api.checkOfficeHealth(selectedBot.bot_id);
+                                    return res.office;
+                                  },
+                                  `已重新检测「${selectedBot.name}」。`,
+                                )
+                              }
+                            >
+                              立即复检
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={Boolean(busyTaskId)}
+                              onClick={() =>
+                                void runOfficeAction(
+                                  `health-resolve:${inc.incident_key}`,
+                                  () => api.resolveOfficeHealthIncident(inc.incident_key),
+                                  `已确认解除「${selectedBot.name}」的故障告警。`,
+                                )
+                              }
+                            >
+                              <CheckCircle2 size={13} aria-hidden="true" />
+                              我修好了
+                            </button>
+                          </div>
+
+                          {repair && isExpanded ? (
+                            <div className="office-repair-panel" aria-label="故障修复操作">
+                              <div className="office-repair-head">
+                                <strong>{repair.platform_label} · 怎么修</strong>
+                                {repair.login_url ? (
+                                  <a
+                                    className="office-inline-link"
+                                    href={repair.login_url}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                  >
+                                    打开官网登录页 ↗
+                                  </a>
+                                ) : null}
+                              </div>
+                              <div className="muted" style={{ fontSize: "0.75rem", lineHeight: 1.45 }}>
+                                {repair.cookie_hint}
+                              </div>
+
+                              {repair.command_hint ? (
+                                <code className="office-repair-cmd">{repair.command_hint}</code>
+                              ) : null}
+
+                              {repair.supports_window ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary"
+                                  disabled={Boolean(busyTaskId)}
+                                  onClick={() =>
+                                    void runOfficeAction(`repair-win:${inc.incident_key}`, async () => {
+                                      const res = await api.repairOfficeHealth({
+                                        bot_id: selectedBot.bot_id,
+                                        incident_key: inc.incident_key,
+                                        mode: "window",
+                                      });
+                                      setActionNotice(res.result.message);
+                                      return res.office;
+                                    })
+                                  }
+                                >
+                                  <MonitorPlay size={14} aria-hidden="true" />
+                                  弹出本机浏览器登录
+                                </button>
+                              ) : null}
+
+                              {repair.supports_token ? (
+                                <form
+                                  className="office-repair-form"
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    if (!tokenVal.trim()) return;
+                                    void runOfficeAction(`repair-tok:${inc.incident_key}`, async () => {
+                                      const res = await api.repairOfficeHealth({
+                                        bot_id: selectedBot.bot_id,
+                                        incident_key: inc.incident_key,
+                                        mode: "token",
+                                        token: tokenVal.trim(),
+                                      });
+                                      setRepairToken((p) => ({ ...p, [inc.incident_key]: "" }));
+                                      setActionNotice(res.result.message);
+                                      return res.office;
+                                    });
+                                  }}
+                                >
+                                  <label className="office-form-field">
+                                    <span>GitHub Personal Access Token</span>
+                                    <input
+                                      type="password"
+                                      className="input"
+                                      placeholder="ghp_... 或 github_pat_..."
+                                      value={tokenVal}
+                                      onChange={(e) =>
+                                        setRepairToken((p) => ({ ...p, [inc.incident_key]: e.target.value }))
+                                      }
+                                    />
+                                  </label>
+                                  <button
+                                    type="submit"
+                                    className="btn btn-primary"
+                                    disabled={Boolean(busyTaskId) || !tokenVal.trim()}
+                                  >
+                                    <KeyRound size={13} aria-hidden="true" />
+                                    验证并保存 Token
+                                  </button>
+                                </form>
+                              ) : null}
+
+                              {repair.supports_cookies ? (
+                                <form
+                                  className="office-repair-form"
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    if (!cookieVal.trim()) return;
+                                    void runOfficeAction(`repair-ck:${inc.incident_key}`, async () => {
+                                      const res = await api.repairOfficeHealth({
+                                        bot_id: selectedBot.bot_id,
+                                        incident_key: inc.incident_key,
+                                        mode: "cookies",
+                                        cookies: cookieVal.trim(),
+                                      });
+                                      setRepairCookies((p) => ({ ...p, [inc.incident_key]: "" }));
+                                      setActionNotice(res.result.message);
+                                      return res.office;
+                                    });
+                                  }}
+                                >
+                                  <label className="office-form-field">
+                                    <span>粘贴 {repair.platform_label} Cookie（Header 字符串或 JSON 数组）</span>
+                                    <textarea
+                                      className="input office-textarea"
+                                      rows={2}
+                                      placeholder="粘贴 Cookie 字符串（例如 UserToken=...）或浏览器导出的 JSON"
+                                      value={cookieVal}
+                                      onChange={(e) =>
+                                        setRepairCookies((p) => ({ ...p, [inc.incident_key]: e.target.value }))
+                                      }
+                                    />
+                                  </label>
+                                  <button
+                                    type="submit"
+                                    className="btn"
+                                    disabled={Boolean(busyTaskId) || !cookieVal.trim()}
+                                  >
+                                    写入 Cookie 并复检
+                                  </button>
+                                </form>
+                              ) : null}
+
+                              {repair.supports_imap ? (
+                                <form
+                                  className="office-repair-form"
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    if (!imapVal.account.trim() || !imapVal.secret.trim()) return;
+                                    void runOfficeAction(`repair-imap:${inc.incident_key}`, async () => {
+                                      const res = await api.repairOfficeHealth({
+                                        bot_id: selectedBot.bot_id,
+                                        incident_key: inc.incident_key,
+                                        mode: "imap",
+                                        account: imapVal.account.trim(),
+                                        secret: imapVal.secret.trim(),
+                                      });
+                                      setRepairImap((p) => ({
+                                        ...p,
+                                        [inc.incident_key]: { account: "", secret: "" },
+                                      }));
+                                      setActionNotice(res.result.message);
+                                      return res.office;
+                                    });
+                                  }}
+                                >
+                                  <label className="office-form-field">
+                                    <span>邮箱账号</span>
+                                    <input
+                                      type="email"
+                                      className="input"
+                                      placeholder="name@qq.com 或 name@163.com"
+                                      value={imapVal.account}
+                                      onChange={(e) =>
+                                        setRepairImap((p) => ({
+                                          ...p,
+                                          [inc.incident_key]: { ...imapVal, account: e.target.value },
+                                        }))
+                                      }
+                                    />
+                                  </label>
+                                  <label className="office-form-field">
+                                    <span>IMAP 应用授权码</span>
+                                    <input
+                                      type="password"
+                                      className="input"
+                                      placeholder="16 位应用授权码"
+                                      value={imapVal.secret}
+                                      onChange={(e) =>
+                                        setRepairImap((p) => ({
+                                          ...p,
+                                          [inc.incident_key]: { ...imapVal, secret: e.target.value },
+                                        }))
+                                      }
+                                    />
+                                  </label>
+                                  <button
+                                    type="submit"
+                                    className="btn btn-primary"
+                                    disabled={Boolean(busyTaskId) || !imapVal.account.trim() || !imapVal.secret.trim()}
+                                  >
+                                    验证并保存邮箱授权
+                                  </button>
+                                </form>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+              ) : null}
+
+              {actionNotice ? (
+                <div className="office-notice-banner" role="status">
+                  <span>{actionNotice}</span>
+                  <button
+                    type="button"
+                    className="btn btn-icon"
+                    aria-label="关闭提示"
+                    onClick={() => setActionNotice(null)}
+                  >
+                    ×
+                  </button>
+                </div>
+              ) : null}
+
+              {/* Pinned Pending Boss Decisions (Always visible regardless of tab) */}
               {selectedBot.pending_tasks.length > 0 ? (
                 <section className="office-pending-section" aria-label="待老板拍板处理">
                   <div className="office-pending-head">
@@ -1107,111 +1301,838 @@ export function OfficeWorkspace({ onSelectBot, onOpenApprovals, onError }: Offic
                 </section>
               ) : null}
 
-              <div className="office-stats-grid">
-                <div className="office-stat-box">
-                  <span className="office-stat-num">{selectedBot.today_stats.posts}</span>
-                  <span className="office-stat-label">今日发帖</span>
-                </div>
-                <div className="office-stat-box">
-                  <span className="office-stat-num">{selectedBot.today_stats.engagements}</span>
-                  <span className="office-stat-label">今日互动</span>
-                </div>
-                <div className="office-stat-box">
-                  <span className="office-stat-num">{selectedBot.today_stats.browses}</span>
-                  <span className="office-stat-label">今日调研</span>
-                </div>
-                <div className="office-stat-box">
-                  <span className="office-stat-num">{selectedBot.today_stats.rests}</span>
-                  <span className="office-stat-label">今日摸鱼</span>
-                </div>
+              {/* 4 Interactive Per-Person Tabs */}
+              <div className="office-person-tabs" role="tablist" aria-label="员工个人功能面板">
+                {(
+                  [
+                    ["dispatch", "直接交代活"],
+                    ["coop", "协作与作息"],
+                    ["persona", "人设与能力"],
+                    ["logs", `工作日志 (${selectedBot.recent_activities.length})`],
+                  ] as const
+                ).map(([tabKey, label]) => (
+                  <button
+                    key={tabKey}
+                    type="button"
+                    role="tab"
+                    aria-selected={personTab === tabKey}
+                    className={`office-person-tab${personTab === tabKey ? " active" : ""}`}
+                    onClick={() => setPersonTab(tabKey)}
+                  >
+                    {label}
+                  </button>
+                ))}
               </div>
 
-              {selectedBot.heartbeat ? (
-                <div className="office-schedule-box">
-                  <div className="office-schedule-row">
-                    <span>拟人作息</span>
-                    <span className="mono">
-                      {String(selectedBot.heartbeat.active_start_hour).padStart(2, "0")}:00–
-                      {String(selectedBot.heartbeat.active_end_hour).padStart(2, "0")}:00（约{" "}
-                      {selectedBot.heartbeat.interval_minutes} 分/轮）
-                    </span>
+              {personTab === "dispatch" ? (
+                <div role="tabpanel" className="office-tab-panel">
+                  <div className="office-detail-speech">
+                    <div className="row-inline" style={{ justifyContent: "space-between", marginBottom: 4 }}>
+                      <span style={{ fontWeight: 600, fontSize: "0.82rem" }}>
+                        当前动态：{selectedBot.activity_label}
+                      </span>
+                      {selectedBot.current_task?.wake_source && WAKE_SOURCE_LABEL[selectedBot.current_task.wake_source] ? (
+                        <span className="office-wake-pill">
+                          {WAKE_SOURCE_LABEL[selectedBot.current_task.wake_source]}
+                        </span>
+                      ) : null}
+                    </div>
+                    <div style={{ fontSize: "0.85rem" }}>{selectedBot.speech_bubble}</div>
                   </div>
-                  <div className="office-schedule-row">
-                    <span>下轮巡航</span>
-                    <span className="mono">
-                      {selectedBot.heartbeat.enabled
-                        ? `${formatCountdown(selectedBot.heartbeat.next_run_in_seconds)} (${formatClockTime(selectedBot.heartbeat.next_run_at)})`
-                        : "已暂停"}
-                    </span>
-                  </div>
-                  <div className="office-schedule-row">
-                    <span>累计自巡 / 工具</span>
-                    <span className="mono">
-                      {selectedBot.heartbeat.run_count} 次 · {selectedBot.custom_tools_count} 个自建工具
-                    </span>
+
+                  {isReadonlyEmployee(selectedBot) ? (
+                    <form
+                      className="office-quick-assign"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const reqText = quickTaskText.trim();
+                        if (!reqText || selectedBot.status !== "active") return;
+                        void runOfficeAction(
+                          `assign:${selectedBot.bot_id}`,
+                          async () => {
+                            await api.submitReadonly({ request: reqText, bot_id: selectedBot.bot_id }, true);
+                            setQuickTaskText("");
+                            return api.getOfficeLive();
+                          },
+                          `已直接派活给「${selectedBot.name}」，正在走向工位开工！`,
+                        );
+                      }}
+                    >
+                      <label className="office-form-field">
+                        <span>给 {selectedBot.name} 直接下达任务（派后即去工位开工）</span>
+                        <textarea
+                          className="input office-textarea"
+                          rows={2}
+                          disabled={selectedBot.status !== "active" || Boolean(busyTaskId)}
+                          placeholder={
+                            selectedBot.status === "active"
+                              ? `例如：帮我查一下 GitHub 今天最火的 Agent 项目，整理 3 条亮点…`
+                              : "当前员工已归档，请先点击上方「复活返岗」"
+                          }
+                          value={quickTaskText}
+                          onChange={(e) => setQuickTaskText(e.target.value)}
+                        />
+                      </label>
+                      <div className="office-quick-chips">
+                        {QUICK_PROMPT_PRESETS.map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            className="office-mini-chip"
+                            onClick={() => setQuickTaskText(preset)}
+                          >
+                            {preset.slice(0, 14)}…
+                          </button>
+                        ))}
+                      </div>
+                      <div className="row-inline" style={{ justifyContent: "space-between" }}>
+                        {selectedBot.heartbeat?.enabled && !selectedBot.is_working ? (
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={Boolean(busyTaskId)}
+                            onClick={() =>
+                              void runOfficeAction(`wake:${selectedBot.bot_id}`, () =>
+                                api.officeWakeBot(selectedBot.bot_id),
+                              )
+                            }
+                          >
+                            <RotateCw size={14} aria-hidden="true" />
+                            {busyTaskId === `wake:${selectedBot.bot_id}`
+                              ? "唤醒中..."
+                              : selectedBot.state === "error"
+                              ? "立即重试恢复"
+                              : "立即唤醒巡航"}
+                          </button>
+                        ) : <span />}
+                        <button
+                          type="submit"
+                          className="btn btn-primary"
+                          disabled={selectedBot.status !== "active" || !quickTaskText.trim() || Boolean(busyTaskId)}
+                        >
+                          <Send size={14} aria-hidden="true" />
+                          直接派活
+                        </button>
+                      </div>
+                    </form>
+                  ) : (
+                    <div className="office-zone-empty" style={{ textAlign: "left" }}>
+                      <strong>@{selectedBot.bot_id}</strong> 属于代码仓级研发角色，请从独立任务页指定本地仓库与测试命令。
+                      <div style={{ marginTop: 8 }}>
+                        <button type="button" className="btn btn-primary" onClick={() => onSelectBot(selectedBot.bot_id)}>
+                          前往发起代码 / 审查任务
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="office-stats-grid">
+                    <div className="office-stat-box">
+                      <span className="office-stat-num">{selectedBot.today_stats.posts}</span>
+                      <span className="office-stat-label">今日发帖</span>
+                    </div>
+                    <div className="office-stat-box">
+                      <span className="office-stat-num">{selectedBot.today_stats.engagements}</span>
+                      <span className="office-stat-label">今日互动</span>
+                    </div>
+                    <div className="office-stat-box">
+                      <span className="office-stat-num">{selectedBot.today_stats.browses}</span>
+                      <span className="office-stat-label">今日调研</span>
+                    </div>
+                    <div className="office-stat-box">
+                      <span className="office-stat-num">{selectedBot.today_stats.rests}</span>
+                      <span className="office-stat-label">今日摸鱼</span>
+                    </div>
                   </div>
                 </div>
               ) : null}
 
-              <div className="row-inline" style={{ marginTop: 4 }}>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={() => onSelectBot(selectedBot.bot_id)}
-                >
-                  <MessageSquare size={14} aria-hidden="true" />
-                  查看任务 / 发消息
-                </button>
-                {selectedBot.heartbeat?.enabled && !selectedBot.is_working ? (
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={Boolean(busyTaskId)}
-                    onClick={() =>
-                      void runOfficeAction(`wake:${selectedBot.bot_id}`, () =>
-                        api.officeWakeBot(selectedBot.bot_id),
-                      )
-                    }
+              {personTab === "coop" ? (
+                <div role="tabpanel" className="office-tab-panel">
+                  {selectedBot.heartbeat ? (
+                    <div className="office-schedule-box">
+                      <div className="office-schedule-row">
+                        <span>拟人作息</span>
+                        <span className="mono">
+                          {String(selectedBot.heartbeat.active_start_hour).padStart(2, "0")}:00–
+                          {String(selectedBot.heartbeat.active_end_hour).padStart(2, "0")}:00（约{" "}
+                          {selectedBot.heartbeat.interval_minutes} 分/轮）
+                        </span>
+                      </div>
+                      <div className="office-schedule-row">
+                        <span>下轮巡航</span>
+                        <span className="mono">
+                          {selectedBot.heartbeat.enabled
+                            ? `${formatCountdown(selectedBot.heartbeat.next_run_in_seconds)} (${formatClockTime(selectedBot.heartbeat.next_run_at)})`
+                            : "已暂停"}
+                        </span>
+                      </div>
+                      <div className="office-schedule-row">
+                        <span>累计自巡 / 工具</span>
+                        <span className="mono">
+                          {selectedBot.heartbeat.run_count} 次 · {selectedBot.custom_tools_count} 个自建工具
+                        </span>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="office-zone-empty" style={{ textAlign: "left" }}>
+                      当前未配置独立定时巡航（随事件探针或总管派单按需起身干活）。
+                    </div>
+                  )}
+
+                  {selectedBot.status === "active" && isReadonlyEmployee(selectedBot) ? (
+                    <form
+                      className="office-quick-assign"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const goal = delegationForm.goal.trim();
+                        if (!goal) return;
+                        const targetId = selectedBot.bot_id === "dafeiyu" ? delegationForm.to_bot_id : selectedBot.bot_id;
+                        const fromId = "dafeiyu";
+                        if (targetId === fromId) return;
+                        void runOfficeAction(
+                          `dlg:${targetId}`,
+                          async () => {
+                            const next = await api.dispatchOfficeDelegation({
+                              from_bot_id: fromId,
+                              to_bot_id: targetId,
+                              channel: delegationForm.channel.trim() || targetId,
+                              goal,
+                            });
+                            setDelegationForm((p) => ({ ...p, goal: "" }));
+                            return next;
+                          },
+                          `已发起总管星型任务单（派大星 → ${targetId}），完成后将自动汇总回执！`,
+                        );
+                      }}
+                    >
+                      <div className="row-inline" style={{ gap: 6 }}>
+                        <GitBranch size={14} aria-hidden="true" />
+                        <strong style={{ fontSize: "0.82rem" }}>
+                          {selectedBot.bot_id === "dafeiyu"
+                            ? "总管向下游专职员工派发任务单"
+                            : `让派大星总管派发任务单给「${selectedBot.name}」`}
+                        </strong>
+                      </div>
+                      <div className="office-probe-form-grid">
+                        {selectedBot.bot_id === "dafeiyu" ? (
+                          <label className="office-form-field">
+                            <span>接单专职员工</span>
+                            <select
+                              className="input"
+                              value={delegationForm.to_bot_id}
+                              onChange={(e) =>
+                                setDelegationForm((p) => ({
+                                  ...p,
+                                  to_bot_id: e.target.value,
+                                  channel: e.target.value.replace(/^auto-/, "").slice(0, 24),
+                                }))
+                              }
+                            >
+                              {activeSpecialists.map((b) => (
+                                <option key={b.bot_id} value={b.bot_id}>
+                                  {b.name} (@{b.bot_id})
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ) : null}
+                        <label className="office-form-field">
+                          <span>所属渠道标签</span>
+                          <input
+                            className="input"
+                            placeholder="如 github / xhs / csdn"
+                            value={delegationForm.channel}
+                            onChange={(e) => setDelegationForm((p) => ({ ...p, channel: e.target.value }))}
+                          />
+                        </label>
+                      </div>
+                      <label className="office-form-field">
+                        <span>任务单要求（完成后自动回传总管验收）</span>
+                        <textarea
+                          className="input office-textarea"
+                          rows={2}
+                          required
+                          placeholder="描述明确验收目标与输出格式…"
+                          value={delegationForm.goal}
+                          onChange={(e) => setDelegationForm((p) => ({ ...p, goal: e.target.value }))}
+                        />
+                      </label>
+                      <div className="row-inline" style={{ justifyContent: "flex-end" }}>
+                        <button type="submit" className="btn btn-primary" disabled={Boolean(busyTaskId) || !delegationForm.goal.trim()}>
+                          <GitBranch size={14} aria-hidden="true" />
+                          发送协作任务单
+                        </button>
+                      </div>
+                    </form>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {personTab === "persona" ? (
+                <div role="tabpanel" className="office-tab-panel">
+                  {loadingDetail && (!botDetail || botDetail.bot_id !== selectedBot.bot_id) ? (
+                    <div className="muted" style={{ fontSize: "0.82rem" }}>正在读取员工人设与授权工具…</div>
+                  ) : (
+                    <form
+                      className="office-persona-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!botDetail || botDetail.bot_id !== selectedBot.bot_id) return;
+                        void runOfficeAction(
+                          `persona:${selectedBot.bot_id}`,
+                          async () => {
+                            const updated = await api.proposeBotVersion(selectedBot.bot_id, {
+                              expected_version: botDetail.version,
+                              duty: personaDraft.duty.trim() || botDetail.duty,
+                              system_prompt: personaDraft.system_prompt.trim() || botDetail.system_prompt,
+                              model_tier: personaDraft.model_tier,
+                              promote_immediately: true,
+                              evidence: "Updated from Live Office",
+                            });
+                            setBotDetail(updated);
+                            onRefreshBots?.();
+                            return api.getOfficeLive();
+                          },
+                          `已为「${selectedBot.name}」保存并启用新版人设配置！`,
+                        );
+                      }}
+                    >
+                      <label className="office-form-field">
+                        <span>岗位职责</span>
+                        <input
+                          className="input"
+                          value={personaDraft.duty}
+                          maxLength={200}
+                          onChange={(e) => setPersonaDraft((p) => ({ ...p, duty: e.target.value }))}
+                        />
+                      </label>
+                      <label className="office-form-field">
+                        <span>默认模型档位</span>
+                        <select
+                          className="input"
+                          value={personaDraft.model_tier}
+                          onChange={(e) =>
+                            setPersonaDraft((p) => ({ ...p, model_tier: e.target.value as ModelTier }))
+                          }
+                        >
+                          <option value="fast">fast（日常高频响应）</option>
+                          <option value="workhorse">workhorse（主力执行）</option>
+                          <option value="reasoning">reasoning（深度推理）</option>
+                          <option value="vision">vision（视觉多模态）</option>
+                        </select>
+                      </label>
+                      <label className="office-form-field">
+                        <span>员工人设与工作指令 (System Prompt)</span>
+                        <textarea
+                          className="input office-textarea"
+                          rows={5}
+                          value={personaDraft.system_prompt}
+                          onChange={(e) => setPersonaDraft((p) => ({ ...p, system_prompt: e.target.value }))}
+                        />
+                      </label>
+                      {botDetail && botDetail.effective_tools.length > 0 ? (
+                        <div className="office-quick-chips">
+                          {botDetail.effective_tools.map((tool) => (
+                            <span key={tool} className="badge mono">
+                              {tool}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                      <div className="row-inline" style={{ justifyContent: "space-between" }}>
+                        <span className="muted mono" style={{ fontSize: "0.74rem" }}>
+                          {selectedBot.playbook ? `Playbook v${selectedBot.playbook.version}` : "暂无 Playbook"}
+                        </span>
+                        <button type="submit" className="btn btn-primary" disabled={Boolean(busyTaskId)}>
+                          <Sparkles size={14} aria-hidden="true" />
+                          保存新版本并生效
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  <form
+                    className="office-playbook-box"
+                    aria-label="运营手册编辑器"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const text = playbookDraft.trim();
+                      if (!text) return;
+                      void runOfficeAction(
+                        `playbook-save:${selectedBot.bot_id}`,
+                        async () => {
+                          const res = await api.updateOfficePlaybook(selectedBot.bot_id, {
+                            content: text,
+                            reason: playbookReason.trim() || "网页控制台更新运营手册与语气",
+                          });
+                          loadedPlaybookKeyRef.current = `${selectedBot.bot_id}:${res.current?.version ?? "none"}`;
+                          setPlaybookData(res);
+                          setPlaybookDraft(res.current?.content ?? text);
+                          setPlaybookReason("");
+                          return res.office ?? api.getOfficeLive();
+                        },
+                        `已更新「${selectedBot.name}」Playbook v${(playbookData?.current?.version ?? 0) + 1} 并立即生效！`,
+                      );
+                    }}
                   >
-                    <RotateCw size={14} aria-hidden="true" />
-                    {busyTaskId === `wake:${selectedBot.bot_id}`
-                      ? "唤醒中..."
-                      : selectedBot.state === "error"
-                      ? "立即重试恢复"
-                      : "立即唤醒巡航"}
-                  </button>
-                ) : null}
-                {selectedBot.pending_tasks.some((t) => t.source_channel === "web") ? (
+                    <div className="row-inline" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                      <div className="row-inline" style={{ gap: 6 }}>
+                        <BookOpen size={14} aria-hidden="true" />
+                        <strong style={{ fontSize: "0.82rem" }}>运营手册与发帖/事件规则 (Playbook)</strong>
+                      </div>
+                      <span className="badge mono" style={{ fontSize: "0.71rem" }}>
+                        {playbookData?.current
+                          ? `v${playbookData.current.version} · ${playbookData.current.source}`
+                          : selectedBot.playbook
+                          ? `v${selectedBot.playbook.version}`
+                          : "尚未创建"}
+                      </span>
+                    </div>
+                    <div className="muted" style={{ fontSize: "0.74rem", lineHeight: 1.45 }}>
+                      直接决定公开发帖语气/语言、自主换赛道打法，以及收到新邮件/事件时怎么总结或过滤。改完即生效，无需改代码。
+                    </div>
+                    <div className="office-quick-chips">
+                      {PLAYBOOK_TONE_PRESETS.map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          className="office-chip"
+                          onClick={() =>
+                            setPlaybookDraft((prev) =>
+                              prev.trim() ? `${prev.trimEnd()}\n\n${preset.snippet}` : preset.snippet,
+                            )
+                          }
+                        >
+                          + {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                    {loadingPlaybook && !playbookData ? (
+                      <div className="muted" style={{ fontSize: "0.78rem" }}>正在读取当前运营手册…</div>
+                    ) : null}
+                    <label className="office-form-field">
+                      <span>运营手册与发帖语气 (Playbook)</span>
+                      <textarea
+                        className="input office-textarea mono"
+                        rows={7}
+                        placeholder="写明发帖语气/语言风格、平台打法，或收到邮件/事件时的摘要与过滤规则…"
+                        value={playbookDraft}
+                        onChange={(e) => setPlaybookDraft(e.target.value)}
+                      />
+                    </label>
+                    <label className="office-form-field">
+                      <span>本次修改说明（可选）</span>
+                      <input
+                        className="input"
+                        placeholder="例如：改为中文犀利吐槽语气 / 开启广告邮件过滤"
+                        maxLength={300}
+                        value={playbookReason}
+                        onChange={(e) => setPlaybookReason(e.target.value)}
+                      />
+                    </label>
+                    <div className="row-inline" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={Boolean(busyTaskId) || (playbookData?.versions?.length ?? 0) < 2}
+                        onClick={() =>
+                          void runOfficeAction(
+                            `playbook-rollback:${selectedBot.bot_id}`,
+                            async () => {
+                              const res = await api.rollbackOfficePlaybook(selectedBot.bot_id);
+                              loadedPlaybookKeyRef.current = `${selectedBot.bot_id}:${res.current?.version ?? "none"}`;
+                              setPlaybookData(res);
+                              setPlaybookDraft(res.current?.content ?? "");
+                              setPlaybookReason("");
+                              return res.office ?? api.getOfficeLive();
+                            },
+                            `已将「${selectedBot.name}」Playbook 回滚至上一版并生效。`,
+                          )
+                        }
+                      >
+                        <RotateCcw size={13} aria-hidden="true" />
+                        回滚上一版
+                      </button>
+                      <button
+                        type="submit"
+                        className="btn btn-primary"
+                        disabled={Boolean(busyTaskId) || !playbookDraft.trim()}
+                      >
+                        <Sparkles size={14} aria-hidden="true" />
+                        保存运营手册并生效
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              ) : null}
+
+              {personTab === "logs" ? (
+                <div role="tabpanel" className="office-tab-panel">
+                  {selectedBot.recent_activities.length > 0 ? (
+                    <ul className="office-timeline-list">
+                      {selectedBot.recent_activities.map((act) => (
+                        <li key={act.id} className="office-timeline-item">
+                          <div className="office-timeline-meta">
+                            <span className="office-action-tag">
+                              {ACTION_TYPE_LABEL[act.action_type] ?? act.action_type}
+                            </span>
+                            <span className={`mono office-act-status status-${act.status}`}>
+                              {act.status}
+                            </span>
+                            <span className="mono muted">{formatClockTime(act.created_at)}</span>
+                          </div>
+                          <div className="office-timeline-text">{act.summary}</div>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="office-zone-empty">这位员工今天还没留下活动日志。</div>
+                  )}
+                </div>
+              ) : null}
+
+              {selectedBot.pending_tasks.some((t) => t.source_channel === "web") ? (
+                <div className="row-inline" style={{ marginTop: 4 }}>
                   <button type="button" className="btn" onClick={onOpenApprovals}>
                     <Wrench size={14} aria-hidden="true" />
                     在审批队列打开
                   </button>
-                ) : null}
-              </div>
-
-              {selectedBot.recent_activities.length > 0 ? (
-                <div className="office-subfeed">
-                  <h3 className="office-subheading">Ta 的近期动作记录</h3>
-                  <ul className="office-timeline-list">
-                    {selectedBot.recent_activities.slice(0, 5).map((act) => (
-                      <li key={act.id} className="office-timeline-item">
-                        <div className="office-timeline-meta">
-                          <span className="office-action-tag">
-                            {ACTION_TYPE_LABEL[act.action_type] ?? act.action_type}
-                          </span>
-                          <span className={`mono office-act-status status-${act.status}`}>
-                            {act.status}
-                          </span>
-                          <span className="mono muted">{formatClockTime(act.created_at)}</span>
-                        </div>
-                        <div className="office-timeline-text">{act.summary}</div>
-                      </li>
-                    ))}
-                  </ul>
                 </div>
               ) : null}
             </section>
           ) : null}
+        </aside>
+
+        {/* Col 3: Telemetry & All-Channel Event Stream */}
+        <div className="office-ops-column" aria-label="全渠道与实况监控">
+          <section className="office-zone office-zone--channels" aria-label="全渠道探针与派单协同">
+            <header className="office-zone-head">
+              <div className="office-zone-title">
+                <Radio size={16} aria-hidden="true" />
+                <h2>全渠道探针与派单协同</h2>
+                <span className="badge">{(snapshot?.probes ?? []).length}</span>
+              </div>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => setShowAddProbe((v) => !v)}
+              >
+                <Plus size={14} aria-hidden="true" />
+                {showAddProbe ? "收起表单" : "接入新渠道探针"}
+              </button>
+            </header>
+
+            {showAddProbe ? (
+              <form
+                className="office-probe-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const cleanId = probeForm.probe_id.trim();
+                  if (!cleanId || !probeForm.name.trim() || !probeForm.channel.trim()) return;
+                  const cfg: Record<string, unknown> = {};
+                  if (probeForm.kind === "http_feed") {
+                    cfg.url = probeForm.url.trim();
+                    if (probeForm.items_path.trim()) cfg.items_path = probeForm.items_path.trim();
+                    if (probeForm.keywords.trim()) {
+                      cfg.keywords = probeForm.keywords
+                        .split(",")
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                    }
+                    cfg.seed_on_first_run = true;
+                  } else if (probeForm.kind === "script") {
+                    cfg.project = probeForm.project.trim();
+                    cfg.command = probeForm.command.trim().split(/\s+/).filter(Boolean);
+                    cfg.seed_on_first_run = true;
+                  }
+                  void runOfficeAction(`upsert-probe:${cleanId}`, async () => {
+                    const next = await api.upsertOfficeProbe({
+                      probe_id: cleanId,
+                      name: probeForm.name.trim(),
+                      channel: probeForm.channel.trim(),
+                      kind: probeForm.kind,
+                      target_bot_id: probeForm.target_bot_id,
+                      coordinator_bot_id: "dafeiyu",
+                      interval_seconds: probeForm.interval_seconds,
+                      max_wakes_per_hour: probeForm.max_wakes_per_hour,
+                      config: cfg,
+                    });
+                    setShowAddProbe(false);
+                    setProbeForm((prev) => ({
+                      ...prev,
+                      probe_id: "",
+                      name: "",
+                      channel: "",
+                      url: "",
+                      items_path: "",
+                      keywords: "",
+                      project: "",
+                      command: "",
+                    }));
+                    return next;
+                  });
+                }}
+              >
+                <div className="office-probe-form-grid">
+                  <label className="office-form-field">
+                    <span>探针 ID</span>
+                    <input
+                      className="input"
+                      required
+                      placeholder="如 probe-github-ai"
+                      value={probeForm.probe_id}
+                      onChange={(e) => setProbeForm((p) => ({ ...p, probe_id: e.target.value }))}
+                    />
+                  </label>
+                  <label className="office-form-field">
+                    <span>名称</span>
+                    <input
+                      className="input"
+                      required
+                      placeholder="如 GitHub 赏金巡检"
+                      value={probeForm.name}
+                      onChange={(e) => setProbeForm((p) => ({ ...p, name: e.target.value }))}
+                    />
+                  </label>
+                  <label className="office-form-field">
+                    <span>渠道标签</span>
+                    <input
+                      className="input"
+                      required
+                      placeholder="如 github / x / rss"
+                      value={probeForm.channel}
+                      onChange={(e) => setProbeForm((p) => ({ ...p, channel: e.target.value }))}
+                    />
+                  </label>
+                  <label className="office-form-field">
+                    <span>探针类型</span>
+                    <select
+                      className="input"
+                      value={probeForm.kind}
+                      onChange={(e) =>
+                        setProbeForm((p) => ({
+                          ...p,
+                          kind: e.target.value as "http_feed" | "webhook" | "script",
+                        }))
+                      }
+                    >
+                      <option value="http_feed">HTTP / RSS / JSON API</option>
+                      <option value="webhook">Webhook 推送</option>
+                      <option value="script">沙箱脚本探针</option>
+                    </select>
+                  </label>
+                  <label className="office-form-field">
+                    <span>唤醒接收 Bot</span>
+                    <select
+                      className="input"
+                      value={probeForm.target_bot_id}
+                      onChange={(e) => setProbeForm((p) => ({ ...p, target_bot_id: e.target.value }))}
+                    >
+                      {(snapshot?.bots ?? [])
+                        .filter((b) => b.status === "active" && isReadonlyEmployee(b))
+                        .map((b) => (
+                          <option key={b.bot_id} value={b.bot_id}>
+                            {b.name} (@{b.bot_id})
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                  <label className="office-form-field">
+                    <span>间隔(秒) / 每小时上限</span>
+                    <div className="row-inline">
+                      <input
+                        type="number"
+                        className="input"
+                        min={30}
+                        max={86400}
+                        value={probeForm.interval_seconds}
+                        onChange={(e) =>
+                          setProbeForm((p) => ({ ...p, interval_seconds: Number(e.target.value) || 300 }))
+                        }
+                      />
+                      <input
+                        type="number"
+                        className="input"
+                        min={1}
+                        max={60}
+                        value={probeForm.max_wakes_per_hour}
+                        onChange={(e) =>
+                          setProbeForm((p) => ({ ...p, max_wakes_per_hour: Number(e.target.value) || 4 }))
+                        }
+                      />
+                    </div>
+                  </label>
+                </div>
+                {probeForm.kind === "http_feed" ? (
+                  <div className="office-probe-form-grid">
+                    <label className="office-form-field" style={{ gridColumn: "span 2" }}>
+                      <span>源 URL (RSS / Atom / JSON API)</span>
+                      <input
+                        className="input"
+                        required
+                        placeholder="https://hn.algolia.com/api/v1/search_by_date?tags=story"
+                        value={probeForm.url}
+                        onChange={(e) => setProbeForm((p) => ({ ...p, url: e.target.value }))}
+                      />
+                    </label>
+                    <label className="office-form-field">
+                      <span>JSON 列表路径 (可选)</span>
+                      <input
+                        className="input"
+                        placeholder="hits 或 items"
+                        value={probeForm.items_path}
+                        onChange={(e) => setProbeForm((p) => ({ ...p, items_path: e.target.value }))}
+                      />
+                    </label>
+                    <label className="office-form-field">
+                      <span>关键词过滤 (逗号分隔, 可选)</span>
+                      <input
+                        className="input"
+                        placeholder="agent, llm, bounty"
+                        value={probeForm.keywords}
+                        onChange={(e) => setProbeForm((p) => ({ ...p, keywords: e.target.value }))}
+                      />
+                    </label>
+                  </div>
+                ) : null}
+                {probeForm.kind === "script" ? (
+                  <div className="office-probe-form-grid">
+                    <label className="office-form-field">
+                      <span>沙箱项目名</span>
+                      <input
+                        className="input"
+                        required
+                        placeholder="如 x-test-poster"
+                        value={probeForm.project}
+                        onChange={(e) => setProbeForm((p) => ({ ...p, project: e.target.value }))}
+                      />
+                    </label>
+                    <label className="office-form-field" style={{ gridColumn: "span 2" }}>
+                      <span>探针命令</span>
+                      <input
+                        className="input"
+                        required
+                        placeholder="node x_poster.cjs check-mentions --json"
+                        value={probeForm.command}
+                        onChange={(e) => setProbeForm((p) => ({ ...p, command: e.target.value }))}
+                      />
+                    </label>
+                  </div>
+                ) : null}
+                <div className="row-inline" style={{ justifyContent: "flex-end", marginTop: 8 }}>
+                  <button type="submit" className="btn btn-primary" disabled={Boolean(busyTaskId)}>
+                    保存并启用探针
+                  </button>
+                </div>
+              </form>
+            ) : null}
+
+            <div className="office-channel-columns">
+              <div className="office-channel-block">
+                <h3 className="office-subheading">0-token 渠道监听器</h3>
+                {(snapshot?.probes ?? []).length > 0 ? (
+                  <ul className="office-probe-list">
+                    {(snapshot?.probes ?? []).map((probe) => (
+                      <li key={probe.probe_id} className="office-probe-item">
+                        <div className="office-probe-top">
+                          <div className="row-inline">
+                            <strong>{probe.name}</strong>
+                            <span className="office-action-tag">{probe.channel}</span>
+                            <span className="badge mono">{PROBE_KIND_LABEL[probe.kind] ?? probe.kind}</span>
+                          </div>
+                          <span className="mono muted" style={{ fontSize: "0.75rem" }}>
+                            → {probe.target_bot_name} · {probe.wakes_1h}/{probe.max_wakes_per_hour}/h
+                          </span>
+                        </div>
+                        <div className="office-probe-summary">
+                          {probe.last_status ? (
+                            <span className={`mono office-act-status status-${probe.last_status}`}>
+                              [{probe.last_status}]{" "}
+                            </span>
+                          ) : null}
+                          {probe.last_summary || "等待首次探测或外部推送"}
+                        </div>
+                        <div className="office-probe-actions">
+                          {probe.kind !== "webhook" ? (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={Boolean(busyTaskId)}
+                              onClick={() =>
+                                void runOfficeAction(`probe-run:${probe.probe_id}`, () =>
+                                  api.runOfficeProbe(probe.probe_id),
+                                )
+                              }
+                            >
+                              立即探测
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={Boolean(busyTaskId)}
+                            onClick={() =>
+                              void runOfficeAction(`probe-toggle:${probe.probe_id}`, () =>
+                                api.toggleOfficeProbe(probe.probe_id, !probe.enabled),
+                              )
+                            }
+                          >
+                            {probe.enabled ? "暂停" : "启用"}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-danger-subtle"
+                            aria-label={`删除探针 ${probe.name}`}
+                            disabled={Boolean(busyTaskId)}
+                            onClick={() =>
+                              void runOfficeAction(`probe-del:${probe.probe_id}`, () =>
+                                api.deleteOfficeProbe(probe.probe_id),
+                              )
+                            }
+                          >
+                            <Trash2 size={13} aria-hidden="true" />
+                          </button>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="office-zone-empty">暂未接入外部探针，点右上角可随时挂载 RSS / API / Webhook。</div>
+                )}
+              </div>
+
+              <div className="office-channel-block">
+                <h3 className="office-subheading">
+                  <GitBranch size={13} aria-hidden="true" style={{ marginRight: 4, verticalAlign: "-2px" }} />
+                  总管 ↔ 专职任务单流转
+                </h3>
+                {(snapshot?.delegations ?? []).length > 0 ? (
+                  <ul className="office-probe-list">
+                    {(snapshot?.delegations ?? []).slice(0, 5).map((dlg) => (
+                      <li key={dlg.delegation_id} className="office-probe-item">
+                        <div className="office-probe-top">
+                          <span className="office-delegation-route">
+                            {dlg.from_bot_name} → {dlg.to_bot_name}
+                          </span>
+                          <span className="office-action-tag">{dlg.channel}</span>
+                          <span className={`mono office-act-status status-${dlg.status}`}>
+                            {DELEGATION_STATUS_LABEL[dlg.status] ?? dlg.status}
+                          </span>
+                        </div>
+                        <div className="office-probe-summary">{dlg.goal}</div>
+                        {dlg.result_summary ? (
+                          <div className="office-delegation-receipt">回执：{dlg.result_summary}</div>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <div className="office-zone-empty">暂无跨 Bot 派单记录；总管拆解任务单后会在这里实时显示回执进度。</div>
+                )}
+              </div>
+            </div>
+          </section>
 
           <section className="office-feed-card" aria-label="全员实况动态播报">
             <h2 className="office-subheading" style={{ marginTop: 0 }}>
@@ -1219,7 +2140,7 @@ export function OfficeWorkspace({ onSelectBot, onOpenApprovals, onError }: Offic
             </h2>
             {snapshot && snapshot.recent_feed.length > 0 ? (
               <ul className="office-timeline-list">
-                {snapshot.recent_feed.slice(0, 12).map((item) => (
+                {snapshot.recent_feed.slice(0, 10).map((item) => (
                   <li key={item.id} className="office-timeline-item">
                     <div className="office-timeline-meta">
                       <button
@@ -1244,7 +2165,7 @@ export function OfficeWorkspace({ onSelectBot, onOpenApprovals, onError }: Offic
               </div>
             )}
           </section>
-        </aside>
+        </div>
       </div>
     </div>
   );

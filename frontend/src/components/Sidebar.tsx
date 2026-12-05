@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Archive, ArchiveRestore, Blocks, Brain, Building2, Inbox, Layers, Plug, Plus, Settings, Star, Users } from "lucide-react";
+import { Archive, ArchiveRestore, Blocks, Brain, Building2, FileUp, Inbox, Layers, Plug, Plus, Settings, Star, Users } from "lucide-react";
 import type { BotSummary, HealthInfo } from "../api/types";
 import type { CenterView, LiveConnectionState } from "../state/useConsoleState";
 import { BotAvatar, type AvatarStateTone } from "./BotAvatar";
@@ -11,6 +11,7 @@ interface SidebarProps {
   approvalCount: number;
   liveState: LiveConnectionState;
   mobileOpen: boolean;
+  compactRail?: boolean;
   onCloseMobile: () => void;
   onSelectView: (view: CenterView) => void;
   onSelectBot: (botId: string) => void;
@@ -41,6 +42,7 @@ export function Sidebar({
   approvalCount,
   liveState,
   mobileOpen,
+  compactRail = false,
   onCloseMobile,
   onSelectView,
   onSelectBot,
@@ -56,6 +58,124 @@ export function Sidebar({
     .filter((b) => b.status === "active")
     .sort((a, b) => Number(b.ui_profile.primary) - Number(a.ui_profile.primary) || a.bot_id.localeCompare(b.bot_id));
   const archivedBots = bots.filter((b) => b.status !== "active");
+
+  if (compactRail && !mobileOpen) {
+    return (
+      <aside className="sidebar-rail sidebar-rail--compact" aria-label="工作区快捷导航">
+        <div className="compact-rail-top">
+          <div className="compact-brand" title="DeepHeart 办公室控制台">
+            DH
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary compact-rail-btn"
+            title="新建 Bot (Ctrl+N)"
+            aria-label="新建 Bot"
+            onClick={onOpenCreateBot}
+          >
+            <Plus size={17} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="btn compact-rail-btn"
+            title="导入配方 JSON"
+            aria-label="导入配方"
+            onClick={onOpenImportRecipe}
+          >
+            <FileUp size={16} aria-hidden="true" />
+          </button>
+        </div>
+
+        <nav className="compact-rail-nav scroller" aria-label="主视图切换">
+          <button
+            type="button"
+            className={`compact-rail-pill${centerView.kind === "office" ? " active" : ""}`}
+            aria-current={centerView.kind === "office" ? "page" : undefined}
+            aria-label="办公室实况"
+            title="办公室实况"
+            onClick={() => onSelectView({ kind: "office" })}
+          >
+            <Building2 size={18} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className={`compact-rail-pill${centerView.kind === "all" ? " active" : ""}`}
+            aria-label="全部任务流"
+            title="全部任务流"
+            onClick={() => onSelectView({ kind: "all" })}
+          >
+            <Layers size={18} aria-hidden="true" />
+          </button>
+          <a
+            className="compact-rail-pill"
+            href="/community"
+            target="_blank"
+            rel="noreferrer"
+            aria-label="Bot 社区"
+            title="Bot 社区"
+          >
+            <Users size={18} aria-hidden="true" />
+          </a>
+          <button
+            type="button"
+            className={`compact-rail-pill${centerView.kind === "approvals" ? " active" : ""}`}
+            aria-label={`待审批 / 接管${approvalCount > 0 ? ` (${approvalCount})` : ""}`}
+            title="待审批 / 接管"
+            onClick={() => onSelectView({ kind: "approvals" })}
+          >
+            <Inbox size={18} aria-hidden="true" />
+            {approvalCount > 0 ? <span className="compact-badge-dot" aria-hidden="true" /> : null}
+          </button>
+          <button
+            type="button"
+            className={`compact-rail-pill${centerView.kind === "memory" ? " active" : ""}`}
+            aria-label="统一记忆中枢"
+            title="统一记忆中枢"
+            onClick={() => onSelectView({ kind: "memory" })}
+          >
+            <Brain size={18} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className={`compact-rail-pill${centerView.kind === "capabilities" ? " active" : ""}`}
+            aria-label="技能与 MCP"
+            title="技能与 MCP"
+            onClick={() => onSelectView({ kind: "capabilities" })}
+          >
+            <Blocks size={18} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className={`compact-rail-pill${centerView.kind === "acp" ? " active" : ""}`}
+            aria-label="ACP 账号与绑定"
+            title="ACP 账号与绑定"
+            onClick={() => onSelectView({ kind: "acp" })}
+          >
+            <Plug size={18} aria-hidden="true" />
+          </button>
+        </nav>
+
+        <div className="compact-rail-footer">
+          <span
+            className={`live-dot ${
+              liveState === "live" ? "ok" : liveState === "reconnecting" ? "err" : "warn"
+            }`}
+            title={liveState === "live" ? "SSE 实时连接" : "连接状态变化中"}
+            aria-label={liveState === "live" ? "SSE 实时连接" : "重连中"}
+          />
+          <button
+            type="button"
+            className="compact-rail-pill"
+            aria-label="控制面设置与外观"
+            title="控制面设置与外观 (Ctrl+,)"
+            onClick={onOpenSettings}
+          >
+            <Settings size={18} aria-hidden="true" />
+          </button>
+        </div>
+      </aside>
+    );
+  }
 
   const renderBotRow = (bot: BotSummary) => {
     const selected = centerView.kind === "bot" && centerView.botId === bot.bot_id;

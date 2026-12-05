@@ -121,6 +121,8 @@ export interface BotSummary {
   version: number;
   model_tier: ModelTier | null;
   routing_tier: ModelTier;
+  is_builtin?: boolean;
+  can_delete?: boolean;
   usage: BotUsage;
   ui_profile: UiProfile;
   active_tasks_count: number;
@@ -133,6 +135,13 @@ export interface BotDetail extends BotSummary {
   performance: PerformanceSample[];
   optimization_trials: OptimizationTrial[];
   skills: SkillBinding[];
+}
+
+export interface DeleteBotResponse {
+  deleted: boolean;
+  bot_id: string;
+  name: string;
+  cleaned: Record<string, number>;
 }
 
 export interface CommunitySource {
@@ -577,6 +586,18 @@ export interface OfficePlaybookInfo {
   created_at: number;
 }
 
+export interface OfficePlaybookVersion extends OfficePlaybookInfo {
+  bot_id: string;
+  content: string;
+}
+
+export interface OfficePlaybookResponse {
+  bot_id: string;
+  current: OfficePlaybookVersion | null;
+  versions: OfficePlaybookVersion[];
+  office?: OfficeLiveSnapshot;
+}
+
 export interface OfficeTodayStats {
   day: string;
   posts: number;
@@ -603,6 +624,44 @@ export interface OfficeFeedItem extends OfficeActivityItem {
   bot_name: string;
 }
 
+export interface OfficeHealthRepairSpec {
+  kind: "browser_login" | "github_auth" | "imap_auth" | "restart_hint" | "retry_probe";
+  platform: string | null;
+  platform_label: string;
+  login_url: string | null;
+  session_name: string | null;
+  supports_window: boolean;
+  supports_cookies: boolean;
+  supports_token: boolean;
+  supports_imap: boolean;
+  cookie_hint: string;
+  command_hint: string | null;
+}
+
+export interface OfficeHealthIncident {
+  incident_key: string;
+  source_kind: string;
+  source_id: string;
+  severity: string;
+  status: "healing" | "needs_boss" | "resolved";
+  error_code: string;
+  summary: string;
+  recovery_hint: string;
+  consecutive_failures: number;
+  heal_attempts: number;
+  max_heal_attempts: number;
+  notified_count: number;
+  last_notified_at: number | null;
+  last_seen_at: number;
+  repair?: OfficeHealthRepairSpec | null;
+}
+
+export interface OfficeBotHealth {
+  status: "healthy" | "healing" | "sick";
+  headline: string;
+  incidents: OfficeHealthIncident[];
+}
+
 export interface OfficeBotSnapshot {
   bot_id: string;
   name: string;
@@ -610,6 +669,8 @@ export interface OfficeBotSnapshot {
   status: "active" | "archived";
   version: number;
   routing_tier: ModelTier;
+  is_builtin?: boolean;
+  can_delete?: boolean;
   ui_profile: UiProfile;
   active_tasks_count: number;
   state: OfficeBotState;
@@ -624,6 +685,7 @@ export interface OfficeBotSnapshot {
   today_stats: OfficeTodayStats;
   custom_tools_count: number;
   recent_activities: OfficeActivityItem[];
+  health?: OfficeBotHealth;
 }
 
 export interface OfficeLiveSummary {
@@ -637,6 +699,8 @@ export interface OfficeLiveSummary {
   sleeping: number;
   error: number;
   archived: number;
+  sick?: number;
+  healing?: number;
   online_workers: number;
   probes_total?: number;
   probes_enabled?: number;

@@ -68,6 +68,19 @@ def delivery_report(root, bot, binding, *, card=None):
     return result
 
 
+def _bot_accepts_mail_events(root, bot_id: str) -> bool:
+    relay_db = root / "relay.sqlite"
+    if not relay_db.is_file():
+        return False
+    from deepheart.bots.registry import BotRegistry
+
+    try:
+        card = BotRegistry(relay_db).get(bot_id)
+    except KeyError:
+        return False
+    return card.status == "active" and card.is_readonly_role
+
+
 def scan(root, queue):
     if not (root / "notifications.sqlite").exists():
         return
@@ -79,7 +92,44 @@ def scan(root, queue):
         except (mail.ConnectionUnavailable, ValueError, OSError):
             store.read_failed(sub, time.time())
             return
-        store.commit_page(sub, validity, uids)
+        new_uids = [u for u in sorted(set(uids)) if u > sub["last_uid"]]
+        if new_uids and validity == sub["validity"] and _bot_accepts_mail_events(root, sub["bot"]):
+            target_bindings = store.eligible_targets(sub["id"], validity, new_uids)
+            previews = mail.fetch_previews(root, sub, new_uids, limit=5, text_limit=600) if target_bindings else []
+            if target_bindings and previews:
+                from deepheart.entrypoints.triggers import submit_bot_event
+
+                lines = [
+                    f"- [{item.get('date') or '未知时间'}] 发件人：{item.get('from')} | 主题：{item.get('subject')}\n"
+                    f"  摘要：{(item.get('excerpt') or '（正文为空）')[:260]}"
+                    for item in previews
+                ]
+                if len(new_uids) > len(previews):
+                    lines.append(f"（本次共 {len(new_uids)} 封新邮件，以上展示最新 {len(previews)} 封）")
+                try:
+                    submit_bot_event(
+                        root,
+                        f"mail-sub:{sub['id']}",
+                        f"uid-{min(new_uids)}-{max(new_uids)}",
+                        bot_id=sub["bot"],
+                        channel="mail",
+                        event_kind="mail_arrival",
+                        title=f"收到 {len(new_uids)} 封新邮件（{sub['provider']}）",
+                        summary="\n".join(lines),
+                        data={
+                            "provider": sub["provider"],
+                            "subscription_id": sub["id"],
+                            "uids": new_uids,
+                            "notify_bindings": target_bindings,
+                            "messages": previews,
+                        },
+                        overlap="queue_one",
+                    )
+                    store.commit_page(sub, validity, uids, create_notices=False)
+                    return
+                except Exception:
+                    pass
+        store.commit_page(sub, validity, uids, create_notices=True)
 
     # IMAP calls can wait on an offline provider. Independent subscriptions can advance concurrently.
     with ThreadPoolExecutor(max_workers=4) as pool:
