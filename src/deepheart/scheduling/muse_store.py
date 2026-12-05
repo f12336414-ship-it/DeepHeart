@@ -415,6 +415,37 @@ class MuseStore:
                 (ts, status, summary[:2000], heartbeat_id),
             )
 
+    def mark_heartbeat_healed(
+        self,
+        heartbeat_id: str,
+        *,
+        summary: str,
+        now: float | None = None,
+        reschedule_soon_seconds: int | None = None,
+    ) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._db.write() as conn:
+            conn.execute(
+                """
+                UPDATE bot_heartbeats
+                SET last_run_at = ?,
+                    last_status = 'ok',
+                    last_summary = ?
+                WHERE id = ?
+                """,
+                (ts, summary[:2000], heartbeat_id),
+            )
+            if reschedule_soon_seconds is not None and reschedule_soon_seconds >= 0:
+                soon = ts + float(reschedule_soon_seconds)
+                conn.execute(
+                    """
+                    UPDATE bot_heartbeats
+                    SET next_run_at = CASE WHEN next_run_at > ? THEN ? ELSE next_run_at END
+                    WHERE id = ? AND enabled = 1
+                    """,
+                    (soon, soon, heartbeat_id),
+                )
+
     def reschedule_next_run(self, heartbeat_id: str, next_run_at: float) -> None:
         with self._db.write() as conn:
             conn.execute(

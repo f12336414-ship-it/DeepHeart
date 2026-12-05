@@ -381,3 +381,86 @@ def test_repair_center_cookies_token_and_imap_flows(tmp_path, monkeypatch):
     assert mail_res["result"]["started"] is True
     mail_after = next(b for b in mail_res["office"]["bots"] if b["bot_id"] == "20261122email")
     assert mail_after["health"]["status"] == "healthy"
+
+
+def test_hb_script_error_dispatches_script_self_heal_and_does_not_prematurely_resolve(tmp_path):
+    _seed_bots(tmp_path, ("dafeiyu",))
+    _seed_qq_boss_binding(tmp_path, bot_id="dafeiyu")
+    _write_cookie_db(
+        tmp_path / "muse-browser-profiles" / "x-com",
+        [
+            (".x.com", "auth_token", (1_700_020_000.0 + 11_644_473_600.0) * 1_000_000.0),
+            (".x.com", "ct0", (1_700_020_000.0 + 11_644_473_600.0) * 1_000_000.0),
+        ],
+    )
+    ms = MuseStore(tmp_path)
+    hb = ms.upsert_heartbeat(
+        "dafeiyu",
+        prompt="在 X 上寻找高热 AI 帖子互动",
+        interval_minutes=60,
+        mode="autonomous",
+        now=1_700_000_000.0,
+    )
+    fail_ts = 1_700_000_100.0
+    ms.log_activity(
+        "dafeiyu",
+        heartbeat_id=hb["id"],
+        action_type="engage",
+        goal="Search X for fresh posts",
+        status="script_error",
+        summary="x_poster.cjs 目前不支持 search 模式",
+        metrics={"script_error": '{"mode":"search","ok":false,"errors":["Unsupported mode: search"]}'},
+        now=fail_ts,
+    )
+    ms.record_run(hb["id"], status="script_error", summary="x_poster.cjs 目前不支持 search 模式", now=fail_ts)
+
+    # First sweep triggers air-gapped script_self_heal and logs health_heal with status='healing' (not 'ok')
+    r1 = bot_health.sweep_bot_health(tmp_path, now=1_700_000_120.0)
+    assert r1["healed"] == 1
+    assert r1["resolved"] == 0
+    assert r1["escalated"] == 0
+
+    queue = queue_for(tmp_path)
+    queued = queue.list_tasks(status="queued")
+    heal_task = next(t for t in queued if t.payload.get("kind") == "bot_event")
+    assert heal_task.payload["event_kind"] == "script_self_heal"
+    assert heal_task.payload["data"]["heartbeat_id"] == hb["id"]
+    assert "Unsupported mode: search" in heal_task.payload["data"]["script_error"]
+
+    # Simulate heal_task finishing WITHOUT a promoted repair (e.g. rolled back, so no ok activity logged)
+    heal_lease = queue.claim("w-heal", pool="light")
+    assert heal_lease is not None and heal_lease.task.task_id == heal_task.task_id
+    queue.finish(heal_lease, {"summary": "evolve_tool rolled back"}, steer_version=0)
+
+    # Second sweep BEFORE actual repair succeeds must NOT falsely resolve the incident
+    r2 = bot_health.sweep_bot_health(tmp_path, now=1_700_000_160.0)
+    assert r2["resolved"] == 0
+    assert r2["escalated"] == 1
+    inc = ms.get_health_incident("hb:dafeiyu")
+    assert inc is not None and inc["status"] == "needs_boss"
+
+    # Office still shows error state before repair completes
+    svc = WebControlService(tmp_path, stores=SQLiteRuntimeStores(tmp_path))
+    live_before = svc.office_live(now=1_700_000_170.0)
+    bot_before = next(b for b in live_before["bots"] if b["bot_id"] == "dafeiyu")
+    assert bot_before["state"] == "error"
+
+    # Simulate promoted repair completing after fail_ts
+    heal_ok_ts = 1_700_000_200.0
+    ms.log_activity(
+        "dafeiyu",
+        heartbeat_id=None,
+        action_type="evolve",
+        goal="后台自动脚本自修",
+        status="ok",
+        summary="已为 x_poster.cjs 补齐 search 模式并通过测试",
+        now=heal_ok_ts,
+    )
+    ms.mark_heartbeat_healed(hb["id"], summary="已为 x_poster.cjs 补齐 search 模式并通过测试", now=heal_ok_ts)
+    ms.resolve_health_incident("hb:dafeiyu", summary="脚本自修成功", now=heal_ok_ts)
+
+    live_after = svc.office_live(now=1_700_000_210.0)
+    bot_after = next(b for b in live_after["bots"] if b["bot_id"] == "dafeiyu")
+    assert bot_after["state"] != "error"
+    assert bot_after["health"]["status"] == "healthy"
+

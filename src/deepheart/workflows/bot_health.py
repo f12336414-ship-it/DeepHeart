@@ -1028,16 +1028,28 @@ def _sweep_bot_runtime_health(
         hb = heartbeats_by_bot.get(bid)
         hb_key = f"hb:{bid}"
         latest_status, latest_err = _latest_bot_terminal_task(queue._db, bid)  # noqa: SLF001
-        recent_acts = muse_store.recent_activities(bid, limit=1)
-        latest_act_ok = bool(recent_acts and recent_acts[0].get("status") == "ok")
+        raw_recent_acts = muse_store.recent_activities(bid, limit=12)
+        meaningful_acts = [
+            act
+            for act in raw_recent_acts
+            if act.get("action_type") not in {"health_heal", "health_ok", "rest"}
+            and act.get("status") not in {"rest", "sleep", "healing"}
+        ]
+        latest_meaningful = meaningful_acts[0] if meaningful_acts else None
+        latest_act_ok = bool(latest_meaningful and latest_meaningful.get("status") == "ok")
 
         if hb is not None and hb.get("enabled"):
             hb_status = str(hb.get("last_status") or "")
             hb_last_run = float(hb["last_run_at"]) if hb.get("last_run_at") is not None else None
+            hb_recovered_by_act = bool(
+                latest_act_ok
+                and latest_meaningful is not None
+                and (hb_last_run is None or float(latest_meaningful.get("created_at") or 0.0) > hb_last_run)
+            )
             hb_bad = (
                 hb_status in {"script_error", "timeout", "failed", "blocked_dlp"}
                 and (hb_last_run is None or (now - hb_last_run) <= _HB_FAIL_WINDOW_SECONDS)
-                and not latest_act_ok
+                and not hb_recovered_by_act
             )
             if hb_bad:
                 summary = _safe_summary(hb.get("last_summary")) or f"{name} 巡航执行异常（{hb_status}）"
@@ -1049,11 +1061,29 @@ def _sweep_bot_runtime_health(
                     source_id=str(hb["id"]),
                     error_code="auth_expired" if auth_err else f"hb_{hb_status}",
                     summary=summary,
-                    recovery_hint="请检查该渠道登录状态或前往办公室操作台查看报错详情。" if auth_err else "后台已先尝试自修一次，若仍失败请协助处理。",
+                    recovery_hint="请检查该渠道登录状态或前往办公室操作台查看报错详情。" if auth_err else "后台已触发自修一次，若仍失败请协助处理。",
                     max_heal_attempts=0 if auth_err else 1,
                     now=now,
                 )
                 if not auth_err and incident["status"] == "healing" and not is_busy and int(incident["heal_attempts"]) < int(incident["max_heal_attempts"]):
+                    is_script_err = hb_status == "script_error"
+                    diag_snippet = ""
+                    failed_goal = ""
+                    if is_script_err:
+                        err_act = next(
+                            (act for act in meaningful_acts if act.get("status") == "script_error"),
+                            None,
+                        )
+                        if err_act is not None:
+                            failed_goal = str(err_act.get("goal") or "")
+                            raw_metrics = err_act.get("metrics_json")
+                            if raw_metrics:
+                                try:
+                                    parsed_m = json.loads(str(raw_metrics))
+                                    if isinstance(parsed_m, dict):
+                                        diag_snippet = str(parsed_m.get("script_error") or "")
+                                except ValueError:
+                                    diag_snippet = ""
                     try:
                         submit_bot_event(
                             state_dir,
@@ -1061,10 +1091,18 @@ def _sweep_bot_runtime_health(
                             f"heal-{bid}-{int(now)}",
                             bot_id=bid,
                             channel="health",
-                            event_kind="health_self_heal",
-                            title="后台自动健康自修",
-                            summary=f"系统检测到上次异常（{summary[:120]}），请先自检渠道账号/脚本并尝试恢复；若需老板扫码或重登请直说。",
-                            data={"incident_key": hb_key},
+                            event_kind="script_self_heal" if is_script_err else "health_self_heal",
+                            title="后台自动脚本自修" if is_script_err else "后台自动健康自修",
+                            summary=(
+                                summary
+                                if is_script_err
+                                else f"系统检测到上次异常（{summary[:120]}），请先自检渠道账号/脚本并尝试恢复；若需老板扫码或重登请直说。"
+                            ),
+                            data={
+                                "incident_key": hb_key,
+                                "heartbeat_id": str(hb["id"]),
+                                **({"script_error": diag_snippet, "failed_goal": failed_goal} if is_script_err else {}),
+                            },
                             overlap="queue_one",
                             priority=2,
                             stores=stores,
@@ -1074,7 +1112,7 @@ def _sweep_bot_runtime_health(
                     updated = muse_store.mark_health_heal_attempted(
                         hb_key,
                         status="healing",
-                        summary=f"已自动唤醒 {name} 进行诊断恢复：{summary}",
+                        summary=f"已自动唤醒 {name} {'进入脚本维修' if is_script_err else '进行诊断恢复'}：{summary}",
                         now=now,
                     )
                     if updated is not None:
@@ -1084,8 +1122,8 @@ def _sweep_bot_runtime_health(
                         bid,
                         heartbeat_id=None,
                         action_type="health_heal",
-                        goal="自动故障自修",
-                        status="ok",
+                        goal="自动脚本自修" if is_script_err else "自动故障自修",
+                        status="healing",
                         summary=f"后台已触发自修唤醒：{summary}",
                         now=now,
                     )
@@ -1095,7 +1133,7 @@ def _sweep_bot_runtime_health(
                         if updated is not None:
                             incident = updated
                     pending_alerts.append(incident)
-            elif hb_status == "ok" or latest_status == "completed" or latest_act_ok:
+            elif hb_status == "ok" or hb_recovered_by_act:
                 prev = muse_store.resolve_health_incident(hb_key, summary=f"{name} 巡航执行已恢复正常", now=now)
                 if prev is not None:
                     resolved += 1

@@ -78,8 +78,9 @@ _SAFE_ENV_KEYS = (
     "no_proxy",
 )
 _SECRET_SUBSTRINGS = ("KEY", "TOKEN", "PASS", "SECRET", "AUTH", "CREDENTIAL", "REDIS", "NOTIFY")
-_MAX_PLAN_FILE_CHARS = 3500
-_MAX_TOTAL_CONTEXT_CHARS = 20000
+_MAX_PLAN_FILE_CHARS = 80_000
+_MAX_TOTAL_CONTEXT_CHARS = 140_000
+_CODE_SUFFIXES = frozenset({".py", ".cjs", ".js", ".mjs", ".ts", ".sh"})
 _MAX_SUBPROCESS_OUTPUT = 6000
 _NON_SECRET_ENV_KEYS = frozenset({
     "DEEPHEART_PLAYWRIGHT_DIR",
@@ -260,22 +261,36 @@ class _GeneratedFile(BaseModel):
     content: str = Field(max_length=100000)
 
 
+class _FileEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=180)
+    target: str = Field(min_length=1, max_length=30000)
+    replacement: str = Field(max_length=50000)
+
+
 class SandboxCodePlan(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    files: list[_GeneratedFile] = Field(min_length=1, max_length=24)
+    files: list[_GeneratedFile] = Field(default_factory=list, max_length=24)
+    edits: list[_FileEdit] = Field(default_factory=list, max_length=40)
     test_command: list[str] = Field(default_factory=list, max_length=16)
     summary: str = Field(default="已完成代码生成。", min_length=1, max_length=1000)
 
     @model_validator(mode="before")
     @classmethod
     def _wrap_single_file(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "files" not in data and "path" in data and "content" in data:
+        if isinstance(data, dict) and "files" not in data and "edits" not in data and "path" in data and "content" in data:
             return {
                 "files": [{"path": data["path"], "content": data["content"]}],
                 "test_command": data.get("test_command", []),
                 "summary": data.get("summary") or "已完成代码生成。",
             }
         return data
+
+    @model_validator(mode="after")
+    def _require_files_or_edits(self) -> SandboxCodePlan:
+        if not self.files and not self.edits:
+            raise ValueError("At least one entry in files or edits is required")
+        return self
 
     @field_validator("test_command", mode="before")
     @classmethod
@@ -993,23 +1008,30 @@ def _run_manage_heartbeats(state_dir: Path, queue: TaskQueue, lease: TaskLease, 
 
 
 def _snapshot_project_files(project_dir: Path) -> dict[str, str]:
-    files: dict[str, str] = {}
-    total = 0
+    candidates: list[tuple[int, str, Path]] = []
     for path in sorted(project_dir.rglob("*")):
         if not path.is_file() or path.is_symlink():
             continue
         rel = path.relative_to(project_dir).as_posix()
         if rel.startswith((".git/", "__pycache__/", ".venv/", "node_modules/")):
             continue
+        priority = 0 if path.suffix.lower() in _CODE_SUFFIXES else 1
+        candidates.append((priority, rel, path))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    files: dict[str, str] = {}
+    total = 0
+    for priority, rel, path in candidates:
+        cap = _MAX_PLAN_FILE_CHARS if priority == 0 else 4000
         try:
-            content = path.read_text(encoding="utf-8", errors="replace")[:_MAX_PLAN_FILE_CHARS]
+            content = path.read_text(encoding="utf-8", errors="replace")[:cap]
         except OSError:
             continue
         if total + len(content) > _MAX_TOTAL_CONTEXT_CHARS:
-            break
+            continue
         files[rel] = content
         total += len(content)
-        if len(files) >= 8:
+        if len(files) >= 12:
             break
     return files
 
@@ -1642,6 +1664,32 @@ def _evolve_sandbox_project_safely(
     }
 
 
+def _apply_sandbox_plan(project_dir: Path, plan: SandboxCodePlan) -> tuple[list[str], list[str]]:
+    written: list[str] = []
+    patch_errors: list[str] = []
+    for item in plan.files:
+        target = _safe_rel_path(project_dir, item.path)
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target.write_text(item.content, encoding="utf-8")
+        rel = target.relative_to(project_dir).as_posix()
+        if rel not in written:
+            written.append(rel)
+    for edit in plan.edits:
+        target = _safe_rel_path(project_dir, edit.path)
+        rel = target.relative_to(project_dir).as_posix()
+        if not target.is_file():
+            patch_errors.append(f"{rel}: file does not exist for edit")
+            continue
+        current = target.read_text(encoding="utf-8", errors="replace")
+        if edit.target not in current:
+            patch_errors.append(f"{rel}: target snippet not found verbatim")
+            continue
+        target.write_text(current.replace(edit.target, edit.replacement, 1), encoding="utf-8")
+        if rel not in written:
+            written.append(rel)
+    return written, patch_errors
+
+
 def _execute_sandbox_code(
     state_dir: Path,
     stores: Any,
@@ -1657,8 +1705,9 @@ def _execute_sandbox_code(
     system = (
         "You write clean, self-contained, production-quality code and unit tests inside a personal sandbox directory. "
         "CRITICAL: Do NOT call any shell, filesystem, or external tools directly during this turn; output ONLY one raw JSON object. "
-        "Return strict JSON matching SandboxCodePlan with top-level keys `files` ([{path, content}]), `test_command` (argv list), "
-        "and `summary` (concise Chinese summary). Keep code compact and focused (omit unnecessary README markdown files). "
+        "Return strict JSON matching SandboxCodePlan with top-level keys `files` ([{path, content}]), `edits` ([{path, target, replacement}]), "
+        "`test_command` (argv list), and `summary` (concise Chinese summary). "
+        "When modifying an existing file (especially scripts >3KB), STRONGLY PREFER surgical `edits` with exact verbatim `target` snippets instead of rewriting the whole file in `files`. "
         "Preserve all existing CLI modes/exports unless explicitly asked to remove them, and NEVER modify or delete protected *.contract.test.* or test_*_contract.py files. "
         "Never emit shell=True patterns, hardcoded secrets, or paths outside the project root."
     )
@@ -1686,19 +1735,16 @@ def _execute_sandbox_code(
                 raise
             plan_system = (
                 system
-                + "\nPrevious output failed SandboxCodePlan validation. Return ONLY one JSON object with top-level keys files, test_command, and summary."
+                + "\nPrevious output failed SandboxCodePlan validation. Return ONLY one JSON object with top-level keys files/edits, test_command, and summary."
             )
     assert plan is not None
 
-    written: list[str] = []
-    for item in plan.files:
-        target = _safe_rel_path(project_dir, item.path)
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        target.write_text(item.content, encoding="utf-8")
-        written.append(target.relative_to(project_dir).as_posix())
-
+    written, patch_errors = _apply_sandbox_plan(project_dir, plan)
     cmd = _default_test_command(project_dir, args.test_command or plan.test_command)
-    rc, output = _run_sandbox_command(cmd, project_dir, state_dir=state_dir, timeout=60.0)
+    if patch_errors:
+        rc, output = 1, "Patch application failed:\n" + "\n".join(patch_errors)
+    else:
+        rc, output = _run_sandbox_command(cmd, project_dir, state_dir=state_dir, timeout=60.0)
     if rc != 0:
         repair_prompt = json.dumps(
             {
@@ -1712,7 +1758,7 @@ def _execute_sandbox_code(
             },
             ensure_ascii=False,
         )
-        repair_system = system + " Fix the failing code or tests based on test_output."
+        repair_system = system + " Fix the failing code, patch targets, or tests based on test_output."
         repaired = None
         for repair_try in range(2):
             try:
@@ -1725,18 +1771,18 @@ def _execute_sandbox_code(
                 if repair_try == 0:
                     repair_system = (
                         repair_system
-                        + "\nReturn ONLY one JSON object with top-level keys files, test_command, and summary."
+                        + "\nReturn ONLY one JSON object with top-level keys files/edits, test_command, and summary."
                     )
         if repaired is not None:
-            for item in repaired.files:
-                target = _safe_rel_path(project_dir, item.path)
-                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                target.write_text(item.content, encoding="utf-8")
-                rel = target.relative_to(project_dir).as_posix()
+            repaired_written, repair_patch_errors = _apply_sandbox_plan(project_dir, repaired)
+            for rel in repaired_written:
                 if rel not in written:
                     written.append(rel)
             cmd = _default_test_command(project_dir, args.test_command or repaired.test_command)
-            rc, output = _run_sandbox_command(cmd, project_dir, state_dir=state_dir, timeout=60.0)
+            if repair_patch_errors:
+                rc, output = 1, "Patch application failed:\n" + "\n".join(repair_patch_errors)
+            else:
+                rc, output = _run_sandbox_command(cmd, project_dir, state_dir=state_dir, timeout=60.0)
             summary_text = repaired.summary
         else:
             summary_text = plan.summary
@@ -4095,7 +4141,8 @@ def _run_autonomous_wake(
             non_idle_recent = [
                 r
                 for r in recent
-                if r.get("action_type") != "rest" and r.get("status") not in {"rest", "sleep"}
+                if r.get("action_type") not in {"rest", "health_heal", "health_ok"}
+                and r.get("status") not in {"rest", "sleep", "healing"}
             ]
             has_fresh_script_error = bool(non_idle_recent and non_idle_recent[0].get("status") == "script_error")
             any_broken_project = any(not info.get("tests_ok", True) for info in project_health.values())
@@ -4474,6 +4521,20 @@ def run_bot_event_task(state_dir: Path, stores: Any, queue: TaskQueue, lease: Ta
             "3) 若判断为广告/促销/无关通知且规则要求静默忽略，请在 `finish` 的 `answer` 开头写 `[SILENT]` 并简述原因，系统将仅记日志不打扰老板。"
         )
         action_type = "mail_event"
+    elif event_kind == "script_self_heal":
+        script_error = str(data.get("script_error") or "").strip()
+        failed_goal = str(data.get("failed_goal") or "").strip()
+        goal = (
+            f"[内部脚本自修（隔离态禁外网） · 渠道 {channel} · 当前时间 {now_dt.strftime('%Y-%m-%d %H:%M')}]\n"
+            f"失败任务目标：{failed_goal or summary}\n"
+            f"失败摘要：{summary}\n"
+            + (f"脚本诊断输出：\n{script_error[:800]}\n" if script_error else "")
+            + "要求：\n"
+            "1) 根据 `project_files` 定位对应沙箱脚本项目，分析脚本报错、缺模式/参数或解析缺陷的根本原因；\n"
+            "2) 必须调用 `evolve_tool` 对该项目实施最小化修复（修改大文件优先用 `edits`），补全缺失模式/修复 bug 并同步补充单元测试（严禁改动受保护的 `*.contract.test.*` 或 `test_*_contract.py`）；\n"
+            "3) `evolve_tool` 返回 `status='promoted'` 后，调用 `finish` 总结根因、修改文件与通过的测试。"
+        )
+        action_type = "evolve"
     else:
         goal = (
             f"[外部事件唤醒 · 渠道 {channel} · 类型 {event_kind} · 当前时间 {now_dt.strftime('%Y-%m-%d %H:%M')}]\n"
@@ -4487,7 +4548,8 @@ def run_bot_event_task(state_dir: Path, stores: Any, queue: TaskQueue, lease: Ta
         )
         action_type = "event"
 
-    solve_max_steps = 2 if event_kind == "mail_arrival" else 6
+    is_script_heal = event_kind == "script_self_heal"
+    solve_max_steps = 2 if event_kind == "mail_arrival" else (4 if is_script_heal else 6)
     with _DeadlineCancel(cancel, _AUTONOMOUS_WAKE_MAX_SECONDS) as wake_cancel:
         try:
             solve_task = _run_muse_solve(
@@ -4498,6 +4560,7 @@ def run_bot_event_task(state_dir: Path, stores: Any, queue: TaskQueue, lease: Ta
                 MuseSolveArgs(goal=goal[:2000], max_steps=solve_max_steps),
                 wake_cancel,
                 autonomous_restricted=True,
+                evolution_mode=is_script_heal,
                 delegation_depth=effective_depth,
             )
         except (AcpError, TimeoutError):
@@ -4551,7 +4614,29 @@ def run_bot_event_task(state_dir: Path, stores: Any, queue: TaskQueue, lease: Ta
     if delegated_steps and action_type == "event":
         action_type = "delegate"
 
-    if solve_task.status == "paused":
+    evolve_promoted = any(
+        s.get("action") == "evolve_tool"
+        and isinstance(s.get("observation"), dict)
+        and s["observation"].get("status") == "promoted"
+        for s in step_list
+    )
+    evolve_rolled_back = any(
+        s.get("action") == "evolve_tool"
+        and isinstance(s.get("observation"), dict)
+        and s["observation"].get("status") == "rolled_back"
+        for s in step_list
+    )
+
+    if is_script_heal:
+        if solve_task.status == "completed" and evolve_promoted:
+            log_status = "ok"
+        elif evolve_rolled_back:
+            log_status = "evolve_rolled_back"
+        elif solve_task.status == "paused":
+            log_status = "needs_user"
+        else:
+            log_status = "failed"
+    elif solve_task.status == "paused":
         log_status = "needs_user"
     elif solve_task.status == "completed":
         is_silent_mail = event_kind == "mail_arrival" and result_summary.lstrip().upper().startswith(("[SILENT]", "[SKIP]"))
@@ -4572,9 +4657,37 @@ def run_bot_event_task(state_dir: Path, stores: Any, queue: TaskQueue, lease: Ta
             "probe_id": probe_id,
             "delegated_by": delegated_by,
             "delegation_id": delegation_id,
+            **({"evolve_promoted": evolve_promoted} if is_script_heal else {}),
         },
         now=finish_ts,
     )
+
+    if is_script_heal and log_status == "ok":
+        healed_hb_id = str(data.get("heartbeat_id") or "").strip()
+        if healed_hb_id:
+            muse_store.mark_heartbeat_healed(
+                healed_hb_id,
+                summary=result_summary,
+                now=finish_ts,
+                reschedule_soon_seconds=90,
+            )
+        incident_key = str(data.get("incident_key") or "").strip()
+        if incident_key:
+            prev_inc = muse_store.resolve_health_incident(
+                incident_key,
+                summary=f"{card.name} 已自动修复脚本并通过测试：{result_summary[:180]}",
+                now=finish_ts,
+            )
+            if prev_inc is not None:
+                muse_store.log_activity(
+                    card.bot_id,
+                    heartbeat_id=None,
+                    action_type="health_ok",
+                    goal="脚本自修成功",
+                    status="ok",
+                    summary=f"{card.name} 已自主修复脚本并通过测试。",
+                    now=finish_ts,
+                )
 
     if delegation_id and solve_task.status in {"completed", "failed"}:
         cb_task_id: str | None = None

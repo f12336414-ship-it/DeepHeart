@@ -1193,8 +1193,21 @@ class WebControlService:
                     is_working = False
                     activity_label = "趴工位打盹"
                     speech_bubble = f"已下班趴工位补觉啦（{start_h:02d}:00–{end_h:02d}:00 上班）"
-                elif last_status in {"script_error", "timeout", "failed", "blocked_dlp"} and (
-                    last_run_at is None or ts - last_run_at <= 7200
+                elif (
+                    last_status in {"script_error", "timeout", "failed", "blocked_dlp"}
+                    and (last_run_at is None or ts - last_run_at <= 7200)
+                    and not (
+                        any(
+                            act.get("status") == "ok"
+                            and act.get("action_type") in {"evolve", "health_ok"}
+                            and float(act.get("created_at") or 0.0) >= (last_run_at or 0.0)
+                            for act in recent_acts
+                        )
+                        and not any(
+                            inc.get("source_kind") == "heartbeat"
+                            for inc in open_incidents_by_bot.get(card.bot_id, [])
+                        )
+                    )
                 ):
                     state = "error"
                     zone = "workshop"
@@ -1590,6 +1603,11 @@ class WebControlService:
         )
         if prev is None:
             raise KeyError(f"找不到未关闭的健康告警 {incident_key!r}")
+        if prev.get("source_kind") == "heartbeat" and prev.get("source_id"):
+            muse_store.mark_heartbeat_healed(
+                str(prev["source_id"]),
+                summary=f"老板已确认解除告警：{prev['summary']}",
+            )
         muse_store.log_activity(
             str(prev["bot_id"]),
             heartbeat_id=None,
