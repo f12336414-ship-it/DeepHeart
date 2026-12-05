@@ -1201,6 +1201,25 @@ def _sandbox_runtime_info(state_dir: Path, project_dir: Path | None = None) -> d
             "existing_profiles": existing_profiles,
             "env_vars": ["DEEPHEART_PLAYWRIGHT_DIR", "DEEPHEART_CHROMIUM_BIN", "DEEPHEART_BROWSER_PROFILES_DIR"],
         }
+    installed_clis = [cli for cli in ("gh", "glab", "npx", "uvx") if shutil.which(cli)]
+    mcp_publishers: list[dict[str, Any]] = []
+    try:
+        from deepheart.capabilities.discovery import publishers
+
+        for pub_name, spec in sorted(publishers(Path(state_dir)).items()):
+            mcp_publishers.append({
+                "name": pub_name,
+                "aliases": sorted(str(a) for a in spec.get("aliases", ())),
+                "source": str(spec.get("source") or ""),
+                "requires_session_auth": bool(spec.get("session")),
+            })
+    except Exception:  # noqa: BLE001
+        mcp_publishers = []
+    info["auth_and_clis"] = {
+        "installed_clis": installed_clis,
+        "mcp_publishers": mcp_publishers,
+        "priority": "MCP -> official CLI -> API/Token -> browser window login (QR/SMS) -> cookies",
+    }
     return info
 
 
@@ -2393,13 +2412,37 @@ def _pause_for_browser_login(
     scroll_steps: int,
     goal: str,
     steps: list[dict[str, Any]],
+    state_dir: Path | None = None,
 ) -> Task:
+    from deepheart.workflows.bot_health import detect_platform_auth_options
+
     safe_url = _validate_public_url(url)
     canonical_session = _canonical_session_name(safe_url, session_name)
-    summary = (
-        f"访问 {safe_url} 需要登录。请点击下方链接打开登录卡片填写账号密码或 Cookie，"
-        "也可一键弹出本机登录窗口，完成后将自动继续任务。"
-    )
+    auth_opts = detect_platform_auth_options(state_dir, url=safe_url, session_name=canonical_session)
+    mcp_info = auth_opts.get("mcp_info")
+    cli_info = auth_opts.get("cli_info")
+    supports_creds = bool(auth_opts.get("supports_credentials", True))
+
+    prefix_notes: list[str] = []
+    if isinstance(mcp_info, dict):
+        auth_url = mcp_info.get("authorization_url") or mcp_info.get("source")
+        prefix_notes.append(
+            f"检测到官方 MCP 授权（{mcp_info.get('name') or mcp_info.get('provider')}：{auth_url}），建议优先使用官方 MCP；"
+            if auth_url
+            else f"检测到官方 MCP 授权（{mcp_info.get('name') or mcp_info.get('provider')}），建议优先使用官方 MCP；"
+        )
+    if isinstance(cli_info, dict) and cli_info.get("login_command"):
+        prefix_notes.append(f"该站点支持官方 CLI 登录（`{cli_info['login_command']}`），")
+
+    if supports_creds:
+        action_note = (
+            f"访问 {safe_url} 需要登录。请点击下方链接打开登录卡片使用「本机弹窗登录」、粘贴 Cookie 或填写账号密码，完成后将自动继续任务。"
+        )
+    else:
+        action_note = (
+            f"访问 {safe_url} 需要登录（支持扫码或验证码登录）。请点击下方链接打开登录卡片，优先使用「本机弹窗登录」扫码/验证码登录或粘贴完整 Cookie，完成后将自动继续任务。"
+        )
+    summary = "".join(prefix_notes) + action_note
     return queue.pause(
         lease,
         {
@@ -2410,6 +2453,16 @@ def _pause_for_browser_login(
             "goal": goal,
             "steps": steps,
             "summary": summary,
+            "platform": auth_opts.get("platform"),
+            "platform_label": auth_opts.get("platform_label"),
+            "default_mode": auth_opts.get("default_mode"),
+            "supports_credentials": supports_creds,
+            "supports_window": bool(auth_opts.get("supports_window", True)),
+            "supports_cookies": bool(auth_opts.get("supports_cookies", True)),
+            "preferred_methods": list(auth_opts.get("preferred_methods") or []),
+            "mcp_info": mcp_info,
+            "cli_info": cli_info,
+            "login_hint": auth_opts.get("login_hint"),
         },
     )
 
@@ -2457,6 +2510,8 @@ def submit_browser_login(
             {"kind": "browser_login", "pause_version": pause_version, "mode": "cookies"},
             pause_version=pause_version,
         )
+    if mode == "credentials" and detail.get("supports_credentials") is False:
+        raise ValueError("该站点采用扫码或验证码登录，不支持账号密码登录，请改用「本机弹窗登录」。")
     clean_user = username.strip()
     if not clean_user or not password:
         raise ValueError("请输入账号和密码。")
@@ -2818,6 +2873,7 @@ def _run_muse_solve_impl(
         "- web_search: search public web & GitHub (query, limit).\n"
         "- browser_read: open a website with persistent Chromium profile (url, session_name, headed=false first, scroll_steps). "
         "If headless browser_read returns login_suspected=true, call browser_read again with headed=true to ask the user to log in.\n"
+        "  AUTH & INTEGRATION PRIORITY: Before asking for browser login, always check whether the target platform has an official MCP server (see sandbox_runtime.auth_and_clis.mcp_publishers or capability_discovery leads), an official CLI (e.g. gh), or an API/Token method. Prefer MCP -> CLI -> API/Token -> headed browser window login. For QR/SMS-first sites (CSDN, Xiaohongshu, Liepin), never tell users to enter a static password.\n"
         "- sandbox_code: write & test Python/Node scripts inside muse-projects/<project> (project, code_goal, command as optional test argv).\n"
         "  When automating logged-in websites (such as X) via a script, check sandbox_runtime.browser_automation and prefer Node.js (.cjs) with the preinstalled playwright-core, Chromium, and DEEPHEART_BROWSER_PROFILES_DIR/<session> (zero install needed).\n"
         "- run_script: run a command inside muse-projects/<project> (project, command).\n"
@@ -2962,6 +3018,7 @@ def _run_muse_solve_impl(
                     scroll_steps=decision.scroll_steps,
                     goal=goal,
                     steps=steps[-6:],
+                    state_dir=state_dir,
                 )
             try:
                 res = _run_muse_browser(
@@ -2996,6 +3053,7 @@ def _run_muse_solve_impl(
                     scroll_steps=decision.scroll_steps,
                     goal=goal,
                     steps=steps[-6:],
+                    state_dir=state_dir,
                 )
             continue
 

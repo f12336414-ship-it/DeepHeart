@@ -464,3 +464,91 @@ def test_hb_script_error_dispatches_script_self_heal_and_does_not_prematurely_re
     assert bot_after["state"] != "error"
     assert bot_after["health"]["status"] == "healthy"
 
+
+def test_detect_platform_auth_options_mcp_cli_and_qr_sites(tmp_path, monkeypatch):
+    csdn_opts = bot_health.detect_platform_auth_options(tmp_path, url="https://mp.csdn.net/mp_blog/creation/editor")
+    assert csdn_opts["platform"] == "csdn"
+    assert csdn_opts["supports_credentials"] is False
+    assert csdn_opts["default_mode"] == "window"
+    assert csdn_opts["preferred_methods"] == ["window", "cookies"]
+
+    liepin_opts = bot_health.detect_platform_auth_options(tmp_path, url="https://www.liepin.com")
+    assert liepin_opts["platform"] == "liepin"
+    assert liepin_opts["preferred_methods"][0] == "mcp"
+    assert liepin_opts["mcp_info"] is not None
+    assert "liepin.com/mcp/auth" in liepin_opts["mcp_info"]["authorization_url"]
+
+    monkeypatch.setattr(bot_health.shutil, "which", lambda cmd: "/usr/bin/gh" if cmd == "gh" else None)
+    gh_opts = bot_health.detect_platform_auth_options(tmp_path, url="https://github.com/login")
+    assert gh_opts["platform"] == "github"
+    assert gh_opts["preferred_methods"][0] == "cli"
+    assert gh_opts["cli_info"] is not None
+    assert gh_opts["cli_info"]["login_command"] == "gh auth login"
+
+    repair = bot_health.describe_incident_repair(
+        {
+            "bot_id": "auto-csdn",
+            "source_kind": "channel_account",
+            "source_id": "csdn",
+            "error_code": "account_not_logged_in",
+            "summary": "未检测到 CSDN 会话",
+        },
+        state_dir=tmp_path,
+    )
+    assert repair["supports_credentials"] is False
+    assert repair["preferred_methods"] == ["window", "cookies"]
+
+
+def test_paused_auth_task_blocks_false_account_recovery_notice(tmp_path):
+    _seed_bots(tmp_path, ("auto-csdn",))
+    _seed_qq_boss_binding(tmp_path)
+
+    r1 = bot_health.sweep_bot_health(tmp_path, now=1_700_006_000.0)
+    assert r1["sick_count"] == 1
+    assert r1["escalated"] == 1
+
+    # Pause a CSDN browser_login task AND simulate a stale/invalid UserToken cookie remaining in profile
+    queue = queue_for(tmp_path)
+    queue.submit(
+        {"kind": "assistance", "bot_id": "auto-csdn", "request": "在 CSDN 发布文章", "max_hops": 2, "snapshot_ids": []},
+        task_id="csdn-paused-login-1",
+        pool="light",
+        priority=2,
+    )
+    lease = queue.claim("w-csdn", pool="light")
+    assert lease is not None
+    paused = queue.pause(
+        lease,
+        {
+            "kind": "browser_login",
+            "url": "https://mp.csdn.net/mp_blog/creation/editor",
+            "session_name": "csdn-net",
+            "summary": "访问 https://mp.csdn.net/mp_blog/creation/editor 需要登录。",
+        },
+    )
+    _write_cookie_db(
+        tmp_path / "muse-browser-profiles" / "csdn-net",
+        [(".csdn.net", "UserToken", (1_700_020_000.0 + 11_644_473_600.0) * 1_000_000.0)],
+    )
+
+    r2 = bot_health.sweep_bot_health(tmp_path, now=1_700_006_060.0)
+    inc = MuseStore(tmp_path).get_health_incident("account:auto-csdn:csdn")
+    assert inc is not None and inc["status"] != "resolved"
+    assert r2["sick_count"] >= 1
+    assert all("已康复" not in msg for msg in _proactive_contents(tmp_path))
+
+    # Once the paused auth task actually finishes, account recovery notice can fire cleanly
+    queue.resume(
+        paused.task_id,
+        {"kind": "browser_login", "pause_version": paused.pause_version, "mode": "cookies"},
+        pause_version=paused.pause_version,
+    )
+    lease2 = queue.claim("w-csdn", pool="light")
+    assert lease2 is not None
+    queue.finish(lease2, {"summary": "CSDN 文章已发布"}, steer_version=0)
+
+    r3 = bot_health.sweep_bot_health(tmp_path, now=1_700_006_120.0)
+    assert r3["resolved"] >= 1
+    assert any("已康复 · CSDN助手" in msg for msg in _proactive_contents(tmp_path))
+
+

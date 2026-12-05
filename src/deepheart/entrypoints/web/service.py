@@ -1277,7 +1277,7 @@ class WebControlService:
                     "notified_count": int(inc.get("notified_count") or 0),
                     "last_notified_at": float(inc["last_notified_at"]) if inc.get("last_notified_at") is not None else None,
                     "last_seen_at": float(inc.get("last_seen_at") or ts),
-                    "repair": describe_incident_repair(inc) if describe_incident_repair is not None else None,
+                    "repair": describe_incident_repair(inc, state_dir=self.state_dir) if describe_incident_repair is not None else None,
                 }
                 for inc in raw_incidents
             ]

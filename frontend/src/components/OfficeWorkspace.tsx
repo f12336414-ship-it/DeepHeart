@@ -954,6 +954,23 @@ export function OfficeWorkspace({
                                 {repair.cookie_hint}
                               </div>
 
+                              {repair.mcp_auth_url ? (
+                                <a
+                                  className="btn btn-primary"
+                                  href={repair.mcp_auth_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  优先：前往官方 MCP 授权 ↗
+                                </a>
+                              ) : null}
+
+                              {repair.cli_login_command ? (
+                                <div className="muted" style={{ fontSize: "0.75rem", lineHeight: 1.45 }}>
+                                  优先使用 CLI 登录：<code className="office-repair-cmd">{repair.cli_login_command}</code>
+                                </div>
+                              ) : null}
+
                               {repair.command_hint ? (
                                 <code className="office-repair-cmd">{repair.command_hint}</code>
                               ) : null}

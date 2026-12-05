@@ -96,6 +96,7 @@ async function main() {
   const scrollSteps = Math.max(0, Math.min(3, Number(config.scroll_steps || 0)));
 
   let context;
+  let prevCookies = null;
   try {
     const proxyServer = config.proxy || process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || '';
     const noProxy = process.env.NO_PROXY || process.env.no_proxy || '';
@@ -111,6 +112,7 @@ async function main() {
     }
     context = await chromium.launchPersistentContext(config.profile, launchOptions);
     if (mode === 'inject_cookies' && Array.isArray(config.cookies) && config.cookies.length > 0) {
+      prevCookies = await context.cookies();
       const defaultExpires = Math.floor(Date.now() / 1000) + 30 * 86400;
       const normalized = config.cookies.map(c => ({
         ...c,
@@ -189,6 +191,15 @@ async function main() {
         await delay(1000);
       }
       snap = await snapshot(page);
+    }
+
+    if (mode === 'inject_cookies' && snap.login_suspected && prevCookies !== null) {
+      try {
+        await context.clearCookies();
+        if (prevCookies.length > 0) {
+          await context.addCookies(prevCookies);
+        }
+      } catch {}
     }
 
     if (mode === 'inject_cookies' || mode === 'form_login') {

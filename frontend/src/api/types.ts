@@ -632,8 +632,12 @@ export interface OfficeHealthRepairSpec {
   session_name: string | null;
   supports_window: boolean;
   supports_cookies: boolean;
+  supports_credentials?: boolean;
   supports_token: boolean;
   supports_imap: boolean;
+  preferred_methods?: string[];
+  mcp_auth_url?: string | null;
+  cli_login_command?: string | null;
   cookie_hint: string;
   command_hint: string | null;
 }

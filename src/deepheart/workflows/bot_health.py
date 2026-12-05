@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import sqlite3
 import threading
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -60,9 +62,13 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
         "session_name": "csdn-net",
         "supports_window": True,
         "supports_cookies": True,
+        "supports_credentials": False,
         "supports_token": False,
         "supports_imap": False,
-        "cookie_hint": "可点击「弹出本机浏览器登录」，或先在自己浏览器登录 csdn.net 后按 F12 复制包含 UserToken 的 Cookie 粘贴保存。",
+        "preferred_methods": ["window", "cookies"],
+        "cli_binary": None,
+        "cli_login_command": None,
+        "cookie_hint": "CSDN 默认使用微信扫码 / 手机验证码 / APP 扫码登录（暂无官方 MCP/CLI），请优先点击「弹出本机浏览器登录」完成扫码或短信验证；粘贴 Cookie 需包含完整 HttpOnly 会话。",
     },
     "xiaohongshu": {
         "platform_label": "小红书",
@@ -70,9 +76,13 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
         "session_name": "xiaohongshu-com",
         "supports_window": True,
         "supports_cookies": True,
+        "supports_credentials": False,
         "supports_token": False,
         "supports_imap": False,
-        "cookie_hint": "推荐点击「弹出本机浏览器登录」扫码；也可从自己浏览器复制包含 web_session 的 Cookie 粘贴保存。",
+        "preferred_methods": ["window", "cookies"],
+        "cli_binary": None,
+        "cli_login_command": None,
+        "cookie_hint": "小红书主要使用扫码 / 验证码登录（暂无官方 MCP/CLI），推荐点击「弹出本机浏览器登录」扫码；也可从自己浏览器复制包含 web_session 的 Cookie 粘贴保存。",
     },
     "liepin": {
         "platform_label": "猎聘",
@@ -80,9 +90,13 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
         "session_name": "liepin-com",
         "supports_window": True,
         "supports_cookies": True,
+        "supports_credentials": False,
         "supports_token": False,
         "supports_imap": False,
-        "cookie_hint": "推荐点击「弹出本机浏览器登录」扫码；也可粘贴包含 lt_auth 或 UniqueKey 的 Cookie。",
+        "preferred_methods": ["mcp", "window", "cookies"],
+        "cli_binary": None,
+        "cli_login_command": None,
+        "cookie_hint": "猎聘优先使用官方 MCP 授权（https://www.liepin.com/mcp/auth ）；也可点击「弹出本机浏览器登录」扫码或粘贴包含 lt_auth / UniqueKey 的 Cookie。",
     },
     "github": {
         "platform_label": "GitHub",
@@ -90,9 +104,13 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
         "session_name": "github-com",
         "supports_window": True,
         "supports_cookies": True,
+        "supports_credentials": False,
         "supports_token": True,
         "supports_imap": False,
-        "cookie_hint": "推荐直接填写 GitHub Personal Access Token（ghp_... / github_pat_...）；也可弹窗登录或粘贴包含 user_session 的 Cookie。",
+        "preferred_methods": ["cli", "token", "window", "cookies"],
+        "cli_binary": "gh",
+        "cli_login_command": "gh auth login",
+        "cookie_hint": "GitHub 优先使用官方 CLI（`gh auth login`）或填写 Personal Access Token（ghp_... / github_pat_...）；也可弹窗登录或粘贴包含 user_session 的 Cookie。",
     },
     "x": {
         "platform_label": "X / Twitter",
@@ -100,8 +118,12 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
         "session_name": "x-com",
         "supports_window": True,
         "supports_cookies": True,
+        "supports_credentials": True,
         "supports_token": False,
         "supports_imap": False,
+        "preferred_methods": ["window", "cookies", "credentials"],
+        "cli_binary": None,
+        "cli_login_command": None,
         "cookie_hint": "可点击「弹出本机浏览器登录」，或复制同时包含 auth_token 和 ct0 的 Cookie 粘贴保存。",
     },
     "email": {
@@ -110,11 +132,146 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
         "session_name": "mail",
         "supports_window": False,
         "supports_cookies": False,
+        "supports_credentials": False,
         "supports_token": False,
         "supports_imap": True,
+        "preferred_methods": ["imap"],
+        "cli_binary": None,
+        "cli_login_command": None,
         "cookie_hint": "请输入邮箱地址和 IMAP 应用授权码（QQ/163 邮箱需在邮箱设置中开启 IMAP 并生成专用授权码，非登录密码）。",
     },
 }
+
+
+def _infer_platform_from_url_or_session(url: str = "", session_name: str = "") -> str | None:
+    host = (urlparse(url).hostname or "").lower() if url else ""
+    sess = session_name.strip().lower()
+    combined = f"{host} {sess}".strip()
+    if not combined:
+        return None
+    if "csdn" in combined:
+        return "csdn"
+    if "xiaohongshu" in combined or "xhslink" in combined:
+        return "xiaohongshu"
+    if "liepin" in combined:
+        return "liepin"
+    if "github" in combined:
+        return "github"
+    if "zhihu" in combined:
+        return "zhihu"
+    if host in {"x.com", "www.x.com", "twitter.com", "www.twitter.com"} or host.endswith((".x.com", ".twitter.com")) or sess in {"x", "x-com", "twitter", "twitter-com"}:
+        return "x"
+    if sess in {"mail", "email"} or "mail." in host:
+        return "email"
+    return None
+
+
+def _is_cli_authenticated(platform: str) -> bool:
+    if platform == "github":
+        if not shutil.which("gh"):
+            return False
+        hosts_file = Path.home() / ".config" / "gh" / "hosts.yml"
+        try:
+            if not hosts_file.is_file():
+                return False
+            content = hosts_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return False
+        return "oauth_token:" in content or "user:" in content
+    return False
+
+
+def detect_platform_auth_options(
+    state_dir: Path | None = None,
+    *,
+    url: str = "",
+    session_name: str = "",
+    platform: str | None = None,
+) -> dict[str, Any]:
+    """Detect MCP, CLI, credential, and browser login capabilities for a site or platform."""
+    plat = (platform or "").strip().lower() or _infer_platform_from_url_or_session(url, session_name)
+    cfg = PLATFORM_LOGIN_CONFIG.get(plat or "")
+
+    mcp_info: dict[str, Any] | None = None
+    try:
+        from deepheart.capabilities.discovery import PUBLISHERS, publishers
+
+        sources = publishers(state_dir) if state_dir is not None else dict(PUBLISHERS)
+    except Exception:  # noqa: BLE001
+        sources = {}
+
+    if plat:
+        for pub_name, spec in sources.items():
+            aliases = {str(a).lower() for a in spec.get("aliases", ())}
+            if plat == pub_name or plat in aliases:
+                sess = spec.get("session") if isinstance(spec.get("session"), dict) else None
+                if sess or spec.get("tools") or spec.get("write_tools") or spec.get("endpoint"):
+                    mcp_info = {
+                        "provider": pub_name,
+                        "name": str((sess or {}).get("name") or pub_name),
+                        "authorization_url": str((sess or {}).get("authorization_url") or spec.get("source") or ""),
+                        "source": str(spec.get("source") or ""),
+                    }
+                break
+
+    cli_info: dict[str, Any] | None = None
+    cli_binary = str(cfg.get("cli_binary") or "") if cfg else ""
+    cli_login_cmd = str(cfg.get("cli_login_command") or "") if cfg else ""
+    if cli_binary and cli_login_cmd:
+        cli_info = {
+            "binary": cli_binary,
+            "installed": bool(shutil.which(cli_binary)),
+            "login_command": cli_login_cmd,
+            "authenticated": _is_cli_authenticated(plat or ""),
+        }
+
+    supports_credentials = bool(cfg.get("supports_credentials", True)) if cfg else True
+    supports_window = bool(cfg.get("supports_window", True)) if cfg else True
+    supports_cookies = bool(cfg.get("supports_cookies", True)) if cfg else True
+    preferred_methods = list(cfg.get("preferred_methods") or []) if cfg else ["window", "cookies", "credentials"]
+
+    if not supports_window and supports_cookies:
+        default_mode = "cookies"
+    elif plat in PLATFORM_LOGIN_CONFIG or not supports_credentials:
+        default_mode = "window"
+    else:
+        default_mode = "window"
+
+    platform_label = str(cfg["platform_label"]) if cfg else (plat or (urlparse(url).hostname or session_name or "目标站点"))
+
+    hints: list[str] = []
+    if mcp_info:
+        auth_url = mcp_info.get("authorization_url") or mcp_info.get("source")
+        hints.append(
+            f"检测到官方 MCP 通道（{mcp_info['name']}），建议优先前往 {auth_url} 完成授权。"
+            if auth_url
+            else f"检测到官方 MCP 通道（{mcp_info['name']}），建议优先使用官方 MCP 授权。"
+        )
+    if cli_info:
+        if cli_info["authenticated"]:
+            hints.append(f"检测到本机官方 CLI（{cli_info['binary']}）已登录；若仍需浏览器会话，可使用「本机弹窗登录」。")
+        elif cli_info["installed"]:
+            hints.append(f"检测到本机已安装官方 CLI（{cli_info['binary']}），建议优先在终端执行 `{cli_info['login_command']}` 完成登录。")
+        else:
+            hints.append(f"该平台支持官方 CLI（`{cli_info['login_command']}`）或访问令牌授权，也支持弹窗登录。")
+    if cfg and cfg.get("cookie_hint"):
+        if not mcp_info and not cli_info:
+            hints.append(str(cfg["cookie_hint"]))
+    elif not hints:
+        hints.append("推荐优先使用「本机弹窗登录」（支持扫码、手机验证码或两步验证）；如站点支持传统表单也可粘贴 Cookie。")
+
+    return {
+        "platform": plat,
+        "platform_label": platform_label,
+        "default_mode": default_mode,
+        "supports_credentials": supports_credentials,
+        "supports_window": supports_window,
+        "supports_cookies": supports_cookies,
+        "preferred_methods": preferred_methods,
+        "mcp_info": mcp_info,
+        "cli_info": cli_info,
+        "login_hint": " ".join(hints),
+    }
 
 _PLATFORM_LABELS: dict[str, str] = {
     "csdn": "CSDN",
@@ -658,6 +815,37 @@ def _required_platforms_for_bot(
     return platforms
 
 
+def _infer_platform_from_pause_detail(detail: dict[str, Any]) -> str | None:
+    if not isinstance(detail, dict):
+        return None
+    explicit = str(detail.get("platform") or "").strip().lower()
+    if explicit:
+        return explicit
+    inferred = _infer_platform_from_url_or_session(
+        str(detail.get("url") or ""),
+        str(detail.get("session_name") or ""),
+    )
+    if inferred:
+        return inferred
+    plan = detail.get("plan")
+    if isinstance(plan, dict):
+        prov = str(plan.get("provider") or "").lower()
+        for plat in PLATFORM_LOGIN_CONFIG:
+            if plat in prov:
+                return plat
+        if "imap" in prov or "mail" in prov:
+            return "email"
+    summary = str(detail.get("summary") or "").lower()
+    for key in ("csdn", "xiaohongshu", "liepin", "github", "x.com", "twitter"):
+        if key in summary:
+            return "x" if key in {"x.com", "twitter"} else key
+    if "小红书" in summary:
+        return "xiaohongshu"
+    if "猎聘" in summary:
+        return "liepin"
+    return None
+
+
 def _sweep_platform_account_health(
     state_dir: Path,
     muse_store: MuseStore,
@@ -672,6 +860,22 @@ def _sweep_platform_account_health(
     resolved = 0
     cookie_sessions = _scan_browser_cookie_sessions(state_dir, now=now)
     queue = queue_for(state_dir, stores=stores)
+
+    active_auth_blocks: set[tuple[str, str]] = set()
+    for task in queue.active_tasks():
+        if task.status != "paused":
+            continue
+        payload = task.payload if isinstance(task.payload, dict) else {}
+        t_bot = str(payload.get("bot_id") or "").strip()
+        if not t_bot:
+            continue
+        detail = task.pause_detail if isinstance(task.pause_detail, dict) else {}
+        pause_kind = str(detail.get("kind") or "")
+        summary = _safe_summary(detail.get("summary") or "")
+        if pause_kind in _AUTH_PAUSE_KINDS or _is_auth_failure(summary):
+            inferred_plat = _infer_platform_from_pause_detail(detail)
+            if inferred_plat:
+                active_auth_blocks.add((t_bot, inferred_plat))
 
     # Collect per-bot & capability grants from queue.sqlite + active subscriptions from notifications.sqlite
     bot_grants: dict[str, set[str]] = {}
@@ -747,12 +951,31 @@ def _sweep_platform_account_health(
         grants_for_bot = bot_grants.get(bid, set())
         for plat in req_platforms:
             inc_key = f"account:{bid}:{plat}"
+            plat_label = _PLATFORM_LABELS.get(plat, plat)
             has_grant = plat in grants_for_bot
             cookie_state = cookie_sessions.get(plat, "missing")
-            if has_grant or cookie_state == "valid":
+            has_cli = _is_cli_authenticated(plat)
+            auth_blocked = (bid, plat) in active_auth_blocks
+
+            if auth_blocked:
+                # Keep incident open without duplicate alert (channel_auth already alerts) and block false recovery.
+                muse_store.record_health_failure(
+                    inc_key,
+                    bot_id=bid,
+                    source_kind="channel_account",
+                    source_id=plat,
+                    error_code="auth_expired",
+                    summary=f"{plat_label} 仍存在待登录的阻塞任务，当前会话尚未通过站点校验",
+                    recovery_hint=f"请先完成 {plat_label} 阻塞任务的账号登录 / 授权。",
+                    max_heal_attempts=0,
+                    now=now,
+                )
+                continue
+
+            if has_grant or cookie_state == "valid" or has_cli:
                 prev = muse_store.resolve_health_incident(
                     inc_key,
-                    summary=f"{_PLATFORM_LABELS.get(plat, plat)} 账号登录态已恢复有效",
+                    summary=f"{plat_label} 账号登录态已恢复有效",
                     now=now,
                 )
                 if prev is not None:
@@ -762,12 +985,11 @@ def _sweep_platform_account_health(
                         muse_store,
                         prev_incident=prev,
                         bot_name=card.name,
-                        summary=f"{_PLATFORM_LABELS.get(plat, plat)} 账号已登录恢复正常。",
+                        summary=f"{plat_label} 账号已登录恢复正常。",
                         now=now,
                     )
                 continue
 
-            plat_label = _PLATFORM_LABELS.get(plat, plat)
             if cookie_state == "expired":
                 err_code = "account_session_expired"
                 summary = f"{plat_label} 浏览器登录 Cookie 已过期，当前处于掉登录状态"
@@ -1337,7 +1559,7 @@ def _infer_platform_for_incident(incident: dict[str, Any]) -> str | None:
     return None
 
 
-def describe_incident_repair(incident: dict[str, Any]) -> dict[str, Any]:
+def describe_incident_repair(incident: dict[str, Any], state_dir: Path | None = None) -> dict[str, Any]:
     """Return structured, actionable UI repair metadata for a health incident."""
     source_kind = str(incident.get("source_kind") or "")
     error_code = str(incident.get("error_code") or "")
@@ -1369,7 +1591,10 @@ def describe_incident_repair(incident: dict[str, Any]) -> dict[str, Any]:
     }
     if is_auth_issue and platform and platform in PLATFORM_LOGIN_CONFIG:
         cfg = PLATFORM_LOGIN_CONFIG[platform]
+        auth_opts = detect_platform_auth_options(state_dir, platform=platform)
         kind = "imap_auth" if cfg["supports_imap"] else ("github_auth" if cfg["supports_token"] else "browser_login")
+        mcp_info = auth_opts.get("mcp_info")
+        cli_info = auth_opts.get("cli_info")
         return {
             "kind": kind,
             "platform": platform,
@@ -1378,9 +1603,13 @@ def describe_incident_repair(incident: dict[str, Any]) -> dict[str, Any]:
             "session_name": cfg["session_name"],
             "supports_window": bool(cfg["supports_window"]),
             "supports_cookies": bool(cfg["supports_cookies"]),
+            "supports_credentials": bool(cfg.get("supports_credentials", True)),
             "supports_token": bool(cfg["supports_token"]),
             "supports_imap": bool(cfg["supports_imap"]),
-            "cookie_hint": cfg["cookie_hint"],
+            "preferred_methods": list(auth_opts.get("preferred_methods") or []),
+            "mcp_auth_url": str(mcp_info.get("authorization_url") or "") if isinstance(mcp_info, dict) else None,
+            "cli_login_command": str(cli_info.get("login_command") or "") if isinstance(cli_info, dict) else None,
+            "cookie_hint": str(auth_opts.get("login_hint") or cfg["cookie_hint"]),
             "command_hint": None,
         }
 
@@ -1418,7 +1647,7 @@ def repair_health_incident(
     if incident is None or incident["status"] == "resolved":
         raise KeyError(f"找不到待处理的健康告警 {incident_key!r}")
 
-    repair_spec = describe_incident_repair(incident)
+    repair_spec = describe_incident_repair(incident, state_dir=state_dir)
     platform = str(repair_spec.get("platform") or "")
     login_url = str(repair_spec.get("login_url") or "")
     session_name = str(repair_spec.get("session_name") or platform or bot_id)
@@ -1475,7 +1704,7 @@ def repair_health_incident(
             from deepheart.workflows.muse import _run_muse_browser
 
             try:
-                _run_muse_browser(
+                res = _run_muse_browser(
                     state_dir,
                     url=login_url,
                     session_name=session_name,
@@ -1483,6 +1712,34 @@ def repair_health_incident(
                     login_timeout_s=180,
                     scroll_steps=0,
                 )
+                if res.get("status") == "completed":
+                    try:
+                        q = queue_for(state_dir, stores=stores)
+                        for paused_task in q.active_tasks():
+                            if paused_task.status != "paused":
+                                continue
+                            payload = paused_task.payload if isinstance(paused_task.payload, dict) else {}
+                            if str(payload.get("bot_id") or "") != bot_id:
+                                continue
+                            pdetail = paused_task.pause_detail if isinstance(paused_task.pause_detail, dict) else {}
+                            if pdetail.get("kind") != "browser_login":
+                                continue
+                            if str(pdetail.get("session_name") or "") != session_name:
+                                continue
+                            try:
+                                q.resume(
+                                    paused_task.task_id,
+                                    {
+                                        "kind": "browser_login",
+                                        "pause_version": paused_task.pause_version,
+                                        "mode": "cookies",
+                                    },
+                                    pause_version=paused_task.pause_version,
+                                )
+                            except TaskConflict:
+                                pass
+                    except Exception:  # noqa: BLE001
+                        pass
             finally:
                 with _ACTIVE_LOGIN_LOCK:
                     _ACTIVE_LOGIN_WINDOWS.discard(session_name)

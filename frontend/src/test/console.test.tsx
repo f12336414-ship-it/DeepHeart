@@ -279,6 +279,64 @@ it("shows a friendly completion message instead of expired alert when polling ge
   }
 });
 
+it("defaults CSDN browser_login (including legacy pause_detail) to window mode and hides password form", async () => {
+  const csdnTask = {
+    task_id: "csdn-legacy-login",
+    payload: { bot_id: "auto-csdn" },
+    status: "paused",
+    pause_version: 1,
+    pause_detail: { kind: "browser_login", url: "https://mp.csdn.net/mp_blog/creation/editor", session_name: "csdn-net" },
+  };
+  const fetch = vi.spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(Response.json(csdnTask))
+    .mockResolvedValueOnce(Response.json({ ...csdnTask, status: "queued" }));
+  try {
+    render(<ConnectionAuthorization taskId="csdn-legacy-login" />);
+    expect(await screen.findByText("https://mp.csdn.net/mp_blog/creation/editor")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "打开本机浏览器登录窗口" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "账号密码登录" })).toBeNull();
+    expect(screen.queryByLabelText("账号 / 邮箱 / 用户名")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "打开本机浏览器登录窗口" }));
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    const [, postInit] = fetch.mock.calls[1]!;
+    expect(JSON.parse(String(postInit?.body))).toEqual({
+      pause_version: 1,
+      mode: "window",
+    });
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("renders MCP and CLI priority callouts when pause_detail includes them", async () => {
+  const liepinTask = {
+    task_id: "liepin-mcp-login",
+    payload: { bot_id: "analyst" },
+    status: "paused",
+    pause_version: 1,
+    pause_detail: {
+      kind: "browser_login",
+      url: "https://www.liepin.com",
+      session_name: "liepin-com",
+      default_mode: "window",
+      supports_credentials: false,
+      mcp_info: { name: "猎聘求职 MCP", authorization_url: "https://www.liepin.com/mcp/auth" },
+      cli_info: { binary: "gh", login_command: "gh auth login" },
+    },
+  };
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json(liepinTask));
+  try {
+    render(<ConnectionAuthorization taskId="liepin-mcp-login" />);
+    expect(await screen.findByText(/优先方式：官方 MCP 授权/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "前往官方 MCP 授权" })).toHaveAttribute("href", "https://www.liepin.com/mcp/auth");
+    expect(screen.getByText("gh auth login")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "账号密码登录" })).toBeNull();
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
 describe("Theme state and <meta color-scheme> sync", () => {
   beforeEach(() => {
     localStorage.clear();

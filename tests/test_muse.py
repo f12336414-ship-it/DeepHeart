@@ -2232,6 +2232,117 @@ def test_proactive_qq_reply_routes_to_dafeiyu_and_blocks_false_heartbeat_approva
     assert "直接拍板推进" in ran.result["summary"]
 
 
+def test_csdn_pause_hides_credentials_and_muse_browser_rolls_back_bad_cookies(tmp_path):
+    import pytest
+    import shutil
+    import subprocess
+    from importlib.resources import files
+    from deepheart.scheduling.scheduler import queue_for
+    from deepheart.workflows.muse import _pause_for_browser_login, submit_browser_login
+
+    queue = queue_for(tmp_path)
+    queue.submit(
+        {"kind": "assistance", "bot_id": "auto-csdn", "request": "发 CSDN", "max_hops": 1, "snapshot_ids": []},
+        task_id="csdn-pause-meta",
+        pool="light",
+    )
+    lease = queue.claim("w-test", pool="light")
+    assert lease is not None
+    paused = _pause_for_browser_login(
+        queue,
+        lease,
+        url="https://mp.csdn.net/mp_blog/creation/editor",
+        session_name="csdn-net",
+        scroll_steps=0,
+        goal="在 CSDN 发布文章",
+        steps=[],
+        state_dir=tmp_path,
+    )
+    detail = paused.pause_detail or {}
+    assert detail["supports_credentials"] is False
+    assert detail["default_mode"] == "window"
+    assert "账号密码" not in detail["summary"]
+
+    with pytest.raises(ValueError, match="不支持账号密码登录"):
+        submit_browser_login(
+            queue,
+            tmp_path,
+            paused.task_id,
+            paused.pause_version,
+            mode="credentials",
+            username="u",
+            password="p",
+        )
+
+    node = shutil.which("node")
+    if node:
+        driver_dir = tmp_path / "stub-playwright"
+        driver_dir.mkdir()
+        (driver_dir / "index.js").write_text(
+            """
+const fs = require('node:fs');
+const path = require('node:path');
+exports.chromium = {
+  async launchPersistentContext(profileDir) {
+    const store = path.join(profileDir, 'cookies.json');
+    const load = () => (fs.existsSync(store) ? JSON.parse(fs.readFileSync(store, 'utf8')) : []);
+    const save = rows => fs.writeFileSync(store, JSON.stringify(rows));
+    const page = {
+      isClosed: () => false,
+      async goto() {},
+      async evaluate() {
+        return { final_url: 'https://passport.csdn.net/login', title: 'CSDN登录', text: '扫码登录', links: [], login_suspected: true };
+      },
+    };
+    return {
+      pages: () => [page],
+      newPage: async () => page,
+      cookies: async () => load(),
+      addCookies: async (items) => {
+        const cur = load();
+        for (const it of items) {
+          const idx = cur.findIndex(c => c.name === it.name);
+          if (idx >= 0) cur[idx] = it; else cur.push(it);
+        }
+        save(cur);
+      },
+      clearCookies: async () => save([]),
+      close: async () => {},
+    };
+  },
+};
+""",
+            encoding="utf-8",
+        )
+        profile_dir = tmp_path / "profile"
+        profile_dir.mkdir()
+        (profile_dir / "cookies.json").write_text(
+            json.dumps([{"name": "dc_tos", "value": "old"}]),
+            encoding="utf-8",
+        )
+        script_path = tmp_path / "muse_browser.cjs"
+        script_path.write_bytes(files("deepheart.capabilities.browser").joinpath("muse_browser.cjs").read_bytes())
+        cfg_path = tmp_path / "cfg.json"
+        cfg_path.write_text(
+            json.dumps({
+                "driver": str(driver_dir),
+                "browser": "/bin/true",
+                "profile": str(profile_dir),
+                "url": "https://mp.csdn.net/mp_blog/creation/editor",
+                "headed": False,
+                "mode": "inject_cookies",
+                "cookies": [{"name": "UserToken", "value": "bad", "domain": ".csdn.net", "path": "/"}],
+            }),
+            encoding="utf-8",
+        )
+        proc = subprocess.run([node, str(script_path), str(cfg_path)], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert out["status"] == "login_required"
+        final_cookies = json.loads((profile_dir / "cookies.json").read_text(encoding="utf-8"))
+        assert final_cookies == [{"name": "dc_tos", "value": "old"}]
+
+
+
 
 
 
