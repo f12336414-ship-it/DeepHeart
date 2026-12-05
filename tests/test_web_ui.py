@@ -1041,3 +1041,44 @@ def test_office_update_schedule_switches_to_24_7_and_wakes_sleeping_bot(tmp_path
         )
 
 
+def test_create_and_delete_bot_syncs_enabled_chat_endpoint_allowlist(tmp_path):
+    from deepheart.scheduling.conversations import Conversations
+
+    state = tmp_path / "state"
+    conv = Conversations(state)
+    conv.configure(
+        "qq-bind-1",
+        "qqapp",
+        "boss-1",
+        ["analyst"],
+        channel="qq",
+        new_binding=("analyst", b"sealed-qq-secret"),
+    )
+
+    app = create_app(state)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 5000)) as client:
+        ro_res = client.post(
+            "/api/v1/bots",
+            json={"name": "CSDN 专栏助手", "duty": "写技术教程并发布"},
+        )
+        assert ro_res.status_code == 201, ro_res.text
+        ro_id = ro_res.json()["bot_id"]
+
+        rw_res = client.post(
+            "/api/v1/bots",
+            json={"bot_id": "custom-coder", "name": "Dev Bot", "duty": "Write code", "tools": ["code"]},
+        )
+        assert rw_res.status_code == 201, rw_res.text
+
+        eps = {row["id"]: json.loads(row["bots"]) for row in conv.bindings()}
+        assert ro_id in eps["qq-bind-1"]
+        assert "custom-coder" not in eps["qq-bind-1"]
+
+        del_res = client.delete(f"/api/v1/bots/{ro_id}")
+        assert del_res.status_code == 200, del_res.text
+        assert del_res.json()["cleaned"]["chat_endpoints"] == 1
+        eps_after = {row["id"]: json.loads(row["bots"]) for row in conv.bindings()}
+        assert ro_id not in eps_after["qq-bind-1"]
+
+
+

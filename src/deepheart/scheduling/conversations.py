@@ -551,6 +551,49 @@ class Conversations:
             return None
         return row["binding"], row["channel"]
 
+    def grant_bot_on_enabled_endpoints(self, bot_id: str, *, channels: tuple[str, ...] = ("qq", "weixin")) -> list[str]:
+        """Authorize ``bot_id`` on every enabled private endpoint for the given channels."""
+        clean_bot = str(bot_id or "").strip()
+        if not clean_bot or not channels:
+            return []
+        placeholders = ",".join("?" for _ in channels)
+        updated: list[str] = []
+        with self.db.write() as con:
+            rows = con.execute(
+                f"""SELECT e.binding, e.bots
+                    FROM chat_endpoints e
+                    JOIN bindings b ON b.id = e.binding
+                    WHERE e.enabled = 1 AND length(b.sealed) > 0 AND b.channel IN ({placeholders})""",
+                tuple(channels),
+            ).fetchall()
+            for row in rows:
+                bots = json.loads(row["bots"])
+                if clean_bot not in bots:
+                    bots.append(clean_bot)
+                    con.execute("UPDATE chat_endpoints SET bots=? WHERE binding=?", (json.dumps(bots), row["binding"]))
+                updated.append(str(row["binding"]))
+        return updated
+
+    def revoke_bot_from_all_endpoints(self, bot_id: str) -> int:
+        """Remove ``bot_id`` from all private endpoint allowlists and web link grants."""
+        clean_bot = str(bot_id or "").strip()
+        if not clean_bot:
+            return 0
+        changed = 0
+        with self.db.write() as con:
+            rows = con.execute("SELECT binding, bots FROM chat_endpoints").fetchall()
+            for row in rows:
+                bots = json.loads(row["bots"])
+                if clean_bot in bots:
+                    filtered = [b for b in bots if b != clean_bot]
+                    con.execute(
+                        "UPDATE chat_endpoints SET bots=? WHERE binding=?",
+                        (json.dumps(filtered), row["binding"]),
+                    )
+                    changed += 1
+            con.execute("DELETE FROM notification_web_links WHERE bot=?", (clean_bot,))
+        return changed
+
     def binding_channel(self, binding: str) -> str | None:
         with self.db.connect() as con:
             row = con.execute(

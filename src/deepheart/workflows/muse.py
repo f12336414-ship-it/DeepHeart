@@ -741,6 +741,8 @@ def _register_or_update_custom_bot(
             card = registry.get(args.bot_id)
         if "chat_context" in task.payload:
             Conversations(state_dir).grant_bot_for_inbound(_chat_inbound_key(task), card.bot_id)
+        elif card.is_readonly_role and (state_dir / "notifications.sqlite").is_file():
+            Conversations(state_dir).grant_bot_on_enabled_endpoints(card.bot_id)
         return card, True
     raise ValueError(
         f"Bot @{args.bot_id} 已存在。已有 Bot 的系统提示词（system_prompt）和核心人设禁止通过对话直接修改，仅允许主人在本机控制台或 CLI 中修改。"

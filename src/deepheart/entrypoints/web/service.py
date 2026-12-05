@@ -1851,6 +1851,8 @@ class WebControlService:
                 color=req.color,
                 primary=True if req.primary else None,
             )
+        if registered.is_readonly_role and (self.state_dir / "notifications.sqlite").is_file():
+            Conversations(self.state_dir).grant_bot_on_enabled_endpoints(registered.bot_id)
         return self.get_bot(registered.bot_id)
 
     def update_bot_profile(self, bot_id: str, patch: UiProfilePatch) -> dict[str, Any]:
@@ -1936,6 +1938,11 @@ class WebControlService:
         deleted_card = registry.delete(bot_id)
         cleaned = MuseStore(self.state_dir).purge_bot(bot_id)
         profile_removed = self._profiles.remove(bot_id)
+        chat_endpoints_cleaned = (
+            Conversations(self.state_dir).revoke_bot_from_all_endpoints(bot_id)
+            if (self.state_dir / "notifications.sqlite").is_file()
+            else 0
+        )
         cap_grants = 0
         grants_db = CapabilityGrants(self.state_dir).db
         with grants_db.write() as conn:
@@ -1950,6 +1957,7 @@ class WebControlService:
                 **cleaned,
                 "ui_profile": int(profile_removed),
                 "capability_grants": cap_grants,
+                "chat_endpoints": chat_endpoints_cleaned,
             },
         }
 
