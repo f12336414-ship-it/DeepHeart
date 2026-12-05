@@ -36,6 +36,7 @@ import type {
   OfficeLiveSnapshot,
   OfficePlaybookResponse,
 } from "../api/types";
+import { useI18n, type MessageKey } from "../state/i18n";
 import { BotAvatar } from "./BotAvatar";
 import { OfficeCharacter } from "./OfficeCharacter";
 import { OfficeFloorPlan, type OfficeFilterMode } from "./OfficeFloorPlan";
@@ -52,15 +53,15 @@ interface OfficeWorkspaceProps {
   onError: (message: string | null) => void;
 }
 
-const STATE_BADGE: Record<OfficeBotState, { text: string; toneClass: string }> = {
-  working: { text: "干活中", toneClass: "is-working" },
-  evolving: { text: "自修升级", toneClass: "is-evolving" },
-  queued: { text: "排队开工", toneClass: "is-queued" },
-  needs_boss: { text: "等老板拍板", toneClass: "is-boss" },
-  slacking: { text: "摸鱼中", toneClass: "is-slacking" },
-  sleeping: { text: "下班睡觉", toneClass: "is-sleeping" },
-  error: { text: "卡壳报错", toneClass: "is-error" },
-  archived: { text: "已归档", toneClass: "is-archived" },
+const STATE_BADGE: Record<OfficeBotState, { textKey: MessageKey; toneClass: string }> = {
+  working: { textKey: "office.badge.working", toneClass: "is-working" },
+  evolving: { textKey: "office.badge.evolving", toneClass: "is-evolving" },
+  queued: { textKey: "office.badge.queued", toneClass: "is-queued" },
+  needs_boss: { textKey: "office.badge.needs_boss", toneClass: "is-boss" },
+  slacking: { textKey: "office.badge.slacking", toneClass: "is-slacking" },
+  sleeping: { textKey: "office.badge.sleeping", toneClass: "is-sleeping" },
+  error: { textKey: "office.badge.error", toneClass: "is-error" },
+  archived: { textKey: "office.badge.archived", toneClass: "is-archived" },
 };
 
 const ACTION_TYPE_LABEL: Record<string, string> = {
@@ -195,6 +196,7 @@ export function OfficeWorkspace({
   onRefreshBots,
   onError,
 }: OfficeWorkspaceProps) {
+  const { t } = useI18n();
   const [snapshot, setSnapshot] = useState<OfficeLiveSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
@@ -433,7 +435,7 @@ export function OfficeWorkspace({
   }, [personTab, selectedBot]);
 
   if (loading && !snapshot) {
-    return <div className="empty-state">正在推开办公室大门，查看每个 Bot 是在干活还是摸鱼…</div>;
+    return <div className="empty-state">{t("office.loading")}</div>;
   }
 
   const summary = snapshot?.summary;
@@ -447,30 +449,30 @@ export function OfficeWorkspace({
       data-motion-paused={motionPaused ? "true" : "false"}
     >
       {/* Top Boss Patrol Bar */}
-      <section className="office-patrol-bar" aria-label="老板巡视看板">
+      <section className="office-patrol-bar" aria-label={t("office.patrolAria")}>
         <div className="office-patrol-left">
           <div className="office-live-summary">
             <span className="office-live-beacon" aria-hidden="true" />
             <span role="status" aria-atomic="true" className="office-status-announce">
               {summary
-                ? `当前 ${summary.working} 位工位干活 · ${summary.slacking} 位工位摸鱼 · ${summary.sleeping} 位工位打盹${
-                    summary.needs_boss > 0 ? ` · ${summary.needs_boss} 位等老板拍板` : ""
-                  }${summary.error > 0 ? ` · ${summary.error} 位卡壳待修` : ""}`
-                : "正在同步工位实况…"}
+                ? `${t("office.summaryLine", { working: summary.working, slacking: summary.slacking, sleeping: summary.sleeping })}${
+                    summary.needs_boss > 0 ? t("office.summaryNeedsBoss", { count: summary.needs_boss }) : ""
+                  }${summary.error > 0 ? t("office.summaryError", { count: summary.error }) : ""}`
+                : t("office.syncing")}
             </span>
             <span className="office-clock-pill mono">
               <Cpu size={13} aria-hidden="true" />
-              本地时间 {snapshot?.local_time ?? "--:--"} · 在线执行线程 {summary?.online_workers ?? 0}
+              {t("office.clockWorkers", { time: snapshot?.local_time ?? "--:--", count: summary?.online_workers ?? 0 })}
             </span>
           </div>
 
-          <div className="office-filter-row" role="group" aria-label="工位状态筛选">
+          <div className="office-filter-row" role="group" aria-label={t("office.filterAria")}>
             {(
               [
-                ["all", `全部 (${summary?.total_active ?? 0})`],
-                ["working", `干活中 (${summary?.working ?? 0})`],
-                ["slacking", `摸鱼/休息 (${(summary?.slacking ?? 0) + (summary?.sleeping ?? 0)})`],
-                ["attention", `需关注 (${(summary?.needs_boss ?? 0) + (summary?.error ?? 0)})`],
+                ["all", t("office.filter.all", { count: summary?.total_active ?? 0 })],
+                ["working", t("office.filter.working", { count: summary?.working ?? 0 })],
+                ["slacking", t("office.filter.slacking", { count: (summary?.slacking ?? 0) + (summary?.sleeping ?? 0) })],
+                ["attention", t("office.filter.attention", { count: (summary?.needs_boss ?? 0) + (summary?.error ?? 0) })],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -490,7 +492,7 @@ export function OfficeWorkspace({
                 aria-pressed={showArchived}
                 onClick={() => setShowArchived((v) => !v)}
               >
-                显示归档 ({summary?.archived ?? 0})
+                {t("office.filter.archived", { count: summary?.archived ?? 0 })}
               </button>
             ) : null}
           </div>
@@ -500,7 +502,7 @@ export function OfficeWorkspace({
           {onOpenCreateBot ? (
             <button type="button" className="btn btn-primary" onClick={onOpenCreateBot}>
               <UserPlus size={14} aria-hidden="true" />
-              招聘员工
+              {t("office.hireBot")}
             </button>
           ) : null}
           <button
@@ -514,14 +516,14 @@ export function OfficeWorkspace({
                   const res = await api.checkOfficeHealth();
                   return res.office;
                 },
-                "已完成全员渠道与账号健康体检。",
+                t("office.healthAllDone"),
               )
             }
           >
             <HeartPulse size={14} aria-hidden="true" />
-            全员体检
+            {t("office.healthAll")}
           </button>
-          <div className="office-segmented" role="group" aria-label="视图模式">
+          <div className="office-segmented" role="group" aria-label={t("office.viewModeAria")}>
             <button
               type="button"
               className={`office-chip${viewMode === "rooms" ? " active" : ""}`}
@@ -529,7 +531,7 @@ export function OfficeWorkspace({
               onClick={() => setViewMode("rooms")}
             >
               <LayoutGrid size={14} aria-hidden="true" />
-              办公室全景
+              {t("office.viewRooms")}
             </button>
             <button
               type="button"
@@ -538,7 +540,7 @@ export function OfficeWorkspace({
               onClick={() => setViewMode("table")}
             >
               <Table2 size={14} aria-hidden="true" />
-              考勤列表
+              {t("office.viewTable")}
             </button>
           </div>
           <button
@@ -547,12 +549,12 @@ export function OfficeWorkspace({
             onClick={() => setMotionPaused((v) => !v)}
           >
             {motionPaused ? <Play size={14} aria-hidden="true" /> : <Pause size={14} aria-hidden="true" />}
-            {motionPaused ? "开启动效" : "暂停动效"}
+            {motionPaused ? t("office.motionResume") : t("office.motionPause")}
           </button>
           <button
             type="button"
             className="btn btn-icon"
-            aria-label="刷新办公室实况"
+            aria-label={t("office.refreshAria")}
             onClick={() => void loadSnapshot()}
           >
             <RefreshCw size={14} aria-hidden="true" />
@@ -566,14 +568,14 @@ export function OfficeWorkspace({
           {viewMode === "table" ? (
             <div className="office-table-card">
               <table className="office-attendance-table">
-                <caption>员工工位实时考勤表</caption>
+                <caption>{t("office.table.caption")}</caption>
                 <thead>
                   <tr>
-                    <th scope="col">员工</th>
-                    <th scope="col">当前状态</th>
-                    <th scope="col">此刻在做 / 摸鱼动态</th>
-                    <th scope="col">今日产出</th>
-                    <th scope="col">下轮闹钟</th>
+                    <th scope="col">{t("office.table.employee")}</th>
+                    <th scope="col">{t("office.table.state")}</th>
+                    <th scope="col">{t("office.table.activity")}</th>
+                    <th scope="col">{t("office.table.output")}</th>
+                    <th scope="col">{t("office.table.nextWake")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -596,17 +598,21 @@ export function OfficeWorkspace({
                           </button>
                         </th>
                         <td>
-                          <span className={`office-state-pill ${badge.toneClass}`}>{badge.text}</span>
+                          <span className={`office-state-pill ${badge.toneClass}`}>{t(badge.textKey)}</span>
                         </td>
                         <td>
                           <div style={{ fontWeight: 600 }}>{bot.activity_label}</div>
                           <div className="muted" style={{ fontSize: "0.78rem" }}>{bot.speech_bubble}</div>
                         </td>
                         <td className="mono" style={{ fontSize: "0.8rem" }}>
-                          发帖 {bot.today_stats.posts} · 互动 {bot.today_stats.engagements} · 摸鱼 {bot.today_stats.rests}
+                          {t("office.table.statsRow", {
+                            posts: bot.today_stats.posts,
+                            engagements: bot.today_stats.engagements,
+                            rests: bot.today_stats.rests,
+                          })}
                         </td>
                         <td className="mono" style={{ fontSize: "0.8rem" }}>
-                          {bot.heartbeat?.enabled ? formatCountdown(bot.heartbeat.next_run_in_seconds) : "按需派单"}
+                          {bot.heartbeat?.enabled ? formatCountdown(bot.heartbeat.next_run_in_seconds) : t("office.onDemand")}
                         </td>
                       </tr>
                     );
@@ -628,41 +634,41 @@ export function OfficeWorkspace({
           )}
 
           {/* Slim Room & Telemetry HUD Footer under the Floor Plan */}
-          <div className="office-hud-footer" aria-label="办公室遥测概览">
+          <div className="office-hud-footer" aria-label={t("office.hudAria")}>
             <div className="office-hud-item">
               <span className="office-hud-dot is-work" aria-hidden="true" />
-              <span>工位干活</span>
+              <span>{t("office.hud.working")}</span>
               <strong className="mono">{summary?.working ?? 0}</strong>
             </div>
             <div className="office-hud-item">
               <span className="office-hud-dot is-alert" aria-hidden="true" />
-              <span>拍板 / 报错</span>
+              <span>{t("office.hud.alert")}</span>
               <strong className="mono">{(summary?.needs_boss ?? 0) + (summary?.error ?? 0)}</strong>
             </div>
             <div className="office-hud-item">
               <span className="office-hud-dot is-lounge" aria-hidden="true" />
-              <span>工位摸鱼</span>
+              <span>{t("office.hud.slacking")}</span>
               <strong className="mono">{summary?.slacking ?? 0}</strong>
             </div>
             <div className="office-hud-item">
               <span className="office-hud-dot is-sleep" aria-hidden="true" />
-              <span>工位打盹</span>
+              <span>{t("office.hud.sleeping")}</span>
               <strong className="mono">{summary?.sleeping ?? 0}</strong>
             </div>
             <div className="office-hud-item office-hud-item--right">
-              <span>0-token 探针</span>
+              <span>{t("office.hud.probes")}</span>
               <strong className="mono">{(snapshot?.probes ?? []).length}</strong>
               <span aria-hidden="true">·</span>
-              <span>协同任务单</span>
+              <span>{t("office.hud.delegations")}</span>
               <strong className="mono">{(snapshot?.delegations ?? []).length}</strong>
             </div>
           </div>
         </div>
 
         {/* Center/Right Col 2: Dedicated Per-Employee Interactive Action Desk */}
-        <aside className="office-side-column" aria-label="员工个人操作台">
+        <aside className="office-side-column" aria-label={t("office.sideAria")}>
           {selectedBot ? (
-            <section className="office-detail-card" aria-label={`${selectedBot.name} 实时档案`}>
+            <section className="office-detail-card" aria-label={t("office.detailCardAria", { name: selectedBot.name })}>
               <div className="office-detail-head">
                 <OfficeCharacter
                   botId={selectedBot.bot_id}
@@ -675,7 +681,7 @@ export function OfficeWorkspace({
                   <div className="row-inline" style={{ justifyContent: "space-between", width: "100%" }}>
                     <h2 style={{ margin: 0, fontSize: "1.02rem" }}>{selectedBot.name}</h2>
                     <span className={`office-state-pill ${STATE_BADGE[selectedBot.state].toneClass}`}>
-                      {STATE_BADGE[selectedBot.state].text}
+                      {t(STATE_BADGE[selectedBot.state].textKey)}
                     </span>
                   </div>
                   <div className="mono muted" style={{ fontSize: "0.75rem" }}>
@@ -706,7 +712,7 @@ export function OfficeWorkspace({
                     }
                   >
                     <Star size={13} aria-hidden="true" />
-                    设为主助手
+                    {t("office.btn.setPrimary")}
                   </button>
                 ) : null}
                 <button
@@ -734,12 +740,12 @@ export function OfficeWorkspace({
                   {selectedBot.status === "active" ? (
                     <>
                       <Archive size={13} aria-hidden="true" />
-                      归档放假
+                      {t("office.btn.archive")}
                     </>
                   ) : (
                     <>
                       <ArchiveRestore size={13} aria-hidden="true" />
-                      复活返岗
+                      {t("office.btn.revive")}
                     </>
                   )}
                 </button>
@@ -759,11 +765,11 @@ export function OfficeWorkspace({
                   }
                 >
                   <Activity size={13} aria-hidden="true" />
-                  一键体检
+                  {t("office.btn.healthCheck")}
                 </button>
                 <button type="button" className="btn" onClick={() => onSelectBot(selectedBot.bot_id)}>
                   <ExternalLink size={13} aria-hidden="true" />
-                  独立对话页
+                  {t("office.btn.chatPage")}
                 </button>
                 {canDeleteBot(selectedBot) ? (
                   <button
@@ -775,7 +781,7 @@ export function OfficeWorkspace({
                     }
                   >
                     <Trash2 size={13} aria-hidden="true" />
-                    删除
+                    {t("common.delete")}
                   </button>
                 ) : null}
               </div>
@@ -783,8 +789,7 @@ export function OfficeWorkspace({
               {confirmDeleteBotId === selectedBot.bot_id && canDeleteBot(selectedBot) ? (
                 <div className="office-delete-confirm" role="alert">
                   <div style={{ fontSize: "0.78rem", lineHeight: 1.45 }}>
-                    确认彻底删除「<strong>{selectedBot.name}</strong>」(<span className="mono">@{selectedBot.bot_id}</span>
-                    )？将一并清理其定时巡航、渠道探针、健康告警与外观配置，且不可恢复。
+                    {t("office.deleteConfirm", { name: selectedBot.name, id: selectedBot.bot_id })}
                   </div>
                   <div className="row-inline" style={{ gap: 6 }}>
                     <button
@@ -805,7 +810,7 @@ export function OfficeWorkspace({
                         )
                       }
                     >
-                      确认彻底删除
+                      {t("common.confirmDelete")}
                     </button>
                     <button
                       type="button"
@@ -813,17 +818,17 @@ export function OfficeWorkspace({
                       disabled={Boolean(busyTaskId)}
                       onClick={() => setConfirmDeleteBotId(null)}
                     >
-                      取消
+                      {t("common.cancel")}
                     </button>
                   </div>
                 </div>
               ) : null}
 
               {selectedBot.health && selectedBot.health.incidents.length > 0 ? (
-                <section className="office-health-alert-box" aria-label="员工健康告警">
+                <section className="office-health-alert-box" aria-label={t("office.health.alertAria")}>
                   <div className="office-pending-head">
                     <strong>
-                      {selectedBot.health.status === "sick" ? "🤒 员工生病待救" : "🩺 后台自动恢复中"} (
+                      {selectedBot.health.status === "sick" ? t("office.health.sick") : t("office.health.healing")} (
                       {selectedBot.health.incidents.length})
                     </strong>
                     <span className="muted" style={{ fontSize: "0.73rem" }}>
@@ -1122,9 +1127,9 @@ export function OfficeWorkspace({
 
               {/* Pinned Pending Boss Decisions (Always visible regardless of tab) */}
               {selectedBot.pending_tasks.length > 0 ? (
-                <section className="office-pending-section" aria-label="待老板拍板处理">
+                <section className="office-pending-section" aria-label={t("office.pending.title", { count: selectedBot.pending_tasks.length })}>
                   <div className="office-pending-head">
-                    <strong>待老板拍板处理 ({selectedBot.pending_tasks.length})</strong>
+                    <strong>{t("office.pending.title", { count: selectedBot.pending_tasks.length })}</strong>
                     <span className="muted" style={{ fontSize: "0.75rem" }}>
                       {formatPolicyHint(snapshot?.pause_policy)}
                     </span>
@@ -1302,13 +1307,13 @@ export function OfficeWorkspace({
               ) : null}
 
               {/* 4 Interactive Per-Person Tabs */}
-              <div className="office-person-tabs" role="tablist" aria-label="员工个人功能面板">
+              <div className="office-person-tabs" role="tablist" aria-label={t("office.tabsAria")}>
                 {(
                   [
-                    ["dispatch", "直接交代活"],
-                    ["coop", "协作与作息"],
-                    ["persona", "人设与能力"],
-                    ["logs", `工作日志 (${selectedBot.recent_activities.length})`],
+                    ["dispatch", t("office.tab.dispatch")],
+                    ["coop", t("office.tab.coop")],
+                    ["persona", t("office.tab.persona")],
+                    ["logs", t("office.tab.logs", { count: selectedBot.recent_activities.length })],
                   ] as const
                 ).map(([tabKey, label]) => (
                   <button
@@ -1329,7 +1334,7 @@ export function OfficeWorkspace({
                   <div className="office-detail-speech">
                     <div className="row-inline" style={{ justifyContent: "space-between", marginBottom: 4 }}>
                       <span style={{ fontWeight: 600, fontSize: "0.82rem" }}>
-                        当前动态：{selectedBot.activity_label}
+                        {t("office.currentActivity", { label: selectedBot.activity_label })}
                       </span>
                       {selectedBot.current_task?.wake_source && WAKE_SOURCE_LABEL[selectedBot.current_task.wake_source] ? (
                         <span className="office-wake-pill">
@@ -1359,15 +1364,15 @@ export function OfficeWorkspace({
                       }}
                     >
                       <label className="office-form-field">
-                        <span>给 {selectedBot.name} 直接下达任务（派后即去工位开工）</span>
+                        <span>{t("office.assignPromptLabel", { name: selectedBot.name })}</span>
                         <textarea
                           className="input office-textarea"
                           rows={2}
                           disabled={selectedBot.status !== "active" || Boolean(busyTaskId)}
                           placeholder={
                             selectedBot.status === "active"
-                              ? `例如：帮我查一下 GitHub 今天最火的 Agent 项目，整理 3 条亮点…`
-                              : "当前员工已归档，请先点击上方「复活返岗」"
+                              ? t("office.assignPromptPlaceholder")
+                              : t("office.assignArchivedPlaceholder")
                           }
                           value={quickTaskText}
                           onChange={(e) => setQuickTaskText(e.target.value)}
@@ -1399,10 +1404,10 @@ export function OfficeWorkspace({
                           >
                             <RotateCw size={14} aria-hidden="true" />
                             {busyTaskId === `wake:${selectedBot.bot_id}`
-                              ? "唤醒中..."
+                              ? t("office.wakeBusy")
                               : selectedBot.state === "error"
-                              ? "立即重试恢复"
-                              : "立即唤醒巡航"}
+                              ? t("office.wakeRetry")
+                              : t("office.wakeNow")}
                           </button>
                         ) : <span />}
                         <button
@@ -1411,7 +1416,7 @@ export function OfficeWorkspace({
                           disabled={selectedBot.status !== "active" || !quickTaskText.trim() || Boolean(busyTaskId)}
                         >
                           <Send size={14} aria-hidden="true" />
-                          直接派活
+                          {t("office.assignSubmit")}
                         </button>
                       </div>
                     </form>
@@ -1420,7 +1425,7 @@ export function OfficeWorkspace({
                       <strong>@{selectedBot.bot_id}</strong> 属于代码仓级研发角色，请从独立任务页指定本地仓库与测试命令。
                       <div style={{ marginTop: 8 }}>
                         <button type="button" className="btn btn-primary" onClick={() => onSelectBot(selectedBot.bot_id)}>
-                          前往发起代码 / 审查任务
+                          {t("office.btn.chatPage")}
                         </button>
                       </div>
                     </div>
@@ -1429,19 +1434,19 @@ export function OfficeWorkspace({
                   <div className="office-stats-grid">
                     <div className="office-stat-box">
                       <span className="office-stat-num">{selectedBot.today_stats.posts}</span>
-                      <span className="office-stat-label">今日发帖</span>
+                      <span className="office-stat-label">{t("office.stat.posts")}</span>
                     </div>
                     <div className="office-stat-box">
                       <span className="office-stat-num">{selectedBot.today_stats.engagements}</span>
-                      <span className="office-stat-label">今日互动</span>
+                      <span className="office-stat-label">{t("office.stat.engagements")}</span>
                     </div>
                     <div className="office-stat-box">
                       <span className="office-stat-num">{selectedBot.today_stats.browses}</span>
-                      <span className="office-stat-label">今日调研</span>
+                      <span className="office-stat-label">{t("office.stat.browses")}</span>
                     </div>
                     <div className="office-stat-box">
                       <span className="office-stat-num">{selectedBot.today_stats.rests}</span>
-                      <span className="office-stat-label">今日摸鱼</span>
+                      <span className="office-stat-label">{t("office.stat.rests")}</span>
                     </div>
                   </div>
                 </div>
@@ -1623,7 +1628,7 @@ export function OfficeWorkspace({
                         </select>
                       </label>
                       <label className="office-form-field">
-                        <span>员工人设与工作指令 (System Prompt)</span>
+                        <span>{t("office.persona.promptLabel")}</span>
                         <textarea
                           className="input office-textarea"
                           rows={5}
@@ -1642,11 +1647,11 @@ export function OfficeWorkspace({
                       ) : null}
                       <div className="row-inline" style={{ justifyContent: "space-between" }}>
                         <span className="muted mono" style={{ fontSize: "0.74rem" }}>
-                          {selectedBot.playbook ? `Playbook v${selectedBot.playbook.version}` : "暂无 Playbook"}
+                          {selectedBot.playbook ? `Playbook v${selectedBot.playbook.version}` : "—"}
                         </span>
                         <button type="submit" className="btn btn-primary" disabled={Boolean(busyTaskId)}>
                           <Sparkles size={14} aria-hidden="true" />
-                          保存新版本并生效
+                          {t("office.persona.saveBtn")}
                         </button>
                       </div>
                     </form>
@@ -1654,7 +1659,7 @@ export function OfficeWorkspace({
 
                   <form
                     className="office-playbook-box"
-                    aria-label="运营手册编辑器"
+                    aria-label={t("office.playbook.formAria")}
                     onSubmit={(e) => {
                       e.preventDefault();
                       const text = playbookDraft.trim();
@@ -1679,18 +1684,18 @@ export function OfficeWorkspace({
                     <div className="row-inline" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
                       <div className="row-inline" style={{ gap: 6 }}>
                         <BookOpen size={14} aria-hidden="true" />
-                        <strong style={{ fontSize: "0.82rem" }}>运营手册与发帖/事件规则 (Playbook)</strong>
+                        <strong style={{ fontSize: "0.82rem" }}>{t("office.playbook.heading")}</strong>
                       </div>
                       <span className="badge mono" style={{ fontSize: "0.71rem" }}>
                         {playbookData?.current
                           ? `v${playbookData.current.version} · ${playbookData.current.source}`
                           : selectedBot.playbook
                           ? `v${selectedBot.playbook.version}`
-                          : "尚未创建"}
+                          : "—"}
                       </span>
                     </div>
                     <div className="muted" style={{ fontSize: "0.74rem", lineHeight: 1.45 }}>
-                      直接决定公开发帖语气/语言、自主换赛道打法，以及收到新邮件/事件时怎么总结或过滤。改完即生效，无需改代码。
+                      {t("office.playbook.hint")}
                     </div>
                     <div className="office-quick-chips">
                       {PLAYBOOK_TONE_PRESETS.map((preset) => (
@@ -1709,23 +1714,23 @@ export function OfficeWorkspace({
                       ))}
                     </div>
                     {loadingPlaybook && !playbookData ? (
-                      <div className="muted" style={{ fontSize: "0.78rem" }}>正在读取当前运营手册…</div>
+                      <div className="muted" style={{ fontSize: "0.78rem" }}>{t("common.loading")}</div>
                     ) : null}
                     <label className="office-form-field">
-                      <span>运营手册与发帖语气 (Playbook)</span>
+                      <span>{t("office.playbook.fieldLabel")}</span>
                       <textarea
                         className="input office-textarea mono"
                         rows={7}
-                        placeholder="写明发帖语气/语言风格、平台打法，或收到邮件/事件时的摘要与过滤规则…"
+                        placeholder={t("office.playbook.placeholder")}
                         value={playbookDraft}
                         onChange={(e) => setPlaybookDraft(e.target.value)}
                       />
                     </label>
                     <label className="office-form-field">
-                      <span>本次修改说明（可选）</span>
+                      <span>{t("office.playbook.reasonLabel")}</span>
                       <input
                         className="input"
-                        placeholder="例如：改为中文犀利吐槽语气 / 开启广告邮件过滤"
+                        placeholder={t("office.playbook.reasonPlaceholder")}
                         maxLength={300}
                         value={playbookReason}
                         onChange={(e) => setPlaybookReason(e.target.value)}
@@ -1752,7 +1757,7 @@ export function OfficeWorkspace({
                         }
                       >
                         <RotateCcw size={13} aria-hidden="true" />
-                        回滚上一版
+                        {t("office.playbook.rollback")}
                       </button>
                       <button
                         type="submit"
@@ -1760,7 +1765,7 @@ export function OfficeWorkspace({
                         disabled={Boolean(busyTaskId) || !playbookDraft.trim()}
                       >
                         <Sparkles size={14} aria-hidden="true" />
-                        保存运营手册并生效
+                        {t("office.playbook.save")}
                       </button>
                     </div>
                   </form>
@@ -1787,7 +1792,7 @@ export function OfficeWorkspace({
                       ))}
                     </ul>
                   ) : (
-                    <div className="office-zone-empty">这位员工今天还没留下活动日志。</div>
+                    <div className="office-zone-empty">{t("office.logs.empty")}</div>
                   )}
                 </div>
               ) : null}
@@ -1805,12 +1810,12 @@ export function OfficeWorkspace({
         </aside>
 
         {/* Col 3: Telemetry & All-Channel Event Stream */}
-        <div className="office-ops-column" aria-label="全渠道与实况监控">
-          <section className="office-zone office-zone--channels" aria-label="全渠道探针与派单协同">
+        <div className="office-ops-column" aria-label={t("office.channels.heading")}>
+          <section className="office-zone office-zone--channels" aria-label={t("office.channels.heading")}>
             <header className="office-zone-head">
               <div className="office-zone-title">
                 <Radio size={16} aria-hidden="true" />
-                <h2>全渠道探针与派单协同</h2>
+                <h2>{t("office.channels.heading")}</h2>
                 <span className="badge">{(snapshot?.probes ?? []).length}</span>
               </div>
               <button
@@ -1819,7 +1824,7 @@ export function OfficeWorkspace({
                 onClick={() => setShowAddProbe((v) => !v)}
               >
                 <Plus size={14} aria-hidden="true" />
-                {showAddProbe ? "收起表单" : "接入新渠道探针"}
+                {showAddProbe ? t("office.channels.collapseProbe") : t("office.channels.addProbe")}
               </button>
             </header>
 
@@ -2030,7 +2035,7 @@ export function OfficeWorkspace({
 
             <div className="office-channel-columns">
               <div className="office-channel-block">
-                <h3 className="office-subheading">0-token 渠道监听器</h3>
+                <h3 className="office-subheading">{t("office.channels.probesSub")}</h3>
                 {(snapshot?.probes ?? []).length > 0 ? (
                   <ul className="office-probe-list">
                     {(snapshot?.probes ?? []).map((probe) => (
@@ -2105,7 +2110,7 @@ export function OfficeWorkspace({
               <div className="office-channel-block">
                 <h3 className="office-subheading">
                   <GitBranch size={13} aria-hidden="true" style={{ marginRight: 4, verticalAlign: "-2px" }} />
-                  总管 ↔ 专职任务单流转
+                  {t("office.channels.delegationsSub")}
                 </h3>
                 {(snapshot?.delegations ?? []).length > 0 ? (
                   <ul className="office-probe-list">
@@ -2134,9 +2139,9 @@ export function OfficeWorkspace({
             </div>
           </section>
 
-          <section className="office-feed-card" aria-label="全员实况动态播报">
+          <section className="office-feed-card" aria-label={t("office.channels.feedHeading", { count: snapshot?.recent_feed.length ?? 0 })}>
             <h2 className="office-subheading" style={{ marginTop: 0 }}>
-              全员自主巡航播报 ({snapshot?.recent_feed.length ?? 0})
+              {t("office.channels.feedHeading", { count: snapshot?.recent_feed.length ?? 0 })}
             </h2>
             {snapshot && snapshot.recent_feed.length > 0 ? (
               <ul className="office-timeline-list">

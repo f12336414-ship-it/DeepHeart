@@ -1,5 +1,6 @@
 import { useMemo, useState, type CSSProperties } from "react";
 import type { OfficeBotSnapshot, OfficeBotState, OfficeDelegationItem } from "../api/types";
+import { useI18n, type MessageKey } from "../state/i18n";
 import { OfficeCharacter } from "./OfficeCharacter";
 
 export type OfficeFilterMode = "all" | "working" | "slacking" | "attention";
@@ -25,26 +26,26 @@ const WORKSTATION_SLOTS: readonly FloorSlot[] = [
   { x: 654, y: 536 },
 ];
 
-const STATE_BADGE_TEXT: Record<OfficeBotState, string> = {
-  working: "干活中",
-  evolving: "自修中",
-  queued: "排队中",
-  needs_boss: "等拍板",
-  slacking: "摸鱼中",
-  sleeping: "打盹中",
-  error: "卡壳待修",
-  archived: "已归档",
+const STATE_BADGE_KEYS: Record<OfficeBotState, MessageKey> = {
+  working: "office.badge.working",
+  evolving: "office.badge.evolving",
+  queued: "office.badge.queued",
+  needs_boss: "office.badge.needs_boss",
+  slacking: "office.badge.slacking",
+  sleeping: "office.badge.sleeping",
+  error: "office.badge.error",
+  archived: "office.badge.archived",
 };
 
-const STATE_PILL_LABEL: Record<OfficeBotState, string> = {
-  working: "⚡ 干活中",
-  queued: "⏳ 排队中",
-  evolving: "🧬 自修中",
-  needs_boss: "✋ 等拍板",
-  slacking: "☕ 摸鱼中",
-  sleeping: "🌙 打盹中",
-  error: "⚠ 报错",
-  archived: "已归档",
+const STATE_PILL_KEYS: Record<OfficeBotState, MessageKey> = {
+  working: "office.pill.working",
+  queued: "office.pill.queued",
+  evolving: "office.pill.evolving",
+  needs_boss: "office.pill.needs_boss",
+  slacking: "office.pill.slacking",
+  sleeping: "office.pill.sleeping",
+  error: "office.pill.error",
+  archived: "office.pill.archived",
 };
 
 interface DeskTheme {
@@ -286,6 +287,7 @@ export function OfficeFloorPlan({
   generatedAt,
   onSelectBot,
 }: OfficeFloorPlanProps) {
+  const { t } = useI18n();
   const [hoveredBotId, setHoveredBotId] = useState<string | null>(null);
 
   const activeBots = useMemo(() => bots.filter((b) => b.state !== "archived"), [bots]);
@@ -592,12 +594,12 @@ export function OfficeFloorPlan({
 
         {/* Layer 2: Semantic Room Landmarks & Signs */}
         <div className="office-room-landmarks">
-          <section className="office-room-sign office-room-sign--work" aria-label="全员工位区">
-            <span className="office-room-title">全员工位区 · 严禁离岗</span>
+          <section className="office-room-sign office-room-sign--work" aria-label={t("office.room.workAria")}>
+            <span className="office-room-title">{t("office.room.work")}</span>
             <span className="badge">{activeBots.length}</span>
           </section>
-          <section className="office-room-sign office-room-sign--alert" aria-label="蟹老板总控台与算力机房">
-            <span className="office-room-title">蟹老板总控台 · 机房</span>
+          <section className="office-room-sign office-room-sign--alert" aria-label={t("office.room.alertAria")}>
+            <span className="office-room-title">{t("office.room.alert")}</span>
             <span className="badge">{alertCount}</span>
           </section>
         </div>
@@ -634,7 +636,7 @@ export function OfficeFloorPlan({
                   } as CSSProperties
                 }
                 aria-pressed={isSelected}
-                aria-label={`${bot.name} (${STATE_BADGE_TEXT[bot.state]}): ${bot.activity_label}`}
+                aria-label={`${bot.name} (${t(STATE_BADGE_KEYS[bot.state])}): ${bot.activity_label}`}
                 onClick={() => onSelectBot(bot.bot_id)}
                 onMouseEnter={() => setHoveredBotId(bot.bot_id)}
                 onMouseLeave={() => setHoveredBotId((prev) => (prev === bot.bot_id ? null : prev))}
@@ -657,7 +659,7 @@ export function OfficeFloorPlan({
 
                 <span className={`office-actor-plate office-actor-plate--${bot.state}`}>
                   {bot.ui_profile.primary ? (
-                    <span className="office-actor-star" aria-label="主助手">
+                    <span className="office-actor-star" aria-label={t("sidebar.primaryAssistant")}>
                       ★
                     </span>
                   ) : null}
@@ -673,10 +675,10 @@ export function OfficeFloorPlan({
                   }`}
                 >
                   {bot.health?.status === "sick"
-                    ? "🤒 生病求救"
+                    ? t("office.pill.sick")
                     : bot.health?.status === "healing" && bot.state !== "working" && bot.state !== "queued"
-                      ? "🩺 自愈中"
-                      : STATE_PILL_LABEL[bot.state]}
+                      ? t("office.pill.healing")
+                      : t(STATE_PILL_KEYS[bot.state])}
                 </span>
               </button>
             );
@@ -685,10 +687,10 @@ export function OfficeFloorPlan({
       </div>
 
       {showArchived && archivedBots.length > 0 ? (
-        <section className="office-zone office-zone--archived" aria-label="已归档长假区">
+        <section className="office-zone office-zone--archived" aria-label={t("office.room.archivedAria")}>
           <header className="office-zone-head">
             <div className="office-zone-title">
-              <h2>长假归档区（不在办公室工位）</h2>
+              <h2>{t("office.room.archived")}</h2>
               <span className="badge">{archivedBots.length}</span>
             </div>
           </header>

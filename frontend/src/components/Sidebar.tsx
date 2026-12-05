@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Archive, ArchiveRestore, Blocks, Brain, Building2, FileUp, Inbox, Layers, Plug, Plus, Settings, Star, Users } from "lucide-react";
 import type { BotSummary, HealthInfo } from "../api/types";
+import { useI18n } from "../state/i18n";
 import type { CenterView, LiveConnectionState } from "../state/useConsoleState";
 import { BotAvatar, type AvatarStateTone } from "./BotAvatar";
 
@@ -52,6 +53,7 @@ export function Sidebar({
   onSetPrimaryBot,
   onToggleArchiveBot,
 }: SidebarProps) {
+  const { t } = useI18n();
   const [showArchived, setShowArchived] = useState(false);
 
   const activeBots = bots
@@ -61,16 +63,16 @@ export function Sidebar({
 
   if (compactRail && !mobileOpen) {
     return (
-      <aside className="sidebar-rail sidebar-rail--compact" aria-label="工作区快捷导航">
+      <aside className="sidebar-rail sidebar-rail--compact" aria-label={t("sidebar.railAria")}>
         <div className="compact-rail-top">
-          <div className="compact-brand" title="DeepHeart 办公室控制台">
+          <div className="compact-brand" title={t("sidebar.brandTitle")}>
             DH
           </div>
           <button
             type="button"
             className="btn btn-primary compact-rail-btn"
-            title="新建 Bot (Ctrl+N)"
-            aria-label="新建 Bot"
+            title={t("sidebar.newBotRailTitle")}
+            aria-label={t("sidebar.newBot")}
             onClick={onOpenCreateBot}
           >
             <Plus size={17} aria-hidden="true" />
@@ -78,21 +80,21 @@ export function Sidebar({
           <button
             type="button"
             className="btn compact-rail-btn"
-            title="导入配方 JSON"
-            aria-label="导入配方"
+            title={t("sidebar.importTitle")}
+            aria-label={t("sidebar.importAria")}
             onClick={onOpenImportRecipe}
           >
             <FileUp size={16} aria-hidden="true" />
           </button>
         </div>
 
-        <nav className="compact-rail-nav scroller" aria-label="主视图切换">
+        <nav className="compact-rail-nav scroller" aria-label={t("sidebar.navAria")}>
           <button
             type="button"
             className={`compact-rail-pill${centerView.kind === "office" ? " active" : ""}`}
             aria-current={centerView.kind === "office" ? "page" : undefined}
-            aria-label="办公室实况"
-            title="办公室实况"
+            aria-label={t("sidebar.nav.office")}
+            title={t("sidebar.nav.office")}
             onClick={() => onSelectView({ kind: "office" })}
           >
             <Building2 size={18} aria-hidden="true" />
@@ -100,8 +102,8 @@ export function Sidebar({
           <button
             type="button"
             className={`compact-rail-pill${centerView.kind === "all" ? " active" : ""}`}
-            aria-label="全部任务流"
-            title="全部任务流"
+            aria-label={t("sidebar.nav.all")}
+            title={t("sidebar.nav.all")}
             onClick={() => onSelectView({ kind: "all" })}
           >
             <Layers size={18} aria-hidden="true" />
@@ -111,16 +113,16 @@ export function Sidebar({
             href="/community"
             target="_blank"
             rel="noreferrer"
-            aria-label="Bot 社区"
-            title="Bot 社区"
+            aria-label={t("sidebar.nav.community")}
+            title={t("sidebar.nav.community")}
           >
             <Users size={18} aria-hidden="true" />
           </a>
           <button
             type="button"
             className={`compact-rail-pill${centerView.kind === "approvals" ? " active" : ""}`}
-            aria-label={`待审批 / 接管${approvalCount > 0 ? ` (${approvalCount})` : ""}`}
-            title="待审批 / 接管"
+            aria-label={approvalCount > 0 ? t("sidebar.nav.approvalsWithCount", { count: approvalCount }) : t("sidebar.nav.approvals")}
+            title={t("sidebar.nav.approvals")}
             onClick={() => onSelectView({ kind: "approvals" })}
           >
             <Inbox size={18} aria-hidden="true" />
@@ -129,8 +131,8 @@ export function Sidebar({
           <button
             type="button"
             className={`compact-rail-pill${centerView.kind === "memory" ? " active" : ""}`}
-            aria-label="统一记忆中枢"
-            title="统一记忆中枢"
+            aria-label={t("sidebar.nav.memory")}
+            title={t("sidebar.nav.memory")}
             onClick={() => onSelectView({ kind: "memory" })}
           >
             <Brain size={18} aria-hidden="true" />
@@ -138,8 +140,8 @@ export function Sidebar({
           <button
             type="button"
             className={`compact-rail-pill${centerView.kind === "capabilities" ? " active" : ""}`}
-            aria-label="技能与 MCP"
-            title="技能与 MCP"
+            aria-label={t("sidebar.nav.capabilities")}
+            title={t("sidebar.nav.capabilities")}
             onClick={() => onSelectView({ kind: "capabilities" })}
           >
             <Blocks size={18} aria-hidden="true" />
@@ -147,8 +149,8 @@ export function Sidebar({
           <button
             type="button"
             className={`compact-rail-pill${centerView.kind === "acp" ? " active" : ""}`}
-            aria-label="ACP 账号与绑定"
-            title="ACP 账号与绑定"
+            aria-label={t("sidebar.nav.acp")}
+            title={t("sidebar.nav.acp")}
             onClick={() => onSelectView({ kind: "acp" })}
           >
             <Plug size={18} aria-hidden="true" />
@@ -160,14 +162,14 @@ export function Sidebar({
             className={`live-dot ${
               liveState === "live" ? "ok" : liveState === "reconnecting" ? "err" : "warn"
             }`}
-            title={liveState === "live" ? "SSE 实时连接" : "连接状态变化中"}
-            aria-label={liveState === "live" ? "SSE 实时连接" : "重连中"}
+            title={liveState === "live" ? t("sidebar.sseLive") : t("sidebar.sseChangingTitle")}
+            aria-label={liveState === "live" ? t("sidebar.sseLive") : t("sidebar.sseReconnecting")}
           />
           <button
             type="button"
             className="compact-rail-pill"
-            aria-label="控制面设置与外观"
-            title="控制面设置与外观 (Ctrl+,)"
+            aria-label={t("sidebar.settings")}
+            title={t("sidebar.settingsTitle")}
             onClick={onOpenSettings}
           >
             <Settings size={18} aria-hidden="true" />
@@ -194,11 +196,11 @@ export function Sidebar({
           <div className="roster-meta">
             <div className="roster-title">
               <span>{bot.name}</span>
-              {isPrimary ? <Star size={12} aria-label="主助手" fill="currentColor" /> : null}
+              {isPrimary ? <Star size={12} aria-label={t("sidebar.primaryAssistant")} fill="currentColor" /> : null}
             </div>
             <div className="roster-sub">
               @{bot.bot_id} · v{bot.version} · {bot.routing_tier}
-              {bot.quarantined_import?.reviewer == null && bot.quarantined_import ? " · 待审配方" : ""}
+              {bot.quarantined_import?.reviewer == null && bot.quarantined_import ? t("sidebar.pendingReview") : ""}
             </div>
           </div>
           {bot.active_tasks_count > 0 ? <span className="badge running">{bot.active_tasks_count}</span> : null}
@@ -208,8 +210,8 @@ export function Sidebar({
             <button
               type="button"
               className="btn btn-icon"
-              title="设为主 Bot"
-              aria-label={`将 ${bot.name} 设为主 Bot`}
+              title={t("sidebar.setPrimary")}
+              aria-label={t("sidebar.setPrimaryAria", { name: bot.name })}
               onClick={() => onSetPrimaryBot(bot.bot_id)}
             >
               <Star size={13} aria-hidden="true" />
@@ -218,8 +220,8 @@ export function Sidebar({
           <button
             type="button"
             className="btn btn-icon"
-            title={bot.status === "active" ? "归档 Bot" : "复活 Bot"}
-            aria-label={`${bot.status === "active" ? "归档" : "复活"} ${bot.name}`}
+            title={bot.status === "active" ? t("sidebar.archiveBot") : t("sidebar.reviveBot")}
+            aria-label={`${bot.status === "active" ? t("sidebar.archiveBot") : t("sidebar.reviveBot")} ${bot.name}`}
             onClick={() => onToggleArchiveBot(bot)}
           >
             {bot.status === "active" ? <Archive size={13} aria-hidden="true" /> : <ArchiveRestore size={13} aria-hidden="true" />}
@@ -230,7 +232,7 @@ export function Sidebar({
   };
 
   return (
-    <aside className={`sidebar-rail${mobileOpen ? " mobile-open" : ""}`} aria-label="Bot 花名册与工作区导航">
+    <aside className={`sidebar-rail${mobileOpen ? " mobile-open" : ""}`} aria-label={t("sidebar.fullAria")}>
       <div className="sidebar-top">
         <div className="brand-mark">
           <span
@@ -246,17 +248,17 @@ export function Sidebar({
           <span>DeepHeart</span>
         </div>
         <div className="row-inline" style={{ gap: 6 }}>
-          <button type="button" className="btn" onClick={onOpenImportRecipe} title="导入配方 JSON">
-            导入
+          <button type="button" className="btn" onClick={onOpenImportRecipe} title={t("sidebar.importTitle")}>
+            {t("sidebar.import")}
           </button>
           <button
             type="button"
             className="btn btn-primary"
             onClick={onOpenCreateBot}
-            title="新建数字队友 (Ctrl+N)"
+            title={t("sidebar.newBotTitle")}
           >
             <Plus size={14} aria-hidden="true" />
-            新建 Bot
+            {t("sidebar.newBot")}
           </button>
         </div>
       </div>
@@ -264,25 +266,25 @@ export function Sidebar({
       <div className="sidebar-scroll scroller">
         <div>
           <div className="section-heading">
-            <span>团队花名册</span>
+            <span>{t("sidebar.roster")}</span>
             <span>{activeBots.length}</span>
           </div>
           <div className="roster-list">
-            {activeBots.length > 0 ? activeBots.map(renderBotRow) : <div className="roster-sub">暂无活跃 Bot</div>}
+            {activeBots.length > 0 ? activeBots.map(renderBotRow) : <div className="roster-sub">{t("sidebar.noActiveBots")}</div>}
           </div>
         </div>
 
         {archivedBots.length > 0 ? (
           <div>
             <div className="section-heading">
-              <span>已归档 / 冷存 ({archivedBots.length})</span>
+              <span>{t("sidebar.archivedSection", { count: archivedBots.length })}</span>
               <button
                 type="button"
                 className="btn"
                 style={{ minHeight: 24, padding: "2px 8px", fontSize: "0.7rem" }}
                 onClick={() => setShowArchived((v) => !v)}
               >
-                {showArchived ? "收起" : "展开"}
+                {showArchived ? t("common.collapse") : t("common.expand")}
               </button>
             </div>
             {showArchived ? <div className="roster-list">{archivedBots.map(renderBotRow)}</div> : null}
@@ -291,7 +293,7 @@ export function Sidebar({
 
         <div>
           <div className="section-heading">
-            <span>工作区视图</span>
+            <span>{t("sidebar.workspaceViews")}</span>
           </div>
           <div className="roster-list">
             <button
@@ -305,11 +307,11 @@ export function Sidebar({
             >
               <span className="nav-pill-inner">
                 <Building2 size={15} aria-hidden="true" />
-                <span>办公室实况</span>
+                <span>{t("sidebar.nav.office")}</span>
               </span>
               {activeBots.filter((b) => b.active_tasks_count > 0).length > 0 ? (
                 <span className="badge running">
-                  {activeBots.filter((b) => b.active_tasks_count > 0).length} 活跃
+                  {t("sidebar.activeBadge", { count: activeBots.filter((b) => b.active_tasks_count > 0).length })}
                 </span>
               ) : null}
             </button>
@@ -323,12 +325,12 @@ export function Sidebar({
             >
               <span className="nav-pill-inner">
                 <Layers size={15} aria-hidden="true" />
-                <span>全部任务流</span>
+                <span>{t("sidebar.nav.all")}</span>
               </span>
               {health ? <span className="badge">{health.queue_summary.total}</span> : null}
             </button>
             <a className="nav-pill" href="/community" target="_blank" rel="noreferrer">
-              <span className="nav-pill-inner"><Users size={15} aria-hidden="true" />Bot 社区</span>
+              <span className="nav-pill-inner"><Users size={15} aria-hidden="true" />{t("sidebar.nav.community")}</span>
             </a>
             <button
               type="button"
@@ -340,7 +342,7 @@ export function Sidebar({
             >
               <span className="nav-pill-inner">
                 <Inbox size={15} aria-hidden="true" />
-                <span>待审批 / 接管</span>
+                <span>{t("sidebar.nav.approvals")}</span>
               </span>
               {approvalCount > 0 ? <span className="badge paused">{approvalCount}</span> : null}
             </button>
@@ -354,7 +356,7 @@ export function Sidebar({
             >
               <span className="nav-pill-inner">
                 <Brain size={15} aria-hidden="true" />
-                <span>统一记忆中枢</span>
+                <span>{t("sidebar.nav.memory")}</span>
               </span>
             </button>
             <button
@@ -366,7 +368,7 @@ export function Sidebar({
                 onCloseMobile();
               }}
             >
-              <span className="nav-pill-inner"><Blocks size={15} aria-hidden="true" />技能与 MCP</span>
+              <span className="nav-pill-inner"><Blocks size={15} aria-hidden="true" />{t("sidebar.nav.capabilities")}</span>
             </button>
             <button
               type="button"
@@ -378,7 +380,7 @@ export function Sidebar({
             >
               <span className="nav-pill-inner">
                 <Plug size={15} aria-hidden="true" />
-                <span>ACP 账号与绑定</span>
+                <span>{t("sidebar.nav.acp")}</span>
               </span>
               {health?.acp ? (
                 <span className="badge">{health.acp.agents.length > 0 ? health.acp.agents.length : "ACP"}</span>
@@ -397,19 +399,19 @@ export function Sidebar({
               }`}
               aria-hidden="true"
             />
-            <span>{liveState === "live" ? "SSE 实时连接" : liveState === "reconnecting" ? "重连中..." : "连接中..."}</span>
+            <span>{liveState === "live" ? t("sidebar.sseLive") : liveState === "reconnecting" ? t("sidebar.sseReconnecting") : t("sidebar.sseConnecting")}</span>
           </span>
-          <span className="badge" title={health?.preflight.detail || "Linux 沙箱检查"}>
-            {health?.preflight.ok ? "Sandbox OK" : "控制面模式"}
+          <span className="badge" title={health?.preflight.detail || t("sidebar.sandboxTitle")}>
+            {health?.preflight.ok ? "Sandbox OK" : t("sidebar.controlPlaneMode")}
           </span>
         </div>
         {health?.status === "degraded" && <button className="nav-pill" onClick={onOpenSettings}>
-          有任务等待执行器
+          {t("sidebar.degradedHint")}
         </button>}
         <button type="button" className="nav-pill" onClick={onOpenSettings}>
           <span className="nav-pill-inner">
             <Settings size={15} aria-hidden="true" />
-            <span>控制面设置与外观</span>
+            <span>{t("sidebar.settings")}</span>
           </span>
           <span className="mono" style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}>
             Ctrl+,

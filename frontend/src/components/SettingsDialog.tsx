@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Trash2 } from "lucide-react";
 import { api } from "../api/client";
 import type { GcReport, HealthInfo } from "../api/types";
+import { useI18n } from "../state/i18n";
 import type { ThemePreference } from "../state/theme";
 import { ModalDialog } from "./primitives/ModalDialog";
 
@@ -28,6 +29,7 @@ export function SettingsDialog({
   onGcDone,
   onError,
 }: SettingsDialogProps) {
+  const { locale, setLocale, t, locales } = useI18n();
   const [gcBusy, setGcBusy] = useState(false);
   const [gcReport, setGcReport] = useState<GcReport | null>(null);
 
@@ -48,42 +50,58 @@ export function SettingsDialog({
     <ModalDialog
       open={open}
       onClose={onClose}
-      title="控制面设置与运行环境诊断"
+      title={t("settings.title")}
       footer={
         <button type="button" className="btn btn-primary" onClick={onClose}>
-          完成
+          {t("common.done")}
         </button>
       }
     >
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <div style={{ fontWeight: 700, fontSize: "0.88rem" }}>外观主题</div>
-        <div className="segmented" role="group" aria-label="外观模式切换">
+        <div style={{ fontWeight: 700, fontSize: "0.88rem" }}>{t("settings.language")}</div>
+        <div className="segmented" role="group" aria-label={t("settings.languageGroupAria")} style={{ flexWrap: "wrap" }}>
+          {locales.map((item) => (
+            <button
+              key={item.code}
+              type="button"
+              aria-pressed={locale === item.code}
+              onClick={() => setLocale(item.code)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <div style={{ fontWeight: 700, fontSize: "0.88rem" }}>{t("settings.theme")}</div>
+        <div className="segmented" role="group" aria-label={t("settings.themeAria")}>
           <button
             type="button"
             aria-pressed={preference === "system"}
             onClick={() => onChangeTheme("system")}
           >
-            跟随系统（当前{systemDark ? "暗色" : "亮色"}）
+            {t("settings.themeSystem", { mode: systemDark ? t("settings.themeDark") : t("settings.themeLight") })}
           </button>
           <button
             type="button"
             aria-pressed={preference === "dark"}
             onClick={() => onChangeTheme("dark")}
           >
-            暗色
+            {t("settings.themeDark")}
           </button>
           <button
             type="button"
             aria-pressed={preference === "light"}
             onClick={() => onChangeTheme("light")}
           >
-            亮色
+            {t("settings.themeLight")}
           </button>
         </div>
       </div>
 
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-        <div style={{ fontWeight: 700, fontSize: "0.88rem" }}>控制面状态与沙箱预检</div>
+        <div style={{ fontWeight: 700, fontSize: "0.88rem" }}>{t("settings.envStatus")}</div>
         {health ? (
           <>
             <div className="mono" style={{ fontSize: "0.75rem", wordBreak: "break-all" }}>
@@ -97,25 +115,25 @@ export function SettingsDialog({
             ) : null}
             {Object.entries(health.queue_summary.workers ?? {}).map(([pool, worker]) => (
               <div key={pool} className="mono" style={{ fontSize: "0.76rem" }}>
-                {pool} · 在线 {worker.online} · 排队 {worker.queued}
-                {worker.expired_leases > 0 && ` · 待接管 ${worker.expired_leases}`}
-                {worker.oldest_wait_seconds !== null && ` · 最长等待 ${worker.oldest_wait_seconds} 秒`}
-                {` · 最近心跳 ${worker.last_seen ? new Date(worker.last_seen * 1000).toLocaleTimeString() : "尚未收到"}`}
+                {pool} · online {worker.online} · queued {worker.queued}
+                {worker.expired_leases > 0 && ` · expired ${worker.expired_leases}`}
+                {worker.oldest_wait_seconds !== null && ` · wait ${worker.oldest_wait_seconds}s`}
+                {` · ${worker.last_seen ? new Date(worker.last_seen * 1000).toLocaleTimeString() : "—"}`}
               </div>
             ))}
           </>
         ) : (
-          <div style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>尚未读取到健康状态。</div>
+          <div style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>{t("settings.envNotLoaded")}</div>
         )}
       </div>
 
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
         <div style={{ fontWeight: 700, fontSize: "0.88rem" }}>
-          模型路由器目录 ({health?.models.length ?? 0})
+          {t("settings.modelsDir", { count: health?.models.length ?? 0 })}
         </div>
         {!health?.models_configured ? (
           <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-            未设置 DEEPHEART_MODEL_ROUTER_CONFIG；任务派发可使用环境变量默认模型或等待配置。
+            {t("settings.modelsUnconfigured")}
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -141,12 +159,14 @@ export function SettingsDialog({
         <div className="row-inline" style={{ justifyContent: "space-between" }}>
           <div>
             <div style={{ fontWeight: 700, fontSize: "0.88rem" }}>
-              ACP 外部账号与绑定 ({health?.acp?.agents.length ?? 0})
+              {t("settings.acpTitle", { count: health?.acp?.agents.length ?? 0 })}
             </div>
             <div className="mono" style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
               {health?.acp?.global_binding?.enabled
-                ? `全局统一: acp:${health.acp.global_binding.effective_agent_id || health.acp.default_agent || "default"}`
-                : "全局统一: 未启用（按 Bot 各自配置）"}
+                ? t("settings.acpGlobalEnabled", {
+                    agent: health.acp.global_binding.effective_agent_id || health.acp.default_agent || "default",
+                  })
+                : t("settings.acpGlobalDisabled")}
               {" · "}
               coder: {health?.acp?.coder_tool ?? "codex"}
               {health?.acp?.coder_tool === "acp" ? `:${health.acp.coder_acp_agent || health.acp.default_agent || "default"}` : ""}
@@ -166,7 +186,7 @@ export function SettingsDialog({
                 onOpenAcpWorkspace();
               }}
             >
-              打开 ACP 账号与绑定
+              {t("settings.openAcp")}
             </button>
           ) : null}
         </div>
@@ -175,14 +195,14 @@ export function SettingsDialog({
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
         <div className="row-inline" style={{ justifyContent: "space-between" }}>
           <div>
-            <div style={{ fontWeight: 700, fontSize: "0.88rem" }}>自动保洁 GC</div>
+            <div style={{ fontWeight: 700, fontSize: "0.88rem" }}>{t("settings.gcTitle")}</div>
             <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
-              清理过期工作区拷贝、内层检查点、过期候选记忆与 Bot 闲置降温
+              {t("settings.gcDesc")}
             </div>
           </div>
           <button type="button" className="btn" disabled={gcBusy} onClick={runGcNow}>
             <Trash2 size={14} aria-hidden="true" />
-            {gcBusy ? "清理中..." : "立即执行 GC"}
+            {gcBusy ? t("settings.gcBusy") : t("settings.gcRun")}
           </button>
         </div>
         {gcReport ? (

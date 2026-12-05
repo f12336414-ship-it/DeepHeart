@@ -460,6 +460,41 @@ button {
   flex-shrink: 0;
 }
 
+.lang-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  height: 30px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.lang-switcher:focus-within {
+  border-color: var(--brand);
+  color: var(--text-main);
+}
+
+.lang-switcher-select {
+  border: none;
+  background: transparent;
+  color: var(--text-main);
+  font: inherit;
+  font-size: 0.78rem;
+  outline: none;
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.lang-switcher-select option {
+  background: var(--bg-surface);
+  color: var(--text-main);
+}
+
 .workspace-scroll {
   flex: 1;
   overflow-y: auto;

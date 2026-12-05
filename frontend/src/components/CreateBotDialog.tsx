@@ -1,6 +1,7 @@
 import { useId, useState, type FormEvent } from "react";
 import { api } from "../api/client";
 import type { AvatarColor, AvatarShape, ModelTier } from "../api/types";
+import { useI18n, type MessageKey } from "../state/i18n";
 import { BotAvatar } from "./BotAvatar";
 import { FormField } from "./primitives/FormField";
 import { ModalDialog } from "./primitives/ModalDialog";
@@ -14,49 +15,49 @@ const TOOL_PERM_MAP: Record<string, string> = {
   review: "review_code",
 };
 
-interface BotTemplate {
+interface BotTemplateSpec {
   key: string;
-  label: string;
-  name: string;
-  duty: string;
+  labelKey: MessageKey;
+  nameKey: MessageKey;
+  dutyKey: MessageKey;
   shape: AvatarShape;
   color: AvatarColor;
   tools: string[];
 }
 
-const BOT_TEMPLATES: BotTemplate[] = [
+const BOT_TEMPLATE_SPECS: BotTemplateSpec[] = [
   {
     key: "social",
-    label: "社媒运营",
-    name: "社媒运营助手",
-    duty: "持续关注行业热点，撰写并发布高质量内容，复盘互动数据并优化运营方向",
+    labelKey: "createBot.tpl.social.label",
+    nameKey: "createBot.tpl.social.name",
+    dutyKey: "createBot.tpl.social.duty",
     shape: "orbit",
     color: "amber",
     tools: [],
   },
   {
     key: "mail",
-    label: "邮箱秘书",
-    name: "邮箱秘书",
-    duty: "监听重要新邮件与通知，过滤广告杂音，第一时间整理重点摘要汇报给老板",
+    labelKey: "createBot.tpl.mail.label",
+    nameKey: "createBot.tpl.mail.name",
+    dutyKey: "createBot.tpl.mail.duty",
     shape: "circle",
     color: "sky",
     tools: [],
   },
   {
     key: "intel",
-    label: "资讯情报",
-    name: "AI 情报员",
-    duty: "每天搜集 GitHub 热门项目与前沿技术动态，去重筛选后输出简明情报简报",
+    labelKey: "createBot.tpl.intel.label",
+    nameKey: "createBot.tpl.intel.name",
+    dutyKey: "createBot.tpl.intel.duty",
     shape: "hex",
     color: "emerald",
     tools: [],
   },
   {
     key: "coder",
-    label: "代码助手",
-    name: "研发专员",
-    duty: "协助定位代码问题、编写改动与运行测试，交付前给出清晰的变更摘要",
+    labelKey: "createBot.tpl.coder.label",
+    nameKey: "createBot.tpl.coder.name",
+    dutyKey: "createBot.tpl.coder.duty",
     shape: "prism",
     color: "violet",
     tools: ["code", "test", "review"],
@@ -71,6 +72,7 @@ interface CreateBotDialogProps {
 }
 
 export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBotDialogProps) {
+  const { t } = useI18n();
   const formId = useId();
   const [botId, setBotId] = useState("");
   const [name, setName] = useState("");
@@ -89,10 +91,10 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
     setTools((prev) => (prev.includes(toolName) ? prev.filter((item) => item !== toolName) : [...prev, toolName]));
   };
 
-  const applyTemplate = (tpl: BotTemplate) => {
+  const applyTemplate = (tpl: BotTemplateSpec) => {
     setActiveTemplate(tpl.key);
-    setName(tpl.name);
-    setDuty(tpl.duty);
+    setName(t(tpl.nameKey));
+    setDuty(t(tpl.dutyKey));
     setShape(tpl.shape);
     setColor(tpl.color);
     setTools([...tpl.tools]);
@@ -126,7 +128,7 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
     }
     const trimmedId = botId.trim();
     const trimmedPrompt = systemPrompt.trim();
-    const permissions = Array.from(new Set(tools.map((t) => TOOL_PERM_MAP[t]).filter(Boolean)));
+    const permissions = Array.from(new Set(tools.map((tool) => TOOL_PERM_MAP[tool]).filter(Boolean)));
     setSubmitting(true);
     try {
       const created = await api.createBot({
@@ -155,23 +157,23 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
     <ModalDialog
       open={open}
       onClose={onClose}
-      title="新建 Bot"
+      title={t("createBot.title")}
       footer={
         <>
           <button type="button" className="btn" onClick={onClose}>
-            取消
+            {t("common.cancel")}
           </button>
           <button type="submit" form={formId} className="btn btn-primary" disabled={!canSubmit}>
-            {submitting ? "创建中..." : "立即创建"}
+            {submitting ? t("createBot.submitting") : t("createBot.submit")}
           </button>
         </>
       }
     >
       <form id={formId} onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div className="field">
-          <span className="field-label">快速模板（可选，点一下自动填好）</span>
+          <span className="field-label">{t("createBot.templatesLabel")}</span>
           <div className="row-inline" style={{ gap: 6, flexWrap: "wrap", paddingTop: 4 }}>
-            {BOT_TEMPLATES.map((tpl) => (
+            {BOT_TEMPLATE_SPECS.map((tpl) => (
               <button
                 key={tpl.key}
                 type="button"
@@ -179,19 +181,19 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
                 style={{ minHeight: 28, padding: "4px 10px", fontSize: "0.78rem" }}
                 onClick={() => applyTemplate(tpl)}
               >
-                {tpl.label}
+                {t(tpl.labelKey)}
               </button>
             ))}
           </div>
         </div>
 
-        <FormField label="名称 *" errorText="请填写 Bot 名称">
+        <FormField label={t("createBot.nameLabel")} errorText={t("createBot.nameError")}>
           {(props) => (
             <input
               {...props}
               className="input"
               required
-              placeholder="例如：AI 热点助手 / 邮箱秘书"
+              placeholder={t("createBot.namePlaceholder")}
               value={name}
               onChange={(e) => {
                 setName(e.target.value);
@@ -202,7 +204,7 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
           )}
         </FormField>
 
-        <FormField label="让它做什么 *" errorText="请用一句话描述职责">
+        <FormField label={t("createBot.dutyLabel")} errorText={t("createBot.dutyError")}>
           {(props) => (
             <textarea
               {...props}
@@ -210,7 +212,7 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
               rows={2}
               style={{ minHeight: 68 }}
               required
-              placeholder="一句话描述职责，例如：每天搜集 AI 热点并总结重点发给我"
+              placeholder={t("createBot.dutyPlaceholder")}
               value={duty}
               onChange={(e) => {
                 setDuty(e.target.value);
@@ -221,7 +223,7 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
         </FormField>
 
         <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-          Bot ID、系统提示词与头像将自动生成，创建后随时可改。
+          {t("createBot.autoHint")}
         </div>
 
         <div>
@@ -232,8 +234,8 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
             style={{ width: "100%", justifyContent: "space-between", fontSize: "0.8rem" }}
             onClick={() => setAdvancedOpen((prev) => !prev)}
           >
-            <span>高级设置（ID / 提示词 / 模型 / 外观 / 权限）</span>
-            <span>{advancedOpen ? "收起" : "展开"}</span>
+            <span>{t("createBot.advancedToggle")}</span>
+            <span>{advancedOpen ? t("common.collapse") : t("common.expand")}</span>
           </button>
         </div>
 
@@ -243,7 +245,7 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
             style={{ display: "flex", flexDirection: "column", gap: 12, background: "var(--bg-elevated)" }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-              <BotAvatar profile={{ shape, color, primary }} size={44} label="Bot 头像预览" />
+              <BotAvatar profile={{ shape, color, primary }} size={44} label="Avatar" />
               <div style={{ flex: 1 }}>
                 <div className="row-inline" style={{ gap: 6, marginBottom: 6, flexWrap: "wrap" }}>
                   {SHAPES.map((item) => (
@@ -276,16 +278,16 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
 
             <div className="grid-2">
               <FormField
-                label="Bot ID"
-                hint="留空自动生成；若填写则仅允许字母、数字、下划线或连字符"
-                errorText="仅允许字母、数字、下划线或连字符（最长 64 字符）"
+                label={t("createBot.botIdLabel")}
+                hint={t("createBot.botIdHint")}
+                errorText={t("createBot.botIdError")}
               >
                 {(props) => (
                   <input
                     {...props}
                     className="input mono"
                     pattern={"[a-zA-Z0-9_][a-zA-Z0-9_\\-]{0,63}"}
-                    placeholder="留空自动生成"
+                    placeholder={t("createBot.botIdPlaceholder")}
                     value={botId}
                     onChange={(e) => setBotId(e.target.value)}
                   />
@@ -294,7 +296,7 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
 
               <div className="field">
                 <label className="field-label" htmlFor="create-bot-tier">
-                  模型档位偏好
+                  {t("createBot.tierLabel")}
                 </label>
                 <select
                   id="create-bot-tier"
@@ -302,7 +304,7 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
                   value={modelTier}
                   onChange={(e) => setModelTier(e.target.value)}
                 >
-                  <option value="">默认自动 (workhorse)</option>
+                  <option value="">{t("createBot.tierAuto")}</option>
                   <option value="fast">fast</option>
                   <option value="workhorse">workhorse</option>
                   <option value="reasoning">reasoning</option>
@@ -312,7 +314,7 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
             </div>
 
             <div className="field">
-              <span className="field-label">授权装备与权限（留空则为只读专才）</span>
+              <span className="field-label">{t("createBot.toolsLabel")}</span>
               <div className="row-inline" style={{ paddingTop: 4 }}>
                 {(["code", "test", "review"] as const).map((toolName) => (
                   <label key={toolName} className="row-inline" style={{ fontSize: "0.8rem" }}>
@@ -327,13 +329,13 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
               </div>
             </div>
 
-            <FormField label="System Prompt" errorText="如需自定义，请填写有效提示词">
+            <FormField label={t("createBot.promptLabel")} errorText={t("createBot.promptError")}>
               {(props) => (
                 <textarea
                   {...props}
                   className="textarea mono"
                   style={{ minHeight: 96 }}
-                  placeholder="留空将根据名称和职责自动生成"
+                  placeholder={t("createBot.promptPlaceholder")}
                   value={systemPrompt}
                   onChange={(e) => setSystemPrompt(e.target.value)}
                 />
@@ -347,7 +349,7 @@ export function CreateBotDialog({ open, onClose, onCreated, onError }: CreateBot
                 disabled={tools.length > 0}
                 onChange={(e) => setPrimary(e.target.checked)}
               />
-              设为默认对话入口
+              {t("createBot.primaryLabel")}
             </label>
           </div>
         ) : null}

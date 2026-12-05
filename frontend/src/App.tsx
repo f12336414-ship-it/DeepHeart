@@ -8,12 +8,14 @@ import { CapabilityWorkspace } from "./components/CapabilityWorkspace";
 import { CreateBotDialog } from "./components/CreateBotDialog";
 import { ImportRecipeDialog } from "./components/ImportRecipeDialog";
 import { InspectorPane } from "./components/InspectorPane";
+import { LanguageSwitcher } from "./components/LanguageSwitcher";
 import { MemoryWorkspace } from "./components/MemoryWorkspace";
 import { OfficeWorkspace } from "./components/OfficeWorkspace";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { TaskCard } from "./components/TaskCard";
 import { TaskComposer } from "./components/TaskComposer";
+import { useI18n } from "./state/i18n";
 import { useThemePreference } from "./state/theme";
 import { useConsoleState } from "./state/useConsoleState";
 
@@ -44,6 +46,7 @@ export function App() {
   } = useConsoleState();
 
   const theme = useThemePreference();
+  const { t } = useI18n();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [createBotOpen, setCreateBotOpen] = useState(false);
   const [importRecipeOpen, setImportRecipeOpen] = useState(false);
@@ -143,7 +146,7 @@ export function App() {
             <button
               type="button"
               className="btn btn-icon"
-              aria-label="展开团队花名册"
+              aria-label={t("app.expandRosterAria")}
               onClick={() => setMobileMenuOpen((v) => !v)}
             >
               <Menu size={16} aria-hidden="true" />
@@ -163,45 +166,46 @@ export function App() {
               </>
             ) : centerView.kind === "approvals" ? (
               <div>
-                <div style={{ fontWeight: 700, fontSize: "0.98rem" }}>待人工审批与浏览器接管</div>
+                <div style={{ fontWeight: 700, fontSize: "0.98rem" }}>{t("app.view.approvals.title")}</div>
                 <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                  仅高危动作或外部认证暂停的任务出现在此
+                  {t("app.view.approvals.sub")}
                 </div>
               </div>
             ) : centerView.kind === "memory" ? (
               <div>
-                <div style={{ fontWeight: 700, fontSize: "0.98rem" }}>统一记忆中枢 (Global / Space / Bot)</div>
+                <div style={{ fontWeight: 700, fontSize: "0.98rem" }}>{t("app.view.memory.title")}</div>
                 <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                  管理核心投影规则、检索长期沉淀事实并审核候选记忆
+                  {t("app.view.memory.sub")}
                 </div>
               </div>
             ) : centerView.kind === "office" ? (
               <div>
-                <h1 className="registry-title">办公室实况 · 干活还是摸鱼</h1>
+                <h1 className="registry-title">{t("app.view.office.title")}</h1>
                 <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                  实时透视每个数字员工此刻在工位敲代码、跑调研、等老板拍板，还是在茶水间摸鱼睡觉
+                  {t("app.view.office.sub")}
                 </div>
               </div>
             ) : centerView.kind === "capabilities" ? (
-              <h1 className="registry-title">技能与 MCP 注册中心</h1>
+              <h1 className="registry-title">{t("app.view.capabilities.title")}</h1>
             ) : centerView.kind === "acp" ? (
               <div>
-                <div style={{ fontWeight: 700, fontSize: "0.98rem" }}>ACP 外部账号与 Bot 执行绑定</div>
+                <div style={{ fontWeight: 700, fontSize: "0.98rem" }}>{t("app.view.acp.title")}</div>
                 <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                  添加 Codex / AGY / Claude / OpenCode 等 ACP Agent，并绑定给 Coder / Reviewer 角色
+                  {t("app.view.acp.sub")}
                 </div>
               </div>
             ) : (
               <div>
-                <div style={{ fontWeight: 700, fontSize: "0.98rem" }}>全部任务与接力动态</div>
+                <div style={{ fontWeight: 700, fontSize: "0.98rem" }}>{t("app.view.all.title")}</div>
                 <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                  状态目录：{health?.state_dir ?? "加载中..."}
+                  {t("app.view.all.stateDir", { dir: health?.state_dir ?? t("common.loading") })}
                 </div>
               </div>
             )}
           </div>
 
           <div className="header-actions">
+            <LanguageSwitcher />
             {centerView.kind === "bot" && activeBotSummary ? (
               <button
                 type="button"
@@ -210,11 +214,11 @@ export function App() {
                   void selectBot(activeBotSummary.bot_id, true);
                 }}
               >
-                配置与版本
+                {t("app.bot.configAndVersions")}
               </button>
             ) : null}
             {centerView.kind !== "capabilities" && centerView.kind !== "office" && (
-              <button type="button" className="btn btn-icon" title="立即刷新" aria-label="刷新状态" onClick={() => void refreshCore()}>
+              <button type="button" className="btn btn-icon" title={t("common.refreshNow")} aria-label={t("common.refresh")} onClick={() => void refreshCore()}>
                 <RefreshCw size={15} aria-hidden="true" />
               </button>
             )}
@@ -223,10 +227,10 @@ export function App() {
                 type="button"
                 className="btn"
                 onClick={() => setInspectorOpen(true)}
-                aria-label="打开右侧工作台检查器"
+                aria-label={t("common.openInspectorAria")}
               >
                 <PanelRight size={15} aria-hidden="true" />
-                检查器
+                {t("common.inspector")}
               </button>
             ) : null}
           </div>
@@ -236,7 +240,7 @@ export function App() {
           {error ? (
             <div className="banner-error" role="alert" style={{ maxWidth: 860, margin: "0 auto 14px" }}>
               <span>{error}</span>
-              <button type="button" className="btn btn-icon" aria-label="清除错误提示" onClick={() => setError(null)}>
+              <button type="button" className="btn btn-icon" aria-label={t("common.closeError")} onClick={() => setError(null)}>
                 <X size={14} aria-hidden="true" />
               </button>
             </div>
@@ -263,14 +267,14 @@ export function App() {
           ) : (
             <div className="stream-column">
               {loading ? (
-                <div className="empty-state">正在连接本地 DeepHeart 控制面...</div>
+                <div className="empty-state">{t("app.connecting")}</div>
               ) : visibleTasks.length === 0 ? (
                 <div className="empty-state">
                   {centerView.kind === "approvals"
-                    ? "当前没有等待人工审批或浏览器接管的任务。"
+                    ? t("app.empty.approvals")
                     : activeBotSummary
-                    ? `「${activeBotSummary.name}」暂无任务记录。`
-                    : "当前视图尚无任务记录。可在下方直接派发只读分析、编码接力或网页研究任务。"}
+                    ? t("app.empty.bot", { name: activeBotSummary.name })
+                    : t("app.empty.all")}
                 </div>
               ) : (
                 visibleTasks.map((task) => (
@@ -284,17 +288,17 @@ export function App() {
                   />
                 ))
               )}
-              {hasMore && <button type="button" className="btn" onClick={() => void loadMore()}>加载更早的任务</button>}
+              {hasMore && <button type="button" className="btn" onClick={() => void loadMore()}>{t("app.loadMore")}</button>}
             </div>
           )}
         </div>
 
         {centerView.kind === "bot" && !activeBotSummary?.direct_task_mode ? (
           <div className="composer-dock">{activeBotSummary?.status === "archived"
-            ? "该 Bot 已归档，恢复后可按其职责接单。"
+            ? t("app.dock.archived")
             : activeBotSummary?.bot_id === "reviewer"
-              ? "Reviewer 会在编码任务产生候选改动后接手复审。"
-              : "该 Bot 当前没有可直接派发的任务入口。"}</div>
+              ? t("app.dock.reviewer")
+              : t("app.dock.unavailable")}</div>
         ) : centerView.kind !== "memory" && centerView.kind !== "acp" && centerView.kind !== "capabilities" && centerView.kind !== "office" ? (
           <TaskComposer
             key={activeBotSummary ? `bot:${activeBotSummary.bot_id}:${activeBotSummary.direct_task_mode}` : centerView.kind}
