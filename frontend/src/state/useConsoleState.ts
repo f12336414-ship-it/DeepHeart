@@ -5,6 +5,7 @@ import { useTaskFeed } from "./useTaskFeed";
 
 export type CenterView =
   | { kind: "all" }
+  | { kind: "office" }
   | { kind: "approvals" }
   | { kind: "memory" }
   | { kind: "acp" }

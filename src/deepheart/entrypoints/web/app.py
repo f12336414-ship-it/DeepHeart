@@ -49,8 +49,10 @@ from .schemas import (
     CreateBotRequest,
     CreateRuleRequest,
     DiscoverCapabilityRequest,
+    DispatchDelegationRequest,
     GcRequest,
     ImportRecipeRequest,
+    IngestWebhookRequest,
     InspectAcpRequest,
     ProbeAcpAgentRequest,
     ProposeVersionRequest,
@@ -58,15 +60,18 @@ from .schemas import (
     QuickSetupAcpRequest,
     RejectCandidateRequest,
     ResumeTaskRequest,
+    RunProbeRequest,
     StartAcpAuthRequest,
     SteerTaskRequest,
     SubmitAcpAuthInputRequest,
     SubmitBrowserRequest,
     SubmitCodingRequest,
     SubmitReadonlyRequest,
+    ToggleProbeRequest,
     UiProfilePatch,
     UpdateAcpBindingsRequest,
     UpsertAcpAgentRequest,
+    UpsertChannelProbeRequest,
     VersionActionRequest,
 )
 from .service import WebControlService
@@ -209,6 +214,12 @@ def create_app(
             args = ["web:" + hashlib.sha256(token.encode()).hexdigest()] if with_binding else []
             if "entry_id" in request.path_params:
                 args.append(request.path_params["entry_id"])
+            if "office_task_id" in request.path_params:
+                args.append(request.path_params["office_task_id"])
+            if "office_bot_id" in request.path_params:
+                args.append(request.path_params["office_bot_id"])
+            if "probe_id" in request.path_params:
+                args.append(request.path_params["probe_id"])
             if schema is not None:
                 if request.headers.get("content-type", "").split(";")[0] != "application/json":
                     raise HTTPException(415, "请使用 JSON 提交能力配置。")
@@ -593,6 +604,58 @@ def create_app(
         Route("/api/v1/community/preview", local_endpoint(lambda req: community.preview(req.ticket), CommunityTicketRequest, with_binding=False), methods=["POST"]),
         Route("/api/v1/community/install", local_endpoint(service.install_community_bot, CommunityInstallRequest, with_binding=False), methods=["POST"]),
         Route("/api/v1/health", _handle(api_health), methods=["GET"]),
+        Route("/api/v1/office/live", local_endpoint(service.office_live, with_binding=False), methods=["GET"]),
+        Route(
+            "/api/v1/office/tasks/{office_task_id}/approve",
+            local_endpoint(service.office_approve_task, ApproveTaskRequest, with_binding=False),
+            methods=["POST"],
+        ),
+        Route(
+            "/api/v1/office/tasks/{office_task_id}/cancel",
+            local_endpoint(service.office_cancel_task, CancelTaskRequest, with_binding=False),
+            methods=["POST"],
+        ),
+        Route(
+            "/api/v1/office/tasks/{office_task_id}/resume",
+            local_endpoint(service.office_resume_task, ResumeTaskRequest, with_binding=False),
+            methods=["POST"],
+        ),
+        Route(
+            "/api/v1/office/bots/{office_bot_id}/wake",
+            local_endpoint(service.office_wake_bot, with_binding=False),
+            methods=["POST"],
+        ),
+        Route("/api/v1/office/probes", local_endpoint(service.office_list_probes, with_binding=False), methods=["GET"]),
+        Route(
+            "/api/v1/office/probes",
+            local_endpoint(service.office_upsert_probe, UpsertChannelProbeRequest, with_binding=False),
+            methods=["POST"],
+        ),
+        Route(
+            "/api/v1/office/probes/{probe_id}/toggle",
+            local_endpoint(service.office_toggle_probe, ToggleProbeRequest, with_binding=False),
+            methods=["POST"],
+        ),
+        Route(
+            "/api/v1/office/probes/{probe_id}/run",
+            local_endpoint(service.office_run_probe, RunProbeRequest, with_binding=False),
+            methods=["POST"],
+        ),
+        Route(
+            "/api/v1/office/probes/{probe_id}",
+            local_endpoint(service.office_delete_probe, with_binding=False),
+            methods=["DELETE"],
+        ),
+        Route(
+            "/api/v1/office/probes/{probe_id}/ingest",
+            local_endpoint(service.office_ingest_webhook, IngestWebhookRequest, with_binding=False),
+            methods=["POST"],
+        ),
+        Route(
+            "/api/v1/office/delegations",
+            local_endpoint(service.office_dispatch_delegation, DispatchDelegationRequest, with_binding=False),
+            methods=["POST"],
+        ),
         Route("/api/v1/capabilities", local_endpoint(service.capability_inventory), methods=["GET"]),
         Route("/api/v1/capabilities/discover", local_endpoint(service.discover_capabilities, DiscoverCapabilityRequest),
               methods=["POST"]),

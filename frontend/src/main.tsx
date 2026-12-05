@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/app.css";
+import "./styles/office.css";
 import { App } from "./App";
 import { ConnectionAuthorization } from "./components/ConnectionAuthorization";
 import { CommunityInstall } from "./components/CommunityInstall";

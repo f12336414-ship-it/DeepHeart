@@ -293,6 +293,10 @@ def collect_runtime(
     state_dir = state_dir.resolve()
     private_state_directory(state_dir)
     provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
+    if provider.has_queue():
+        from .pause_hygiene import sweep_paused_tasks
+
+        sweep_paused_tasks(state_dir, stores=provider, now=now)
     registry = provider.registry() if provider.has_registry() else None
     artifacts = provider.artifacts() if provider.has_artifacts() else None
     if provider.has_memory():

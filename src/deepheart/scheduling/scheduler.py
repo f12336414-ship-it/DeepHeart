@@ -8,6 +8,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import Any, Literal
@@ -908,6 +909,55 @@ class TaskQueue:
             result = _task(row)
             self._remember_control(conn, operation_id, operation, result)
             return result
+
+    def paused_tasks_with_timestamps(self) -> list[tuple[Task, float]]:
+        now = self._clock()
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.*, (
+                    SELECT max(e.recorded_at) FROM task_events e WHERE e.task_id = t.task_id
+                ) AS last_event_at
+                FROM tasks t
+                WHERE t.status = 'paused'
+                ORDER BY t.rowid DESC
+                """
+            ).fetchall()
+        items: list[tuple[Task, float]] = []
+        for row in rows:
+            raw_ts = row["last_event_at"]
+            paused_at = now
+            if isinstance(raw_ts, str) and raw_ts.strip():
+                try:
+                    dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    paused_at = dt.timestamp()
+                except ValueError:
+                    paused_at = now
+            items.append((_task(row), paused_at))
+        return items
+
+    def auto_cancel_paused(self, task_id: str, *, expected_pause_version: int, reason: str) -> Task | None:
+        clean_reason = reason.strip() or "expired"
+        with self._db.write() as conn:
+            if conn.execute("SELECT 1 FROM task_deliveries WHERE task_id = ?", (task_id,)).fetchone():
+                return None
+            row = conn.execute(
+                """
+                UPDATE tasks
+                SET cancel_requested = 1,
+                    status = 'cancelled',
+                    error = ?
+                WHERE task_id = ? AND status = 'paused' AND pause_version = ?
+                RETURNING *
+                """,
+                (f"auto_cancelled:{clean_reason}", task_id, int(expected_pause_version)),
+            ).fetchone()
+            if row is None:
+                return None
+            self._block_dependents(conn, task_id)
+            return _task(row)
 
     def chat_decision_receipt(self, inbound: str):
         with self._db.connect() as conn:

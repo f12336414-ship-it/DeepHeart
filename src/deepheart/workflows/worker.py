@@ -192,6 +192,8 @@ class CodingWorker:
         self._sweep_background = sweep_background
         self._next_reflection_sweep = 0.0
         self._next_heartbeat_sweep = 0.0
+        self._next_probe_sweep = 0.0
+        self._next_pause_sweep = 0.0
         self._next_presence = 0.0
 
     def mark_stopped(self) -> None:
@@ -223,6 +225,15 @@ class CodingWorker:
                         priority=2,
                         resource_key=f"muse-heartbeat:{hb['id']}",
                     )
+        if self._sweep_background and self.pool == "light" and time.monotonic() >= self._next_probe_sweep:
+            self._next_probe_sweep = time.monotonic() + 20
+            if (self.state_dir / "muse.sqlite").is_file():
+                from deepheart.workflows.channel_probes import sweep_due_probes
+                sweep_due_probes(self.state_dir, stores=self._stores, limit=2)
+        if self._sweep_background and self.pool == "light" and time.monotonic() >= self._next_pause_sweep:
+            self._next_pause_sweep = time.monotonic() + 60
+            from deepheart.workflows.pause_hygiene import sweep_paused_tasks
+            sweep_paused_tasks(self.state_dir, stores=self._stores)
         lease = self.queue.claim(self.worker_id, pool=self.pool, lease_seconds=_LEASE_SECONDS)
         if lease is None:
             return None
@@ -330,6 +341,9 @@ class CodingWorker:
         if task.payload.get("kind") == "muse_heartbeat":
             from .muse import run_heartbeat_task
             return run_heartbeat_task(self.state_dir, self._stores, self.queue, lease, cancel)
+        if task.payload.get("kind") == "bot_event":
+            from .muse import run_bot_event_task
+            return run_bot_event_task(self.state_dir, self._stores, self.queue, lease, cancel)
         if executor == "muse":
             from .muse import run_muse
             return run_muse(self.state_dir, self._stores, self.queue, lease, cancel)

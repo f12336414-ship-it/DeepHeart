@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -9,9 +10,11 @@ import sys
 import time
 from collections import Counter
 from dataclasses import asdict, replace
+from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from typing import Any
+from uuid import uuid4
 
 from deepheart.capabilities.documents.office_files import MAX_DELIVERABLE_BYTES
 from deepheart.capabilities.registry import CapabilityRegistry
@@ -48,6 +51,7 @@ from deepheart.runtime.state import private_state_directory, relay_thread
 from deepheart.runtime.workspace import repository_root
 from deepheart.scheduling.scheduler import Task, TaskEvent
 from deepheart.scheduling.conversations import Conversations
+from deepheart.scheduling.muse_store import MuseStore
 from deepheart.workflows.engine import RelayEngine, direct_task_mode
 from deepheart.workflows.runtime_gc import collect_runtime
 from deepheart.workflows.runtime_stores import RuntimeStoreExtensions, RuntimeStoreProvider, SQLiteRuntimeStores
@@ -64,8 +68,10 @@ from .schemas import (
     CreateBotRequest,
     CreateRuleRequest,
     DiscoverCapabilityRequest,
+    DispatchDelegationRequest,
     GcRequest,
     ImportRecipeRequest,
+    IngestWebhookRequest,
     InspectAcpRequest,
     ProbeAcpAgentRequest,
     ProposeVersionRequest,
@@ -73,15 +79,18 @@ from .schemas import (
     QuickSetupAcpRequest,
     RejectCandidateRequest,
     ResumeTaskRequest,
+    RunProbeRequest,
     StartAcpAuthRequest,
     SteerTaskRequest,
     SubmitAcpAuthInputRequest,
     SubmitBrowserRequest,
     SubmitCodingRequest,
     SubmitReadonlyRequest,
+    ToggleProbeRequest,
     UiProfilePatch,
     UpdateAcpBindingsRequest,
     UpsertAcpAgentRequest,
+    UpsertChannelProbeRequest,
     VersionActionRequest,
 )
 
@@ -122,9 +131,91 @@ def _involves_bot(bot_id: str, task: Task, relay_report: dict[str, Any] | None) 
     kind = payload.get("kind")
     if kind == "coding":
         return bot_id in {"coder", "reviewer"}
-    if kind in {"assistance", "browser", "connection"}:
+    if kind in {"assistance", "browser", "connection", "muse_heartbeat", "bot_event"}:
         return bot_id in (payload.get("bot_id", "analyst"), payload.get("routed_from"))
     return False
+
+
+def _primary_bot_for_task(task: Task, relay_report: dict[str, Any] | None) -> str | None:
+    if relay_report and isinstance(relay_report.get("next_role"), str):
+        return relay_report["next_role"]
+    payload = task.payload if isinstance(task.payload, dict) else {}
+    kind = payload.get("kind")
+    if kind == "coding":
+        return "coder"
+    if kind in {"assistance", "browser", "connection", "muse_heartbeat", "bot_event"}:
+        bot = payload.get("bot_id")
+        return bot if isinstance(bot, str) and bot.strip() else "analyst"
+    return None
+
+
+def _in_active_hours(hour: int, start_hour: int, end_hour: int) -> bool:
+    if start_hour < end_hour:
+        return start_hour <= hour < end_hour
+    return hour >= start_hour or hour < end_hour
+
+
+def _safe_office_text(text: str | None, *, limit: int = 160) -> str:
+    cleaned = re.sub(r"\s+", " ", redact(text or "")).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+_TASK_PRIORITY = {"paused": 3, "running": 2, "queued": 1}
+
+
+def _describe_pause_state(pause_detail: dict[str, Any] | None) -> tuple[str, str]:
+    kind = str((pause_detail or {}).get("kind") or "")
+    mapping = {
+        "browser_login": ("等你扫码/登录", "需要老板扫码或提供网页登录态才能继续干活～"),
+        "browser_authentication": ("等你网页认证", "网页触发了登录或验证，等老板接管一下～"),
+        "browser_handoff": ("等你接管网页", "浏览器需要老板手动点一下才能继续～"),
+        "approval_required": ("等你审批拍板", "有个关键动作正在等蟹老板点头批准！"),
+        "clarification": ("等你补充说明", "需求里有个细节想先和老板确认一下～"),
+        "connection_authorization": ("等你账号授权", "需要老板提供连接授权码才能继续～"),
+        "connection_identification": ("等你确认账号", "想请老板确认一下要连接的账号～"),
+    }
+    label, fallback = mapping.get(kind, ("等你确认", "老板快来看一眼，卡在这步等你拍板啦！"))
+    summary = _safe_office_text((pause_detail or {}).get("summary"))
+    return label, (summary or fallback)
+
+
+def _describe_running_task(bot_id: str, payload: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Return (state, zone, activity_label, speech_bubble) for a running task."""
+    kind = str(payload.get("kind") or "")
+    tool_call = payload.get("tool_call") if isinstance(payload.get("tool_call"), dict) else {}
+    tool_name = str(tool_call.get("tool") or "")
+    is_private_chat = bool(payload.get("chat_context"))
+
+    if "evolve" in tool_name or "build_tool" in tool_name:
+        return "evolving", "workshop", "改造升级工具中", "正在维修间打磨脚本、跑自测提升战斗力…"
+    if kind == "coding":
+        if bot_id == "reviewer":
+            req_txt = "" if is_private_chat else _safe_office_text(payload.get("request"), limit=90)
+            return "working", "workstation", "审查代码补丁", req_txt or "正在逐行挑刺审查补丁和单测…"
+        req_txt = "" if is_private_chat else _safe_office_text(payload.get("request"), limit=90)
+        return "working", "workstation", "敲代码改 bug", req_txt or "戴上耳机狂敲键盘实现需求中…"
+    if kind == "browser":
+        return "working", "workstation", "开浏览器调研中", "正在打开网页实地查资料、截图取证…"
+    if kind == "muse_heartbeat":
+        prompt_txt = _safe_office_text(payload.get("request"), limit=90)
+        return "working", "workstation", "自主巡航干活中", prompt_txt or "定时闹钟响了，正在按 Playbook 自主调研发帖中！"
+    if kind == "bot_event":
+        ev_kind = str(payload.get("event_kind") or "signal")
+        ch = str(payload.get("channel") or "event")
+        req_txt = _safe_office_text(payload.get("request") or payload.get("title"), limit=90)
+        if ev_kind == "delegated_task":
+            sender = str(payload.get("delegated_by") or "总管")
+            return "working", "workstation", f"执行派单 · {ch}", req_txt or f"正在处理 @{sender} 派发的专职任务单…"
+        if ev_kind == "delegation_result":
+            sender = str(payload.get("delegated_by") or "专职助手")
+            return "working", "workstation", f"验收回执 · {ch}", req_txt or f"正在复核 @{sender} 提交的任务回执…"
+        return "working", "workstation", f"事件唤醒 · {ch}", req_txt or f"收到 {ch} 新事件信号，已主动醒来响应！"
+    if is_private_chat:
+        return "working", "workstation", "回复老板私聊中", "正在专心回复老板刚刚发来的消息…"
+    req_txt = _safe_office_text(payload.get("request"), limit=90)
+    return "working", "workstation", "埋头处理任务中", req_txt or "正在全神贯注处理当前任务…"
 
 
 def _prefer_terminal_auth() -> bool:
@@ -163,6 +254,8 @@ class WebControlService:
         self._preflight_lock = Lock()
         self._preflight_until = 0.0
         self._preflight_result = {}
+        self._pause_sweep_lock = Lock()
+        self._next_pause_sweep = 0.0
 
     def close(self) -> None:
         self._acp_auth.close()
@@ -820,19 +913,642 @@ class WebControlService:
         tasks = self._queue().active_tasks()
         reports = self._relay_reports(tasks)
         for task in tasks:
-            report = reports[task.task_id]
-            if report and isinstance(report.get("next_role"), str):
-                active_counts[report["next_role"]] += 1
-            elif isinstance(task.payload, dict):
-                kind = task.payload.get("kind")
-                if kind == "coding":
-                    active_counts["coder"] += 1
-                elif kind in {"assistance", "browser", "connection"}:
-                    active_counts[task.payload.get("bot_id", "analyst")] += 1
+            primary = _primary_bot_for_task(task, reports[task.task_id])
+            if primary:
+                active_counts[primary] += 1
         return [
             self._bot_summary(card, registry, profiles[card.bot_id], active_counts)
             for card in cards
         ]
+
+    def office_live(self, *, now: float | None = None) -> dict[str, Any]:
+        from deepheart.workflows.pause_hygiene import pause_ttl_policy, sweep_paused_tasks
+
+        if now is None:
+            with self._pause_sweep_lock:
+                mono = time.monotonic()
+                if mono >= self._next_pause_sweep:
+                    self._next_pause_sweep = mono + 30.0
+                    sweep_paused_tasks(self.state_dir, stores=self._stores)
+        ts = time.time() if now is None else float(now)
+        local_dt = datetime.fromtimestamp(ts)
+        registry = self._registry()
+        cards = registry.list_all()
+        profiles = self._profiles.resolve_map(cards)
+        active_tasks = self._queue().active_tasks()
+        reports = self._relay_reports(active_tasks)
+        queue_workers = self._queue().queue_summary("")["workers"]
+
+        tasks_by_bot: dict[str, list[tuple[Task, dict[str, Any] | None]]] = {}
+        for task in active_tasks:
+            primary = _primary_bot_for_task(task, reports[task.task_id])
+            if primary:
+                tasks_by_bot.setdefault(primary, []).append((task, reports[task.task_id]))
+
+        has_muse_db = (self.state_dir / "muse.sqlite").is_file()
+        muse_store = MuseStore(self.state_dir) if has_muse_db else None
+        heartbeats_by_bot: dict[str, dict[str, Any]] = {}
+        custom_tool_counts: Counter[str] = Counter()
+        recent_feed: list[dict[str, Any]] = []
+        office_probes: list[dict[str, Any]] = []
+        office_delegations: list[dict[str, Any]] = []
+        bot_names = {card.bot_id: card.name for card in cards}
+
+        if muse_store is not None:
+            for hb in muse_store.list_heartbeats():
+                bid = hb["bot_id"]
+                existing = heartbeats_by_bot.get(bid)
+                rank = (int(hb.get("enabled") or 0), 1 if hb.get("mode") == "autonomous" else 0, float(hb.get("created_at") or 0))
+                if existing is None or rank > existing["_rank"]:
+                    heartbeats_by_bot[bid] = {**hb, "_rank": rank}
+            for tool in muse_store.list_custom_tools():
+                custom_tool_counts[str(tool.get("bot_id") or "")] += 1
+            for item in muse_store.recent_activities_all(limit=24):
+                bid = str(item.get("bot_id") or "")
+                recent_feed.append(
+                    {
+                        "id": int(item["id"]),
+                        "bot_id": bid,
+                        "bot_name": bot_names.get(bid, bid),
+                        "action_type": str(item.get("action_type") or ""),
+                        "goal": _safe_office_text(item.get("goal"), limit=120),
+                        "status": str(item.get("status") or ""),
+                        "summary": _safe_office_text(item.get("summary"), limit=180),
+                        "day": str(item.get("day") or ""),
+                        "created_at": float(item.get("created_at") or 0.0),
+                    }
+                )
+            for p in muse_store.list_probes():
+                office_probes.append(self._sanitize_probe(p, muse_store=muse_store, bot_names=bot_names, ts=ts))
+            for d in muse_store.list_delegations(limit=15):
+                from_id = str(d.get("from_bot_id") or "")
+                to_id = str(d.get("to_bot_id") or "")
+                office_delegations.append(
+                    {
+                        "delegation_id": str(d["delegation_id"]),
+                        "parent_task_id": str(d["parent_task_id"]),
+                        "child_task_id": str(d["child_task_id"]),
+                        "callback_task_id": d.get("callback_task_id"),
+                        "from_bot_id": from_id,
+                        "from_bot_name": bot_names.get(from_id, from_id),
+                        "to_bot_id": to_id,
+                        "to_bot_name": bot_names.get(to_id, to_id),
+                        "channel": str(d.get("channel") or ""),
+                        "goal": _safe_office_text(d.get("goal"), limit=140),
+                        "status": str(d.get("status") or "queued"),
+                        "result_summary": _safe_office_text(d.get("result_summary"), limit=160) if d.get("result_summary") else None,
+                        "created_at": float(d.get("created_at") or 0.0),
+                        "updated_at": float(d.get("updated_at") or 0.0),
+                    }
+                )
+
+        summary_counts: Counter[str] = Counter()
+        office_bots: list[dict[str, Any]] = []
+        for card in cards:
+            usage = registry.usage(card.bot_id)
+            profile = profiles[card.bot_id]
+            bot_tasks = tasks_by_bot.get(card.bot_id, [])
+            bot_tasks.sort(key=lambda pair: _TASK_PRIORITY.get(pair[0].status, 0), reverse=True)
+            top_task, _top_report = bot_tasks[0] if bot_tasks else (None, None)
+            paused_pairs = sorted(
+                (pair for pair in bot_tasks if pair[0].status == "paused"),
+                key=lambda pair: (pair[0].pause_version, pair[0].task_id),
+                reverse=True,
+            )
+            pending_tasks: list[dict[str, Any]] = []
+            for p_task, _p_report in paused_pairs:
+                p_detail = p_task.pause_detail if isinstance(p_task.pause_detail, dict) else {}
+                approval = (
+                    ApprovalRequest.from_task(p_task)
+                    if isinstance(p_detail.get("action_sha256"), str) and isinstance(p_detail.get("action"), dict)
+                    else None
+                )
+                pause_kind = str(p_detail.get("kind") or "")
+                action_obj = approval.action if approval is not None and isinstance(approval.action, dict) else {}
+                action_kind = str(action_obj.get("kind") or "") or None
+                registry_approval = bool(action_obj.get("registry")) and action_kind in {
+                    "enable_capability",
+                    "grant_capability",
+                }
+                p_is_chat = bool(isinstance(p_task.payload, dict) and p_task.payload.get("chat_context"))
+                p_summary = _safe_office_text(p_detail.get("summary"), limit=220) or _describe_pause_state(p_detail)[1]
+                pending_tasks.append(
+                    {
+                        "task_id": p_task.task_id,
+                        "pause_version": p_task.pause_version,
+                        "pause_kind": pause_kind,
+                        "action_kind": action_kind,
+                        "action_sha256": approval.action_sha256 if approval is not None else None,
+                        "registry_approval": registry_approval,
+                        "summary": p_summary,
+                        "source_channel": "chat" if p_is_chat else "web",
+                        "can_approve": approval is not None,
+                        "can_clarify": pause_kind == "clarification",
+                        "can_resume": approval is None
+                        and pause_kind
+                        not in {
+                            "clarification",
+                            "browser_login",
+                            "connection_authorization",
+                            "connection_identification",
+                        },
+                        "needs_form_auth": pause_kind
+                        in {
+                            "browser_login",
+                            "connection_authorization",
+                            "connection_identification",
+                        },
+                    }
+                )
+            hb = heartbeats_by_bot.get(card.bot_id)
+
+            recent_acts: list[dict[str, Any]] = []
+            playbook_info: dict[str, Any] | None = None
+            today_stats = {
+                "day": local_dt.strftime("%Y-%m-%d"),
+                "posts": 0,
+                "engagements": 0,
+                "browses": 0,
+                "reviews": 0,
+                "rests": 0,
+                "total": 0,
+                "minutes_since_last_post": None,
+            }
+            if muse_store is not None:
+                today_stats = muse_store.today_activity_stats(card.bot_id, now=ts)
+                pb = muse_store.get_playbook(card.bot_id)
+                if pb is not None:
+                    playbook_info = {
+                        "version": int(pb["version"]),
+                        "source": str(pb["source"]),
+                        "reason": _safe_office_text(pb.get("reason"), limit=120),
+                        "created_at": float(pb["created_at"]),
+                    }
+                for act in muse_store.recent_activities(card.bot_id, limit=8):
+                    recent_acts.append(
+                        {
+                            "id": int(act["id"]),
+                            "action_type": str(act.get("action_type") or ""),
+                            "goal": _safe_office_text(act.get("goal"), limit=120),
+                            "status": str(act.get("status") or ""),
+                            "summary": _safe_office_text(act.get("summary"), limit=180),
+                            "day": str(act.get("day") or ""),
+                            "created_at": float(act.get("created_at") or 0.0),
+                        }
+                    )
+
+            hb_info: dict[str, Any] | None = None
+            if hb is not None:
+                next_run_at = float(hb.get("next_run_at") or ts)
+                hb_info = {
+                    "id": str(hb["id"]),
+                    "mode": str(hb.get("mode") or "chat"),
+                    "enabled": bool(hb.get("enabled")),
+                    "interval_minutes": int(hb["interval_minutes"]) if hb.get("interval_minutes") is not None else 60,
+                    "active_start_hour": int(hb["active_start_hour"]) if hb.get("active_start_hour") is not None else 9,
+                    "active_end_hour": int(hb["active_end_hour"]) if hb.get("active_end_hour") is not None else 23,
+                    "next_run_at": next_run_at,
+                    "next_run_in_seconds": max(0, int(round(next_run_at - ts))) if hb.get("enabled") else None,
+                    "last_run_at": float(hb["last_run_at"]) if hb.get("last_run_at") is not None else None,
+                    "last_status": str(hb["last_status"]) if hb.get("last_status") else None,
+                    "last_summary": _safe_office_text(hb.get("last_summary"), limit=140) if hb.get("last_summary") else None,
+                    "run_count": int(hb.get("run_count") or 0),
+                }
+
+            current_task_info: dict[str, Any] | None = None
+            if top_task is not None:
+                top_payload = top_task.payload if isinstance(top_task.payload, dict) else {}
+                is_chat = bool(top_payload.get("chat_context"))
+                if top_task.status == "paused":
+                    t_summary = _safe_office_text((top_task.pause_detail or {}).get("summary"), limit=120)
+                elif is_chat:
+                    t_summary = "正在处理私聊对话"
+                else:
+                    t_summary = _safe_office_text(top_payload.get("request"), limit=120)
+                t_kind = str(top_payload.get("kind") or "task")
+                ev_kind = str(top_payload.get("event_kind") or "")
+                if t_kind == "bot_event":
+                    wake_source = "delegation" if ev_kind in {"delegated_task", "delegation_result"} else "event"
+                elif t_kind == "muse_heartbeat":
+                    wake_source = "heartbeat"
+                elif is_chat:
+                    wake_source = "chat"
+                else:
+                    wake_source = "task"
+                current_task_info = {
+                    "task_id": top_task.task_id,
+                    "kind": t_kind,
+                    "status": top_task.status,
+                    "pool": top_task.pool,
+                    "started_by_chat": is_chat,
+                    "wake_source": wake_source,
+                    **({"channel": str(top_payload["channel"])} if top_payload.get("channel") else {}),
+                    **({"delegated_by": str(top_payload["delegated_by"])} if top_payload.get("delegated_by") else {}),
+                    "summary": t_summary,
+                }
+
+            # State machine derivation
+            if card.status != "active":
+                state = "archived"
+                zone = "archived"
+                is_working = False
+                activity_label = "已归档休假"
+                speech_bubble = "已休长假，需要时可以从花名册一键复活～"
+            elif top_task is not None and top_task.status == "paused":
+                state = "needs_boss"
+                zone = "meeting"
+                is_working = False
+                activity_label, speech_bubble = _describe_pause_state(
+                    top_task.pause_detail if isinstance(top_task.pause_detail, dict) else None
+                )
+            elif top_task is not None and top_task.status == "running":
+                top_payload = top_task.payload if isinstance(top_task.payload, dict) else {}
+                state, zone, activity_label, speech_bubble = _describe_running_task(card.bot_id, top_payload)
+                is_working = True
+            elif top_task is not None and top_task.status == "queued":
+                state = "queued"
+                zone = "workstation"
+                is_working = True
+                activity_label = "接单准备开工"
+                speech_bubble = "刚接到新活，正在工位热身排队等执行槽位…"
+            elif hb is not None and bool(hb.get("enabled")):
+                start_h = int(hb["active_start_hour"]) if hb.get("active_start_hour") is not None else 9
+                end_h = int(hb["active_end_hour"]) if hb.get("active_end_hour") is not None else 23
+                last_status = str(hb.get("last_status") or "")
+                last_run_at = float(hb["last_run_at"]) if hb.get("last_run_at") is not None else None
+                if hb.get("mode") == "autonomous" and (
+                    not _in_active_hours(local_dt.hour, start_h, end_h) or last_status == "sleep"
+                ):
+                    state = "sleeping"
+                    zone = "bedroom"
+                    is_working = False
+                    activity_label = "下班睡觉中"
+                    speech_bubble = f"已下班钻被窝补觉啦（{start_h:02d}:00–{end_h:02d}:00 上班）"
+                elif last_status in {"script_error", "timeout", "failed", "blocked_dlp"} and (
+                    last_run_at is None or ts - last_run_at <= 7200
+                ):
+                    state = "error"
+                    zone = "workshop"
+                    is_working = False
+                    error_labels = {
+                        "script_error": "脚本报错待自修",
+                        "timeout": "刚才超时卡壳",
+                        "blocked_dlp": "触发安全拦截",
+                        "failed": "执行报错排查",
+                    }
+                    activity_label = error_labels.get(last_status, "执行报错排查")
+                    speech_bubble = _safe_office_text(hb.get("last_summary")) or "刚才卡壳了，准备下次巡航进维修间自修。"
+                elif last_status == "needs_user":
+                    state = "needs_boss"
+                    zone = "meeting"
+                    is_working = False
+                    activity_label = "喊老板支援中"
+                    speech_bubble = _safe_office_text(hb.get("last_summary")) or "遇到需要老板拍板的事啦！"
+                else:
+                    state = "slacking"
+                    zone = "lounge"
+                    is_working = False
+                    latest_act = recent_acts[0] if recent_acts else None
+                    next_in_min = max(0, round((float(hb.get("next_run_at") or ts) - ts) / 60.0))
+                    if latest_act and latest_act["action_type"] == "rest":
+                        activity_label = "正大光明摸鱼中"
+                    else:
+                        activity_label = "刚交差·喝咖啡摸鱼"
+                    if hb.get("last_summary"):
+                        speech_bubble = _safe_office_text(hb.get("last_summary"), limit=110)
+                    else:
+                        speech_bubble = f"在茶水间歇会儿喝杯咖啡，约 {next_in_min} 分钟后继续巡航开工"
+            else:
+                state = "slacking"
+                zone = "lounge"
+                is_working = False
+                if card.bot_id == "coder":
+                    activity_label = "没需求·擦键盘摸鱼"
+                elif card.bot_id == "reviewer":
+                    activity_label = "等交作业·喝茶摸鱼"
+                else:
+                    activity_label = "待命·茶水间摸鱼"
+                if usage.last_used > 0:
+                    speech_bubble = "刚忙完一阵，正在茶水间泡咖啡等老板派活～"
+                else:
+                    speech_bubble = "今天还没收到新派单，正在茶水间快乐摸鱼中～"
+
+            summary_counts[state] += 1
+            if card.status == "active":
+                summary_counts["total_active"] += 1
+
+            office_bots.append(
+                {
+                    "bot_id": card.bot_id,
+                    "name": card.name,
+                    "duty": card.duty,
+                    "status": card.status,
+                    "version": card.version,
+                    "routing_tier": card.routing_tier,
+                    "ui_profile": asdict(profile),
+                    "active_tasks_count": len(bot_tasks),
+                    "state": state,
+                    "zone": zone,
+                    "is_working": is_working,
+                    "activity_label": activity_label,
+                    "speech_bubble": speech_bubble,
+                    "current_task": current_task_info,
+                    "pending_tasks": pending_tasks,
+                    "heartbeat": hb_info,
+                    "playbook": playbook_info,
+                    "today_stats": today_stats,
+                    "custom_tools_count": custom_tool_counts.get(card.bot_id, 0),
+                    "recent_activities": recent_acts,
+                }
+            )
+
+        state_order = {
+            "needs_boss": 0,
+            "working": 1,
+            "evolving": 2,
+            "queued": 3,
+            "error": 4,
+            "slacking": 5,
+            "sleeping": 6,
+            "archived": 7,
+        }
+        office_bots.sort(
+            key=lambda b: (
+                state_order.get(b["state"], 9),
+                -int(bool(b["ui_profile"]["primary"])),
+                -int(bool(b["heartbeat"] and b["heartbeat"]["enabled"])),
+                b["bot_id"],
+            )
+        )
+
+        return {
+            "generated_at": ts,
+            "local_time": local_dt.strftime("%H:%M"),
+            "summary": {
+                "total_active": summary_counts["total_active"],
+                "working": summary_counts["working"] + summary_counts["evolving"] + summary_counts["queued"],
+                "working_only": summary_counts["working"],
+                "evolving": summary_counts["evolving"],
+                "queued": summary_counts["queued"],
+                "needs_boss": summary_counts["needs_boss"],
+                "slacking": summary_counts["slacking"],
+                "sleeping": summary_counts["sleeping"],
+                "error": summary_counts["error"],
+                "archived": summary_counts["archived"],
+                "online_workers": sum(int(pool.get("online") or 0) for pool in queue_workers.values()),
+                "probes_total": len(office_probes),
+                "probes_enabled": sum(1 for p in office_probes if p["enabled"]),
+                "active_delegations": sum(1 for d in office_delegations if d["status"] in {"queued", "running"}),
+            },
+            "queue_workers": queue_workers,
+            "bots": office_bots,
+            "probes": office_probes,
+            "delegations": office_delegations,
+            "recent_feed": recent_feed,
+            "pause_policy": pause_ttl_policy(),
+        }
+
+    @staticmethod
+    def _sanitize_probe(
+        probe: dict[str, Any],
+        *,
+        muse_store: MuseStore,
+        bot_names: dict[str, str],
+        ts: float,
+    ) -> dict[str, Any]:
+        raw_cfg = probe.get("config") if isinstance(probe.get("config"), dict) else {}
+        safe_cfg = {k: v for k, v in raw_cfg.items() if k != "token_sha256"}
+        next_check = float(probe["next_check_at"]) if probe.get("next_check_at") is not None else ts
+        target_id = str(probe["target_bot_id"])
+        coord_id = str(probe["coordinator_bot_id"]) if probe.get("coordinator_bot_id") else None
+        return {
+            "probe_id": str(probe["probe_id"]),
+            "name": str(probe["name"]),
+            "channel": str(probe["channel"]),
+            "kind": str(probe["kind"]),
+            "target_bot_id": target_id,
+            "target_bot_name": bot_names.get(target_id, target_id),
+            "coordinator_bot_id": coord_id,
+            "enabled": bool(probe.get("enabled")),
+            "interval_seconds": int(probe["interval_seconds"]) if probe.get("interval_seconds") is not None else 300,
+            "max_wakes_per_hour": int(probe["max_wakes_per_hour"]) if probe.get("max_wakes_per_hour") is not None else 6,
+            "wakes_1h": muse_store.count_probe_wakes_since(str(probe["probe_id"]), ts - 3600.0),
+            "next_check_at": next_check,
+            "next_check_in_seconds": max(0, int(round(next_check - ts))) if probe.get("enabled") and probe.get("kind") != "webhook" else None,
+            "last_checked_at": float(probe["last_checked_at"]) if probe.get("last_checked_at") is not None else None,
+            "last_event_at": float(probe["last_event_at"]) if probe.get("last_event_at") is not None else None,
+            "last_status": str(probe["last_status"]) if probe.get("last_status") else None,
+            "last_summary": _safe_office_text(probe.get("last_summary"), limit=180) if probe.get("last_summary") else None,
+            "events_total": int(probe.get("events_total") or 0),
+            "consecutive_errors": int(probe.get("consecutive_errors") or 0),
+            "has_token": bool(raw_cfg.get("token_sha256")),
+            "config": safe_cfg,
+        }
+
+    def office_list_probes(self) -> dict[str, Any]:
+        ts = time.time()
+        cards = self._registry().list_all()
+        bot_names = {c.bot_id: c.name for c in cards}
+        muse_store = MuseStore(self.state_dir)
+        return {
+            "probes": [
+                self._sanitize_probe(p, muse_store=muse_store, bot_names=bot_names, ts=ts)
+                for p in muse_store.list_probes()
+            ]
+        }
+
+    def office_upsert_probe(self, req: UpsertChannelProbeRequest) -> dict[str, Any]:
+        from deepheart.workflows.muse import _normalize_command, _safe_project_dir, _validate_public_url
+
+        registry = self._registry()
+        target_card = registry.get(req.target_bot_id)
+        if target_card.status != "active" or not target_card.is_readonly_role:
+            raise ValueError(f"目标 Bot {req.target_bot_id!r} 未启用或不支持接收事件。")
+        if req.coordinator_bot_id:
+            coord_card = registry.get(req.coordinator_bot_id)
+            if coord_card.status != "active" or not coord_card.is_readonly_role:
+                raise ValueError(f"协调总管 Bot {req.coordinator_bot_id!r} 未启用。")
+
+        cfg = {k: v for k, v in dict(req.config).items() if k != "token_sha256"}
+        if req.kind == "http_feed":
+            raw_url = str(cfg.get("url") or "").strip()
+            if not raw_url:
+                raise ValueError("HTTP/RSS 探针必须提供公开 url。")
+            cfg["url"] = _validate_public_url(raw_url)
+        elif req.kind == "script":
+            project = str(cfg.get("project") or "").strip()
+            if not project:
+                raise ValueError("脚本探针必须指定沙箱项目 project。")
+            _safe_project_dir(self.state_dir, project)
+            cmd = _normalize_command(cfg.get("command"), max_items=24)
+            if len(cmd) < 2:
+                raise ValueError("脚本探针必须提供完整脚本执行命令 command。")
+            cfg["command"] = cmd
+        elif req.kind == "webhook":
+            if req.webhook_token:
+                cfg["token_sha256"] = hashlib.sha256(req.webhook_token.encode("utf-8")).hexdigest()
+            else:
+                existing = MuseStore(self.state_dir).get_probe(req.probe_id)
+                if existing and isinstance(existing.get("config"), dict) and existing["config"].get("token_sha256"):
+                    cfg["token_sha256"] = existing["config"]["token_sha256"]
+
+        MuseStore(self.state_dir).upsert_probe(
+            req.probe_id,
+            name=req.name,
+            channel=req.channel,
+            kind=req.kind,
+            target_bot_id=req.target_bot_id,
+            coordinator_bot_id=req.coordinator_bot_id,
+            enabled=req.enabled,
+            interval_seconds=req.interval_seconds,
+            max_wakes_per_hour=req.max_wakes_per_hour,
+            config=cfg,
+        )
+        return self.office_live()
+
+    def office_toggle_probe(self, probe_id: str, req: ToggleProbeRequest) -> dict[str, Any]:
+        updated = MuseStore(self.state_dir).set_probe_enabled(probe_id, req.enabled)
+        if updated is None:
+            raise KeyError(f"找不到探针 {probe_id!r}")
+        return self.office_live()
+
+    def office_run_probe(self, probe_id: str, req: RunProbeRequest) -> dict[str, Any]:
+        from deepheart.workflows.channel_probes import run_probe_once
+
+        probe = MuseStore(self.state_dir).get_probe(probe_id)
+        if probe is None:
+            raise KeyError(f"找不到探针 {probe_id!r}")
+        run_res = run_probe_once(
+            self.state_dir,
+            probe,
+            stores=self._stores,
+            force_emit_first=req.force_emit_first,
+        )
+        snapshot = self.office_live()
+        return {**snapshot, "probe_run": run_res}
+
+    def office_delete_probe(self, probe_id: str) -> dict[str, Any]:
+        if not MuseStore(self.state_dir).delete_probe(probe_id):
+            raise KeyError(f"找不到探针 {probe_id!r}")
+        return self.office_live()
+
+    def office_ingest_webhook(self, probe_id: str, req: IngestWebhookRequest) -> dict[str, Any]:
+        from deepheart.workflows.channel_probes import ingest_webhook_event
+
+        ingest_res = ingest_webhook_event(
+            self.state_dir,
+            probe_id,
+            req.model_dump(exclude={"token"}),
+            token=req.token,
+            stores=self._stores,
+        )
+        snapshot = self.office_live()
+        return {**snapshot, "ingest_result": ingest_res}
+
+    def office_dispatch_delegation(self, req: DispatchDelegationRequest) -> dict[str, Any]:
+        from deepheart.entrypoints.triggers import submit_bot_event
+
+        registry = self._registry()
+        from_card = registry.get(req.from_bot_id)
+        to_card = registry.get(req.to_bot_id)
+        if from_card.status != "active" or not from_card.is_readonly_role:
+            raise ValueError(f"派单方 Bot {req.from_bot_id!r} 未启用。")
+        if to_card.status != "active" or not to_card.is_readonly_role:
+            raise ValueError(f"接单方 Bot {req.to_bot_id!r} 未启用。")
+        if req.from_bot_id == req.to_bot_id:
+            raise ValueError("不能向自己派发专职任务单。")
+
+        delegation_id = "dlg-" + uuid4().hex[:12]
+        channel = (req.channel.strip() or req.to_bot_id)[:48]
+        receipt = submit_bot_event(
+            self.state_dir,
+            f"delegate:{delegation_id}",
+            delegation_id,
+            bot_id=req.to_bot_id,
+            channel=channel,
+            event_kind="delegated_task",
+            title=f"来自 {from_card.name} 的任务单",
+            summary=req.goal,
+            data={"from_bot_id": req.from_bot_id},
+            coordinator_bot_id=req.from_bot_id,
+            delegation_id=delegation_id,
+            delegation_depth=1,
+            delegated_by=req.from_bot_id,
+            overlap="queue_one",
+            priority=2,
+            stores=self._stores,
+        )
+        delegation = MuseStore(self.state_dir).create_delegation(
+            delegation_id,
+            parent_task_id=f"manual:{delegation_id}",
+            child_task_id=receipt.task_id or delegation_id,
+            from_bot_id=req.from_bot_id,
+            to_bot_id=req.to_bot_id,
+            channel=channel,
+            goal=req.goal,
+            status="queued",
+        )
+        snapshot = self.office_live()
+        return {**snapshot, "delegation": delegation}
+
+    def office_approve_task(self, task_id: str, req: ApproveTaskRequest) -> dict[str, Any]:
+        self._channels.approve(task_id, **req.model_dump(exclude_defaults=True))
+        return self.office_live()
+
+    def office_cancel_task(self, task_id: str, req: CancelTaskRequest) -> dict[str, Any]:
+        self._channels.cancel(task_id, operation_id=req.operation_id, expected_version=req.expected_version)
+        return self.office_live()
+
+    def office_resume_task(self, task_id: str, req: ResumeTaskRequest) -> dict[str, Any]:
+        if req.clarification is None:
+            self._channels.resume(task_id, pause_version=req.pause_version)
+        else:
+            if req.pause_version is None:
+                raise ValueError("请提供当前问题的版本。")
+            self._queue().resume(
+                task_id,
+                {"kind": "clarification", "answer": req.clarification},
+                pause_version=req.pause_version,
+            )
+        return self.office_live()
+
+    def office_wake_bot(self, bot_id: str) -> dict[str, Any]:
+        from deepheart.scheduling.scheduler import TaskConflict
+
+        card = self._registry().get(bot_id)
+        if card.status != "active" or not card.is_readonly_role:
+            raise ValueError("该 Bot 当前未启用或不支持定时巡航。")
+        muse_store = MuseStore(self.state_dir)
+        hbs = [h for h in muse_store.list_heartbeats(bot_id=bot_id) if h.get("enabled")]
+        if not hbs:
+            raise ValueError("该 Bot 尚未开启定时巡航，无法立即唤醒。")
+        hbs.sort(key=lambda h: (1 if h.get("mode") == "autonomous" else 0, float(h.get("created_at") or 0)), reverse=True)
+        hb = hbs[0]
+        now_ts = time.time()
+        muse_store.reschedule_next_run(hb["id"], now_ts - 1.0)
+        resource_key = f"muse-heartbeat:{hb['id']}"
+        queue = self._queue()
+        already_active = any(
+            t.resource_key == resource_key and t.status in {"queued", "running"}
+            for t in queue.active_tasks()
+        )
+        if not already_active:
+            try:
+                queue.submit(
+                    {
+                        "kind": "muse_heartbeat",
+                        "heartbeat_id": hb["id"],
+                        "bot_id": hb["bot_id"],
+                        "request": hb["prompt"],
+                    },
+                    task_id=f"hb-{hb['id']}-{int(now_ts * 1000)}",
+                    pool="light",
+                    priority=2,
+                    resource_key=resource_key,
+                )
+            except TaskConflict:
+                pass
+        return self.office_live()
 
     def get_bot(self, bot_id: str) -> dict[str, Any]:
         registry = self._registry()

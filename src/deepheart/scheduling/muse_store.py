@@ -15,6 +15,8 @@ from deepheart.scheduling.notifications import identity
 _MAX_ACTIVE_HEARTBEATS = 20
 _MAX_INTERVAL_MINUTES = 10080
 _MAX_CUSTOM_TOOLS_PER_BOT = 30
+_MAX_CHANNEL_PROBES = 50
+_MAX_PROBE_SEEN_PER_PROBE = 500
 _SAFE_TOOL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,48}$")
 
 _SCHEMA = """
@@ -89,6 +91,51 @@ CREATE TABLE IF NOT EXISTS custom_tools (
     last_used_at REAL
 );
 CREATE INDEX IF NOT EXISTS custom_tools_by_bot ON custom_tools (bot_id, name);
+CREATE TABLE IF NOT EXISTS channel_probes (
+    probe_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('http_feed', 'webhook', 'script')),
+    target_bot_id TEXT NOT NULL,
+    coordinator_bot_id TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    interval_seconds INTEGER NOT NULL DEFAULT 300,
+    max_wakes_per_hour INTEGER NOT NULL DEFAULT 6,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    next_check_at REAL NOT NULL,
+    last_checked_at REAL,
+    last_event_at REAL,
+    last_status TEXT,
+    last_summary TEXT,
+    events_total INTEGER NOT NULL DEFAULT 0,
+    consecutive_errors INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS channel_probes_due ON channel_probes (enabled, kind, next_check_at);
+CREATE TABLE IF NOT EXISTS channel_probe_seen (
+    probe_id TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    seen_at REAL NOT NULL,
+    emitted INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (probe_id, event_key)
+);
+CREATE INDEX IF NOT EXISTS channel_probe_seen_time ON channel_probe_seen (probe_id, seen_at DESC);
+CREATE TABLE IF NOT EXISTS bot_delegations (
+    delegation_id TEXT PRIMARY KEY,
+    parent_task_id TEXT NOT NULL,
+    child_task_id TEXT NOT NULL,
+    from_bot_id TEXT NOT NULL,
+    to_bot_id TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT '',
+    goal TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+    result_summary TEXT,
+    callback_task_id TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS bot_delegations_recent ON bot_delegations (created_at DESC);
+CREATE INDEX IF NOT EXISTS bot_delegations_child ON bot_delegations (child_task_id);
 """
 
 
@@ -115,6 +162,18 @@ def _tool_dict(row: Any) -> dict[str, Any]:
             data["command"] = []
     else:
         data["command"] = []
+    return data
+
+
+def _probe_dict(row: Any) -> dict[str, Any]:
+    data = dict(row)
+    raw_cfg = data.pop("config_json", "{}")
+    try:
+        parsed = json.loads(raw_cfg) if isinstance(raw_cfg, str) and raw_cfg else {}
+    except (TypeError, ValueError):
+        parsed = {}
+    data["config"] = parsed if isinstance(parsed, dict) else {}
+    data["enabled"] = bool(data.get("enabled"))
     return data
 
 
@@ -417,6 +476,14 @@ class MuseStore:
             ).fetchall()
             return [_row_dict(r) for r in rows]
 
+    def recent_activities_all(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM bot_activity_log ORDER BY created_at DESC, id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+            return [_row_dict(r) for r in rows]
+
     def today_activity_stats(self, bot_id: str, *, now: float | None = None) -> dict[str, Any]:
         ts = time.time() if now is None else float(now)
         day = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
@@ -580,3 +647,338 @@ class MuseStore:
         with self._db.write() as conn:
             cur = conn.execute("DELETE FROM custom_tools WHERE tool_key = ?", (tool_key,))
             return cur.rowcount > 0
+
+    def upsert_probe(
+        self,
+        probe_id: str,
+        *,
+        name: str,
+        channel: str,
+        kind: str,
+        target_bot_id: str,
+        coordinator_bot_id: str | None = "dafeiyu",
+        enabled: bool = True,
+        interval_seconds: int = 300,
+        max_wakes_per_hour: int = 6,
+        config: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        clean_id = probe_id.strip()
+        clean_name = name.strip()
+        clean_channel = channel.strip()
+        clean_target = target_bot_id.strip()
+        clean_coord = coordinator_bot_id.strip() if isinstance(coordinator_bot_id, str) and coordinator_bot_id.strip() else None
+        if not _SAFE_TOOL_RE.fullmatch(clean_id):
+            raise ValueError("探针 ID 仅允许字母、数字、下划线与短横线（1–49 字符）。")
+        if not clean_name or not clean_channel or not clean_target:
+            raise ValueError("探针需要有效的名称、渠道名与目标 Bot。")
+        if kind not in {"http_feed", "webhook", "script"}:
+            raise ValueError("探针类型必须是 http_feed、webhook 或 script。")
+        clamped_interval = max(30, min(86400, int(interval_seconds)))
+        clamped_wakes = max(1, min(60, int(max_wakes_per_hour)))
+        cfg_json = json.dumps(dict(config or {}), ensure_ascii=False)
+        ts = time.time() if now is None else float(now)
+        with self._db.write() as conn:
+            existing = conn.execute("SELECT 1 FROM channel_probes WHERE probe_id = ?", (clean_id,)).fetchone()
+            if existing is None:
+                total = conn.execute("SELECT count(*) FROM channel_probes").fetchone()[0]
+                if total >= _MAX_CHANNEL_PROBES:
+                    raise ValueError(f"最多注册 {_MAX_CHANNEL_PROBES} 个渠道探针。")
+            row = conn.execute(
+                """
+                INSERT INTO channel_probes (
+                    probe_id, name, channel, kind, target_bot_id, coordinator_bot_id,
+                    enabled, interval_seconds, max_wakes_per_hour, config_json,
+                    next_check_at, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(probe_id) DO UPDATE SET
+                    name = excluded.name,
+                    channel = excluded.channel,
+                    kind = excluded.kind,
+                    target_bot_id = excluded.target_bot_id,
+                    coordinator_bot_id = excluded.coordinator_bot_id,
+                    enabled = excluded.enabled,
+                    interval_seconds = excluded.interval_seconds,
+                    max_wakes_per_hour = excluded.max_wakes_per_hour,
+                    config_json = excluded.config_json
+                RETURNING *
+                """,
+                (
+                    clean_id,
+                    clean_name[:120],
+                    clean_channel[:48],
+                    kind,
+                    clean_target,
+                    clean_coord,
+                    1 if enabled else 0,
+                    clamped_interval,
+                    clamped_wakes,
+                    cfg_json,
+                    ts,
+                    ts,
+                ),
+            ).fetchone()
+            return _probe_dict(row)
+
+    def get_probe(self, probe_id: str) -> dict[str, Any] | None:
+        with self._db.connect() as conn:
+            row = conn.execute("SELECT * FROM channel_probes WHERE probe_id = ?", (probe_id.strip(),)).fetchone()
+            return _probe_dict(row) if row is not None else None
+
+    def list_probes(self, *, target_bot_id: str | None = None, enabled_only: bool = False) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if target_bot_id:
+            clauses.append("target_bot_id = ?")
+            params.append(target_bot_id.strip())
+        if enabled_only:
+            clauses.append("enabled = 1")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM channel_probes {where} ORDER BY enabled DESC, created_at ASC, probe_id ASC",
+                tuple(params),
+            ).fetchall()
+            return [_probe_dict(r) for r in rows]
+
+    def set_probe_enabled(self, probe_id: str, enabled: bool, *, now: float | None = None) -> dict[str, Any] | None:
+        ts = time.time() if now is None else float(now)
+        with self._db.write() as conn:
+            if enabled:
+                row = conn.execute(
+                    "UPDATE channel_probes SET enabled = 1, next_check_at = ? WHERE probe_id = ? RETURNING *",
+                    (ts, probe_id.strip()),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "UPDATE channel_probes SET enabled = 0 WHERE probe_id = ? RETURNING *",
+                    (probe_id.strip(),),
+                ).fetchone()
+            return _probe_dict(row) if row is not None else None
+
+    def delete_probe(self, probe_id: str) -> bool:
+        clean_id = probe_id.strip()
+        with self._db.write() as conn:
+            conn.execute("DELETE FROM channel_probe_seen WHERE probe_id = ?", (clean_id,))
+            cur = conn.execute("DELETE FROM channel_probes WHERE probe_id = ?", (clean_id,))
+            return cur.rowcount > 0
+
+    def claim_due_probes(self, *, now: float | None = None, limit: int = 2) -> list[dict[str, Any]]:
+        ts = time.time() if now is None else float(now)
+        with self._db.write() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM channel_probes
+                WHERE enabled = 1 AND kind != 'webhook' AND next_check_at <= ?
+                ORDER BY next_check_at ASC, probe_id ASC
+                LIMIT ?
+                """,
+                (ts, max(1, int(limit))),
+            ).fetchall()
+            claimed: list[dict[str, Any]] = []
+            for row in rows:
+                interval = max(30, int(row["interval_seconds"]) if row["interval_seconds"] is not None else 300)
+                next_check = ts + interval
+                conn.execute(
+                    "UPDATE channel_probes SET next_check_at = ? WHERE probe_id = ? AND enabled = 1 AND next_check_at = ?",
+                    (next_check, row["probe_id"], row["next_check_at"]),
+                )
+                item = _probe_dict(row)
+                item["next_check_at"] = next_check
+                claimed.append(item)
+            return claimed
+
+    def record_probe_check(
+        self,
+        probe_id: str,
+        *,
+        status: str,
+        summary: str,
+        had_event: bool = False,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        ts = time.time() if now is None else float(now)
+        clean_id = probe_id.strip()
+        is_err = status == "error"
+        with self._db.write() as conn:
+            row = conn.execute(
+                """
+                UPDATE channel_probes
+                SET last_checked_at = ?,
+                    last_status = ?,
+                    last_summary = ?,
+                    last_event_at = CASE WHEN ? THEN ? ELSE last_event_at END,
+                    events_total = events_total + CASE WHEN ? THEN 1 ELSE 0 END,
+                    consecutive_errors = CASE WHEN ? THEN consecutive_errors + 1 ELSE 0 END
+                WHERE probe_id = ?
+                RETURNING *
+                """,
+                (
+                    ts,
+                    status[:48],
+                    summary[:400],
+                    1 if had_event else 0,
+                    ts,
+                    1 if had_event else 0,
+                    1 if is_err else 0,
+                    clean_id,
+                ),
+            ).fetchone()
+            return _probe_dict(row) if row is not None else None
+
+    def count_probe_seen(self, probe_id: str) -> int:
+        with self._db.connect() as conn:
+            return int(conn.execute("SELECT count(*) FROM channel_probe_seen WHERE probe_id = ?", (probe_id.strip(),)).fetchone()[0])
+
+    def is_probe_seen(self, probe_id: str, event_key: str) -> bool:
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM channel_probe_seen WHERE probe_id = ? AND event_key = ?",
+                (probe_id.strip(), event_key.strip()),
+            ).fetchone()
+            return row is not None
+
+    def count_probe_wakes_since(self, probe_id: str, since_ts: float) -> int:
+        with self._db.connect() as conn:
+            return int(
+                conn.execute(
+                    "SELECT count(*) FROM channel_probe_seen WHERE probe_id = ? AND emitted = 1 AND seen_at >= ?",
+                    (probe_id.strip(), float(since_ts)),
+                ).fetchone()[0]
+            )
+
+    def mark_probe_seen(
+        self,
+        probe_id: str,
+        event_key: str,
+        *,
+        emitted: bool = True,
+        now: float | None = None,
+    ) -> bool:
+        ts = time.time() if now is None else float(now)
+        clean_probe = probe_id.strip()
+        clean_key = event_key.strip()[:120]
+        with self._db.write() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO channel_probe_seen (probe_id, event_key, seen_at, emitted)
+                VALUES (?, ?, ?, ?)
+                """,
+                (clean_probe, clean_key, ts, 1 if emitted else 0),
+            )
+            inserted = cur.rowcount > 0
+            if inserted:
+                total = conn.execute("SELECT count(*) FROM channel_probe_seen WHERE probe_id = ?", (clean_probe,)).fetchone()[0]
+                if total > _MAX_PROBE_SEEN_PER_PROBE:
+                    conn.execute(
+                        """
+                        DELETE FROM channel_probe_seen
+                        WHERE probe_id = ? AND event_key IN (
+                            SELECT event_key FROM channel_probe_seen
+                            WHERE probe_id = ?
+                            ORDER BY seen_at DESC, event_key DESC
+                            LIMIT -1 OFFSET ?
+                        )
+                        """,
+                        (clean_probe, clean_probe, _MAX_PROBE_SEEN_PER_PROBE),
+                    )
+            return inserted
+
+    def create_delegation(
+        self,
+        delegation_id: str,
+        *,
+        parent_task_id: str,
+        child_task_id: str,
+        from_bot_id: str,
+        to_bot_id: str,
+        channel: str,
+        goal: str,
+        status: str = "queued",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.time() if now is None else float(now)
+        with self._db.write() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO bot_delegations (
+                    delegation_id, parent_task_id, child_task_id, from_bot_id, to_bot_id,
+                    channel, goal, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(delegation_id) DO UPDATE SET
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                RETURNING *
+                """,
+                (
+                    delegation_id.strip(),
+                    parent_task_id.strip(),
+                    child_task_id.strip(),
+                    from_bot_id.strip(),
+                    to_bot_id.strip(),
+                    channel.strip()[:48],
+                    goal.strip()[:1200],
+                    status,
+                    ts,
+                    ts,
+                ),
+            ).fetchone()
+            return _row_dict(row)
+
+    def get_delegation_by_child(self, child_task_id: str) -> dict[str, Any] | None:
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM bot_delegations WHERE child_task_id = ?",
+                (child_task_id.strip(),),
+            ).fetchone()
+            return _row_dict(row) if row is not None else None
+
+    def update_delegation_by_child(
+        self,
+        child_task_id: str,
+        *,
+        status: str,
+        result_summary: str | None = None,
+        callback_task_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        ts = time.time() if now is None else float(now)
+        with self._db.write() as conn:
+            row = conn.execute(
+                """
+                UPDATE bot_delegations
+                SET status = ?,
+                    result_summary = coalesce(?, result_summary),
+                    callback_task_id = coalesce(?, callback_task_id),
+                    updated_at = ?
+                WHERE child_task_id = ?
+                RETURNING *
+                """,
+                (
+                    status,
+                    result_summary[:1000] if result_summary is not None else None,
+                    callback_task_id,
+                    ts,
+                    child_task_id.strip(),
+                ),
+            ).fetchone()
+            return _row_dict(row) if row is not None else None
+
+    def list_delegations(self, *, limit: int = 20, bot_id: str | None = None) -> list[dict[str, Any]]:
+        with self._db.connect() as conn:
+            if bot_id:
+                clean_bot = bot_id.strip()
+                rows = conn.execute(
+                    """
+                    SELECT * FROM bot_delegations
+                    WHERE from_bot_id = ? OR to_bot_id = ?
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (clean_bot, clean_bot, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM bot_delegations ORDER BY created_at DESC LIMIT ?",
+                    (max(1, int(limit)),),
+                ).fetchall()
+            return [_row_dict(r) for r in rows]

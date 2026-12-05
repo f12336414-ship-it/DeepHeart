@@ -13,6 +13,7 @@ from typing import Literal, Protocol
 from deepheart.runtime.errors import RelayError, TaskNotFound
 from deepheart.runtime.models.model_router import CODING_MODEL_ROLES, model_selection
 from deepheart.runtime.state import task_lock
+from deepheart.runtime.storage.store import _json
 from deepheart.scheduling.scheduled_watch import ScheduleObservation
 from deepheart.scheduling.scheduler import TaskSubmission, TriggerReceipt, queue_for
 from deepheart.workflows.engine import RelayEngine, validate_submission_models
@@ -102,3 +103,96 @@ def record_idle_trigger(
 ) -> ScheduleObservation:
     """Record an actual empty poll from a trusted event adapter."""
     return queue_for(state_dir, stores=stores).record_trigger_idle(source_id, source.dedup_key(), alert_after=alert_after)
+
+
+def submit_bot_event(
+    state_dir: Path,
+    source_id: str,
+    event_id: str,
+    *,
+    bot_id: str,
+    channel: str,
+    event_kind: str = "signal",
+    title: str = "",
+    summary: str = "",
+    url: str = "",
+    data: Mapping[str, Any] | None = None,
+    probe_id: str | None = None,
+    coordinator_bot_id: str | None = None,
+    delegation_id: str | None = None,
+    delegation_depth: int = 0,
+    delegated_by: str | None = None,
+    overlap: OverlapPolicy = "queue_one",
+    priority: int = 2,
+    alert_after: int | None = None,
+    stores: RuntimeStoreProvider | None = None,
+) -> TriggerReceipt:
+    """Enqueue an idempotent channel signal, webhook, or star-topology delegation ticket for a Bot."""
+    clean_source = source_id.strip()
+    clean_event = event_id.strip()
+    clean_bot = bot_id.strip()
+    clean_channel = channel.strip()
+    if not clean_source or len(clean_source) > 120 or not clean_event or len(clean_event) > 120:
+        raise ValueError("Trigger source_id and event_id must contain 1–120 characters")
+    if not clean_bot or not clean_channel:
+        raise ValueError("Bot event requires non-empty bot_id and channel")
+
+    provider = stores if stores is not None else SQLiteRuntimeStores(state_dir)
+    card = provider.registry().get(clean_bot)
+    if card.status != "active" or not card.is_readonly_role:
+        raise ValueError(f"目标 Bot {clean_bot!r} 未启用或不支持事件驱动执行。")
+
+    identity = json.dumps(["bot_event", clean_source, clean_event], ensure_ascii=False).encode("utf-8")
+    task_id = "ev-" + hashlib.sha256(identity).hexdigest()[:36]
+    clean_title = title.strip()[:200]
+    clean_summary = summary.strip()[:1200]
+    clean_url = url.strip()[:2048]
+    request_label = f"[{clean_channel}] {clean_title}" if clean_title else f"[{clean_channel}] {clean_summary[:100]}"
+    payload: dict[str, Any] = {
+        "kind": "bot_event",
+        "bot_id": clean_bot,
+        "source_id": clean_source,
+        "event_id": clean_event,
+        "channel": clean_channel[:48],
+        "event_kind": event_kind.strip() or "signal",
+        "title": clean_title,
+        "summary": clean_summary,
+        "url": clean_url,
+        "data": dict(data or {}),
+        "probe_id": probe_id.strip() if isinstance(probe_id, str) and probe_id.strip() else None,
+        "coordinator_bot_id": (
+            coordinator_bot_id.strip() if isinstance(coordinator_bot_id, str) and coordinator_bot_id.strip() else None
+        ),
+        "delegation_id": delegation_id.strip() if isinstance(delegation_id, str) and delegation_id.strip() else None,
+        "delegation_depth": max(0, int(delegation_depth)),
+        "delegated_by": delegated_by.strip() if isinstance(delegated_by, str) and delegated_by.strip() else None,
+        "request": request_label.strip(),
+    }
+    submitted = {
+        "kind": "bot_event",
+        "bot_id": clean_bot,
+        "channel": payload["channel"],
+        "event_kind": payload["event_kind"],
+        "title": clean_title,
+        "summary": clean_summary,
+        "url": clean_url,
+        "probe_id": payload["probe_id"],
+        "delegation_id": payload["delegation_id"],
+        "delegation_depth": payload["delegation_depth"],
+        "overlap": overlap,
+        "priority": priority,
+        "data_sha256": hashlib.sha256(_json(payload["data"]).encode("utf-8")).hexdigest()[:16],
+    }
+    with task_lock(state_dir, task_id):
+        queue = queue_for(state_dir, stores=provider)
+        existing = queue.trigger_receipt(clean_source, clean_event, submitted)
+        if existing is not None:
+            return existing
+        return queue.submit_trigger(
+            clean_source,
+            clean_event,
+            TaskSubmission(task_id, payload, "light", priority, f"bot-event:{clean_bot}"),
+            overlap=overlap,
+            original_request=submitted,
+            alert_after=alert_after,
+        )

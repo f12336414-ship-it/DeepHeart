@@ -9,6 +9,7 @@ import { CreateBotDialog } from "./components/CreateBotDialog";
 import { ImportRecipeDialog } from "./components/ImportRecipeDialog";
 import { InspectorPane } from "./components/InspectorPane";
 import { MemoryWorkspace } from "./components/MemoryWorkspace";
+import { OfficeWorkspace } from "./components/OfficeWorkspace";
 import { SettingsDialog } from "./components/SettingsDialog";
 import { Sidebar } from "./components/Sidebar";
 import { TaskCard } from "./components/TaskCard";
@@ -52,7 +53,7 @@ export function App() {
     const bot = params.get("bot");
     const view = params.get("view");
     if (bot) void selectBot(bot, true).catch(e => setError(e.message));
-    else if (view === "approvals" || view === "memory" || view === "acp" || view === "capabilities") setCenterView({kind: view});
+    else if (view === "office" || view === "approvals" || view === "memory" || view === "acp" || view === "capabilities") setCenterView({kind: view});
   }, [selectBot, setCenterView, setError]);
 
   // Global keyboard shortcuts: Ctrl/Cmd+N (new bot), Ctrl/Cmd+, (settings)
@@ -100,7 +101,7 @@ export function App() {
     ? tasks.filter(task => task.pending_approval || task.pause_detail) : tasks;
 
   const activeBotSummary = centerView.kind === "bot" ? bots.find((b) => b.bot_id === centerView.botId) ?? null : null;
-  const showInspector = inspectorOpen && centerView.kind !== "capabilities";
+  const showInspector = inspectorOpen && centerView.kind !== "capabilities" && centerView.kind !== "office";
 
   return (
     <div className={`app-shell${showInspector ? "" : " inspector-collapsed"}`}>
@@ -161,6 +162,13 @@ export function App() {
                   管理核心投影规则、检索长期沉淀事实并审核候选记忆
                 </div>
               </div>
+            ) : centerView.kind === "office" ? (
+              <div>
+                <h1 className="registry-title">办公室实况 · 干活还是摸鱼</h1>
+                <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                  实时透视每个数字员工此刻在工位敲代码、跑调研、等老板拍板，还是在茶水间摸鱼睡觉
+                </div>
+              </div>
             ) : centerView.kind === "capabilities" ? (
               <h1 className="registry-title">技能与 MCP 注册中心</h1>
             ) : centerView.kind === "acp" ? (
@@ -192,12 +200,12 @@ export function App() {
                 配置与版本
               </button>
             ) : null}
-            {centerView.kind !== "capabilities" && (
+            {centerView.kind !== "capabilities" && centerView.kind !== "office" && (
               <button type="button" className="btn btn-icon" title="立即刷新" aria-label="刷新状态" onClick={() => void refreshCore()}>
                 <RefreshCw size={15} aria-hidden="true" />
               </button>
             )}
-            {!inspectorOpen && centerView.kind !== "capabilities" ? (
+            {!inspectorOpen && centerView.kind !== "capabilities" && centerView.kind !== "office" ? (
               <button
                 type="button"
                 className="btn"
@@ -221,7 +229,15 @@ export function App() {
             </div>
           ) : null}
 
-          {centerView.kind === "capabilities" ? (
+          {centerView.kind === "office" ? (
+            <OfficeWorkspace
+              onSelectBot={(botId) => {
+                void selectBot(botId, false);
+              }}
+              onOpenApprovals={() => setCenterView({ kind: "approvals" })}
+              onError={setError}
+            />
+          ) : centerView.kind === "capabilities" ? (
             <CapabilityWorkspace bots={bots} />
           ) : centerView.kind === "memory" ? (
             <MemoryWorkspace bots={bots} onError={setError} />
@@ -262,7 +278,7 @@ export function App() {
             : activeBotSummary?.bot_id === "reviewer"
               ? "Reviewer 会在编码任务产生候选改动后接手复审。"
               : "该 Bot 当前没有可直接派发的任务入口。"}</div>
-        ) : centerView.kind !== "memory" && centerView.kind !== "acp" && centerView.kind !== "capabilities" ? (
+        ) : centerView.kind !== "memory" && centerView.kind !== "acp" && centerView.kind !== "capabilities" && centerView.kind !== "office" ? (
           <TaskComposer
             key={activeBotSummary ? `bot:${activeBotSummary.bot_id}:${activeBotSummary.direct_task_mode}` : centerView.kind}
             recipient={activeBotSummary}

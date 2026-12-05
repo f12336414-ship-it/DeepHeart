@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Archive, ArchiveRestore, Blocks, Brain, Inbox, Layers, Plug, Plus, Settings, Star, Users } from "lucide-react";
+import { Archive, ArchiveRestore, Blocks, Brain, Building2, Inbox, Layers, Plug, Plus, Settings, Star, Users } from "lucide-react";
 import type { BotSummary, HealthInfo } from "../api/types";
 import type { CenterView, LiveConnectionState } from "../state/useConsoleState";
 import { BotAvatar, type AvatarStateTone } from "./BotAvatar";
@@ -174,6 +174,25 @@ export function Sidebar({
             <span>工作区视图</span>
           </div>
           <div className="roster-list">
+            <button
+              type="button"
+              className={`nav-pill${centerView.kind === "office" ? " active" : ""}`}
+              aria-current={centerView.kind === "office" ? "page" : undefined}
+              onClick={() => {
+                onSelectView({ kind: "office" });
+                onCloseMobile();
+              }}
+            >
+              <span className="nav-pill-inner">
+                <Building2 size={15} aria-hidden="true" />
+                <span>办公室实况</span>
+              </span>
+              {activeBots.filter((b) => b.active_tasks_count > 0).length > 0 ? (
+                <span className="badge running">
+                  {activeBots.filter((b) => b.active_tasks_count > 0).length} 活跃
+                </span>
+              ) : null}
+            </button>
             <button
               type="button"
               className={`nav-pill${centerView.kind === "all" ? " active" : ""}`}

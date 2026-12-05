@@ -4,6 +4,7 @@ import json
 import re
 import secrets
 import time
+from pathlib import Path
 
 from deepheart.scheduling.notifications import MAX_WAIT, Notifications, identity
 
@@ -14,7 +15,8 @@ MAX_PHOTO_BYTES = 1024 * 1024
 
 class Conversations:
     def __init__(self, root):
-        self.db = Notifications(root).db
+        self.root = Path(root)
+        self.db = Notifications(self.root).db
 
     def configure(self, binding, app, recipient, bots, *, channel="qq", new_binding=None):
         peer = identity(channel, app, recipient)
@@ -365,6 +367,17 @@ class Conversations:
                 )
                 con.execute("UPDATE chat_inbox SET state='done' WHERE id=?", (key,))
 
+    def finish_silently(self, key: str) -> None:
+        with self.db.write() as con:
+            con.execute(
+                "UPDATE deliveries SET state='cancelled' WHERE id=? AND state IN ('pending','preparing')",
+                (identity("reply", key, "processing"),),
+            )
+            con.execute(
+                "UPDATE chat_inbox SET state='done' WHERE id=? AND state IN ('new','routed','submitted')",
+                (key,),
+            )
+
     def can_open_form(self, key, token, version):
         with self.db.connect() as con:
             return con.execute("""SELECT 1 FROM chat_web_forms f JOIN chat_replies r ON r.id=f.reply
@@ -579,3 +592,49 @@ class Conversations:
             if isinstance(confirm, dict) and isinstance(confirm.get("candidates"), list) and confirm.get("request"):
                 return confirm
             return None
+
+    def recent_proactive_messages(self, key: str, *, within_seconds: float = 7200.0, limit: int = 3) -> list[dict]:
+        """Return recent proactive heartbeat deliveries shown in the same chat before ``key``."""
+        with self.db.connect() as con:
+            cur = con.execute("SELECT binding, created FROM chat_inbox WHERE id=?", (key,)).fetchone()
+            if not cur:
+                return []
+            min_ts = float(cur["created"]) - max(60.0, float(within_seconds))
+            rows = con.execute(
+                """SELECT n.sub AS sub, coalesce(d.accepted_at, n.created) AS sent_at
+                   FROM deliveries d
+                   JOIN notices n ON n.id = d.notice
+                   WHERE d.binding = ? AND d.lane = 'notifications' AND d.state = 'accepted'
+                     AND n.sub LIKE 'heartbeat:%'
+                     AND coalesce(d.accepted_at, n.created) <= ?
+                     AND coalesce(d.accepted_at, n.created) >= ?
+                   ORDER BY coalesce(d.accepted_at, n.created) DESC, d.rowid DESC
+                   LIMIT ?""",
+                (cur["binding"], float(cur["created"]), min_ts, max(1, int(limit))),
+            ).fetchall()
+        if not rows or not (self.root / "muse.sqlite").is_file():
+            return []
+        from deepheart.scheduling.muse_store import MuseStore
+
+        muse = MuseStore(self.root)
+        activities_cache: dict[str, list[dict]] = {}
+        out: list[dict] = []
+        for row in rows:
+            hb_id = str(row["sub"]).removeprefix("heartbeat:")
+            hb = muse.get_heartbeat(hb_id)
+            if not hb:
+                continue
+            bot_id = str(hb["bot_id"])
+            sent_at = float(row["sent_at"])
+            acts = activities_cache.setdefault(bot_id, muse.recent_activities(bot_id, limit=6))
+            matched_summary = ""
+            best_delta = 180.0
+            for act in acts:
+                delta = abs(float(act.get("created_at") or 0.0) - sent_at)
+                if delta <= best_delta and act.get("summary"):
+                    best_delta = delta
+                    matched_summary = str(act["summary"])
+            summary = matched_summary or str(hb.get("last_summary") or "")
+            if summary:
+                out.append({"bot": bot_id, "sent_at": sent_at, "summary": summary[:600]})
+        return out

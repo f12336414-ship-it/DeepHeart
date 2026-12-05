@@ -15,7 +15,7 @@ from deepheart.runtime.models.client import configured_model
 from .model_calls import ControllerModels
 from deepheart.scheduling.task_ownership import task_binding
 from .public_reads import PUBLIC_READS
-from .dialogue import DIRECT_ANSWER_ROUTING, notification_bots, prior_turns, routing_role, user_request_scope
+from .dialogue import DIRECT_ANSWER_ROUTING, is_explicit_schedule_request, notification_bots, prior_turns, routing_role, user_request_scope
 from .muse import MUSE_TOOLS
 from .specialists import Recipient, can_assign, local_dispatch, specialist_for
 
@@ -150,6 +150,19 @@ def select_tool(state_dir, stores, task, cancel, model_factory=None):
     directory = [{"bot_id": b.bot_id, "name": b.name, "duty": b.duty}
                  for b in stores.registry().list_all() if b.is_readonly_role and b.status == "active"] if assign else []
     dialogue = prior_turns(state_dir, stores.queue(), task)
+    if "chat_context" in payload and not ref:
+        from deepheart.scheduling.conversations import Conversations
+        proactive_for_bot = [
+            p for p in Conversations(state_dir).recent_proactive_messages(task.task_id)
+            if p.get("bot") == bot_id
+        ]
+        if proactive_for_bot:
+            latest_pro = proactive_for_bot[0]
+            if not any(t.get("assistant") == latest_pro.get("summary") and t.get("bot") == bot_id for t in dialogue):
+                dialogue = [
+                    *dialogue,
+                    {"user": "(系统主动推送进展)", "assistant": latest_pro["summary"], "bot": bot_id},
+                ]
     lists = {turn["turn_id"]: turn for turn in dialogue if turn.get("listed_mail")}
     mail_schema = WebMailQuery if lists else ReferencedMailQuery if ref else None
     tools = catalog(adapters, office=office, allow_question=dispatch, mail_reference=mail_schema)
@@ -158,17 +171,25 @@ def select_tool(state_dir, stores, task, cancel, model_factory=None):
     request_scope = user_request_scope(dialogue, payload["request"])
     binding = task_binding(state_dir, task)
     custom_tools = []
+    active_autonomous_bots = []
     if not ref and (state_dir / "muse.sqlite").is_file():
         from deepheart.scheduling.muse_store import MuseStore
+        muse = MuseStore(state_dir)
         custom_tools = [
             {"name": t["name"], "description": t["description"], "kind": t["kind"]}
-            for t in MuseStore(state_dir).list_custom_tools(bot_id=bot_id)
+            for t in muse.list_custom_tools(bot_id=bot_id)
         ]
+        active_autonomous_bots = sorted({
+            str(h["bot_id"])
+            for h in muse.list_heartbeats()
+            if h.get("enabled") and h.get("mode") == "autonomous"
+        })
     prompt = json.dumps({
         "request": payload["request"], "local_date": date.today().isoformat(), "bot": routing_role(card),
         "has_attached_material": has_attached_material,
         "saved_accounts": stores.queue().connection_inventory(bot_id, binding), "tools": tools,
         **({"custom_tools": custom_tools} if custom_tools else {}),
+        **({"active_autonomous_bots": active_autonomous_bots} if active_autonomous_bots else {}),
         "notification_bots": notification_bots(state_dir, binding, {bot_id, *(item["bot_id"] for item in directory)}),
         "dialogue": dialogue,
         **({"available_bots": directory, "current_bot_id": bot_id} if assign else {}),
@@ -222,6 +243,8 @@ def select_tool(state_dir, stores, task, cancel, model_factory=None):
                 raise ValueError("这封邮件属于另一个已授权的 Bot。")
             validated["recipient"] = {"bot_id": source["bot"]}
         return validated
+    if call.tool == "muse.schedule_heartbeat" and not is_explicit_schedule_request(payload["request"]):
+        call = DispatchCall(tool="conversation", arguments_json="{}", reply=call.reply) if isinstance(call, DispatchCall) else ToolCall(tool="conversation", arguments_json="{}", reply=call.reply)
     validated = validate_call(call, adapters, request_scope, referenced=bool(ref), allow_question=dispatch, office=office)
     if isinstance(call, DispatchCall):
         target = specialist_for(validated, call.recipient)

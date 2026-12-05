@@ -1989,9 +1989,20 @@ def test_autonomous_wake_wall_clock_deadline_prevents_hang(tmp_path, monkeypatch
 
     channels, _, binding = _bind_qq(tmp_path)
     muse = MuseStore(tmp_path)
-    now_ts = datetime(2026, 12, 4, 15, 0, 0).timestamp()
+    now_ts = time.time()
     monkeypatch.setattr(muse_mod, "_AUTONOMOUS_WAKE_MAX_SECONDS", 0.05)
-    hb = muse.upsert_heartbeat("analyst", "自主运营防卡死", 60, binding=binding, channel="qq", mode="autonomous", next_run_at=now_ts - 5, now=now_ts)
+    hb = muse.upsert_heartbeat(
+        "analyst",
+        "自主运营防卡死",
+        60,
+        binding=binding,
+        channel="qq",
+        mode="autonomous",
+        active_start_hour=0,
+        active_end_hour=24,
+        next_run_at=now_ts - 5,
+        now=now_ts,
+    )
 
     def stalled_structured(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
         assert stopping.wait(timeout=2.0)
@@ -2007,6 +2018,219 @@ def test_autonomous_wake_wall_clock_deadline_prevents_hang(tmp_path, monkeypatch
     assert hb_after["last_status"] == "timeout"
     recent = muse.recent_activities("analyst", limit=1)
     assert recent[0]["status"] == "timeout"
+
+
+def test_autonomous_wake_skips_redundant_evolve_when_projects_healthy_and_circuit_breaks_repeats(tmp_path, monkeypatch):
+    from deepheart.workflows.muse import MuseSolveStep, _AutonomousWakeDecision
+
+    channels, _, binding = _bind_qq(tmp_path)
+    muse = MuseStore(tmp_path)
+    proj = _safe_project_dir(tmp_path, "healthy-tool")
+    (proj / "tool.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+    (proj / "test_tool.py").write_text("from tool import ok\ndef test_ok():\n    assert ok() == 1\n", encoding="utf-8")
+
+    now_ts = time.time()
+    hb = muse.upsert_heartbeat(
+        "analyst",
+        "健康跳过自进化测试",
+        60,
+        binding=binding,
+        channel="qq",
+        mode="autonomous",
+        active_start_hour=0,
+        active_end_hour=24,
+        next_run_at=now_ts - 5,
+        now=now_ts,
+    )
+
+    evolve_calls = {"n": 0}
+    solve_steps = {"n": 0}
+    expected_ok = {"val": True}
+
+    def planner_wants_evolve_healthy(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "muse-autonomous-wake":
+            data = json.loads(prompt)
+            assert data["project_health"]["healthy-tool"]["tests_ok"] is expected_ok["val"]
+            return _AutonomousWakeDecision(
+                intent="act",
+                action_type="evolve",
+                thought="check old issue",
+                task_goal="fix old bug",
+                next_wake_minutes=60,
+                notify_user=False,
+            )
+        if stage == "muse-sandbox-code":
+            evolve_calls["n"] += 1
+            raise AssertionError("Should not invoke evolve_tool when redirected to research")
+        solve_steps["n"] += 1
+        return MuseSolveStep(action="finish", answer="Redirected to research")
+
+    monkeypatch.setattr(ControllerModels, "structured", planner_wants_evolve_healthy)
+    worker = CodingWorker(tmp_path, "w-circuit", lambda: None, pool="light")
+    worker._next_heartbeat_sweep = 0.0
+    ran1 = worker.run_once()
+    assert ran1 is not None and ran1.status == "completed"
+    assert evolve_calls["n"] == 0
+    assert muse.recent_activities("analyst", limit=1)[0]["action_type"] == "research"
+
+    # Case 2: broken project + 2 consecutive recent evolve failures triggers circuit breaker
+    expected_ok["val"] = False
+    (proj / "test_tool.py").write_text("def test_fail():\n    assert False\n", encoding="utf-8")
+    t2 = time.time()
+    muse.log_activity("analyst", heartbeat_id=hb["id"], action_type="evolve", goal="g1", status="timeout", summary="t1", now=t2 + 0.001)
+    muse.log_activity("analyst", heartbeat_id=hb["id"], action_type="evolve", goal="g2", status="evolve_rolled_back", summary="r2", now=t2 + 0.002)
+    time.sleep(0.02)
+    muse.reschedule_next_run(hb["id"], time.time() - 5)
+    worker._next_heartbeat_sweep = 0.0
+    ran2 = worker.run_once()
+    assert ran2 is not None and ran2.status == "completed"
+    assert evolve_calls["n"] == 0
+    assert muse.recent_activities("analyst", limit=1)[0]["action_type"] == "research"
+
+    # Case 3: broken project with fresh script_error allows max 2 evolve_tool calls and logs evolve_rolled_back
+    muse.log_activity("analyst", heartbeat_id=hb["id"], action_type="post", goal="post", status="script_error", summary="broken", now=time.time())
+    time.sleep(0.02)
+    muse.reschedule_next_run(hb["id"], time.time() - 5)
+    worker._next_heartbeat_sweep = 0.0
+
+    attempt = {"step": 0}
+    sandbox_runs = {"n": 0}
+
+    def broken_evolve_flow(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "muse-autonomous-wake":
+            return _AutonomousWakeDecision(
+                intent="act",
+                action_type="evolve",
+                thought="fix broken tool",
+                task_goal="fix test_tool",
+                next_wake_minutes=60,
+                notify_user=True,
+            )
+        if stage in {"muse-sandbox-code", "muse-sandbox-repair"}:
+            if stage == "muse-sandbox-code":
+                sandbox_runs["n"] += 1
+            return SandboxCodePlan(
+                files=[{"path": "tool.py", "content": "def ok():\n    return 0\n"}],
+                test_command=["python", "-m", "pytest", "-q", "test_tool.py"],
+                summary="still broken",
+            )
+        attempt["step"] += 1
+        if attempt["step"] <= 3:
+            return MuseSolveStep(action="evolve_tool", project="healthy-tool", code_goal="fix tool")
+        data = json.loads(prompt)
+        assert data["steps_taken"][-1]["observation"]["reason"] == "evolve_attempt_limit"
+        return MuseSolveStep(action="finish", answer="Tried twice, rolled back.")
+
+    monkeypatch.setattr(ControllerModels, "structured", broken_evolve_flow)
+    ran3 = worker.run_once()
+    assert ran3 is not None and ran3.status == "completed"
+    assert sandbox_runs["n"] == 2
+    latest = muse.recent_activities("analyst", limit=1)[0]
+    assert latest["action_type"] == "evolve" and latest["status"] == "evolve_rolled_back"
+
+
+def test_is_explicit_schedule_request_distinguishes_autonomy_chat_from_schedule_setup():
+    from deepheart.workflows.dialogue import is_explicit_schedule_request
+
+    assert is_explicit_schedule_request("想发就发 你自己决定 你拥有自主运营权") is False
+    assert is_explicit_schedule_request("全权交给你处理，不用反复问我") is False
+    assert is_explicit_schedule_request("开启自主运营，每天 9 点到 23 点每 60 分钟巡航一次") is True
+    assert is_explicit_schedule_request("帮我设置每30分钟定时心跳提醒") is True
+
+
+def test_proactive_qq_reply_routes_to_dafeiyu_and_blocks_false_heartbeat_approval(tmp_path, monkeypatch):
+    from deepheart.bots.registry import BotCard
+
+    channels, store, binding = _bind_qq(tmp_path)
+    channels.stores.registry().register(
+        BotCard("dafeiyu", "派大星", "全渠道运营总管", "你是派大星。"),
+        operation_id="reg-dafeiyu-proactive",
+    )
+    store.grant_bot(binding, "dafeiyu")
+
+    muse = MuseStore(tmp_path)
+    t_now = time.time() - 30.0
+    hb = muse.upsert_heartbeat(
+        "dafeiyu",
+        "自主运营 X 账号",
+        180,
+        binding=binding,
+        channel="qq",
+        mode="autonomous",
+        now=t_now - 300.0,
+    )
+    muse.log_activity(
+        "dafeiyu",
+        heartbeat_id=hb["id"],
+        action_type="delegate_review",
+        goal="GitHub助手回执",
+        status="ok",
+        summary="蟹老板，browser-use/browser-use 的开源调研整理好了，要不要安排发帖？",
+        now=t_now,
+    )
+
+    notices = Notifications(tmp_path)
+    nid = notices.enqueue_proactive(
+        f"heartbeat:{hb['id']}",
+        binding,
+        "【派大星】蟹老板，browser-use 整理好了，要不要发帖？",
+        uid=1,
+    )
+    assert nid is not None
+    send_ts = time.time()
+    assert notices.claim(nid, 0, send_ts)
+    assert notices.begin_send(nid, 0, send_ts)
+    notices.finish(nid, 0, "accepted", receipt="qq-proactive-1")
+    time.sleep(0.02)
+
+    def misleading_model(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        data = json.loads(prompt)
+        if stage == "private-intake":
+            # Verify proactive push context AND active_autonomous_bots are exposed to the router
+            assert data.get("recent_proactive_messages")
+            assert data["recent_proactive_messages"][0]["bot"] == "dafeiyu"
+            assert "dafeiyu" in data.get("active_autonomous_bots", [])
+            # Simulate misbehaving model mistakenly proposing schedule_heartbeat on analyst
+            return schema.model_validate({
+                "bot": "analyst",
+                "action": "dispatch",
+                "tool": "muse.schedule_heartbeat",
+                "arguments": {
+                    "bot_id": "analyst",
+                    "mode": "autonomous",
+                    "interval_minutes": 60,
+                    "prompt": "自主运营",
+                },
+            })
+        if stage == "select-tool":
+            # Guard in choose() should have handed off to dafeiyu; even if select-tool still tries schedule_heartbeat, guard blocks it!
+            assert data["bot"]["name"] == "派大星"
+            return schema.model_validate({
+                "tool": "muse.schedule_heartbeat",
+                "arguments_json": json.dumps({
+                    "bot_id": "dafeiyu",
+                    "mode": "autonomous",
+                    "interval_minutes": 60,
+                    "prompt": "自主运营",
+                }),
+                "reply": "明白老板！以后这种日常选题我直接拍板推进，有战果随时向你汇报！",
+            })
+        raise AssertionError(f"Unexpected stage {stage}: {prompt[:200]}")
+
+    monkeypatch.setattr(ControllerModels, "structured", misleading_model)
+
+    k1 = store.receive("qq-app", "owner", "m-autonomy", "想发就发 你自己决定 你拥有自主运营权", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k1, Event())
+    queued_task = channels.status(k1)
+    assert queued_task.payload["bot_id"] == "dafeiyu"
+
+    ran = CodingWorker(tmp_path, "w-guard", lambda: None, pool="light", sweep_background=False).run_once()
+    assert ran is not None
+    assert ran.status == "completed"
+    assert ran.payload["bot_id"] == "dafeiyu"
+    assert "pause_detail" not in (ran.result or {})
+    assert "直接拍板推进" in ran.result["summary"]
+
 
 
 

@@ -474,3 +474,183 @@ export interface GcReport {
   candidates_expired: number;
   grants_expired: number;
 }
+
+export type OfficeBotState =
+  | "working"
+  | "evolving"
+  | "queued"
+  | "needs_boss"
+  | "slacking"
+  | "sleeping"
+  | "error"
+  | "archived";
+
+export type OfficeZone = "workstation" | "workshop" | "meeting" | "lounge" | "bedroom" | "archived";
+
+export interface OfficeCurrentTask {
+  task_id: string;
+  kind: string;
+  status: TaskStatus;
+  pool: PoolKind;
+  started_by_chat: boolean;
+  wake_source?: "delegation" | "event" | "heartbeat" | "chat" | "task";
+  channel?: string;
+  delegated_by?: string;
+  summary: string;
+}
+
+export interface OfficeChannelProbe {
+  probe_id: string;
+  name: string;
+  channel: string;
+  kind: "http_feed" | "webhook" | "script";
+  target_bot_id: string;
+  target_bot_name: string;
+  coordinator_bot_id: string | null;
+  enabled: boolean;
+  interval_seconds: number;
+  max_wakes_per_hour: number;
+  wakes_1h: number;
+  next_check_at: number;
+  next_check_in_seconds: number | null;
+  last_checked_at: number | null;
+  last_event_at: number | null;
+  last_status: string | null;
+  last_summary: string | null;
+  events_total: number;
+  consecutive_errors: number;
+  has_token: boolean;
+  config: Record<string, unknown>;
+}
+
+export interface OfficeDelegationItem {
+  delegation_id: string;
+  parent_task_id: string;
+  child_task_id: string;
+  callback_task_id: string | null;
+  from_bot_id: string;
+  from_bot_name: string;
+  to_bot_id: string;
+  to_bot_name: string;
+  channel: string;
+  goal: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  result_summary: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface OfficePendingTask {
+  task_id: string;
+  pause_version: number;
+  pause_kind: string;
+  action_kind: string | null;
+  action_sha256: string | null;
+  registry_approval: boolean;
+  summary: string;
+  source_channel: "chat" | "web";
+  can_approve: boolean;
+  can_clarify: boolean;
+  can_resume: boolean;
+  needs_form_auth: boolean;
+}
+
+export interface OfficeHeartbeatInfo {
+  id: string;
+  mode: "chat" | "autonomous";
+  enabled: boolean;
+  interval_minutes: number;
+  active_start_hour: number;
+  active_end_hour: number;
+  next_run_at: number;
+  next_run_in_seconds: number | null;
+  last_run_at: number | null;
+  last_status: string | null;
+  last_summary: string | null;
+  run_count: number;
+}
+
+export interface OfficePlaybookInfo {
+  version: number;
+  source: string;
+  reason: string;
+  created_at: number;
+}
+
+export interface OfficeTodayStats {
+  day: string;
+  posts: number;
+  engagements: number;
+  browses: number;
+  reviews: number;
+  rests: number;
+  total: number;
+  minutes_since_last_post: number | null;
+}
+
+export interface OfficeActivityItem {
+  id: number;
+  action_type: string;
+  goal: string;
+  status: string;
+  summary: string;
+  day: string;
+  created_at: number;
+}
+
+export interface OfficeFeedItem extends OfficeActivityItem {
+  bot_id: string;
+  bot_name: string;
+}
+
+export interface OfficeBotSnapshot {
+  bot_id: string;
+  name: string;
+  duty: string;
+  status: "active" | "archived";
+  version: number;
+  routing_tier: ModelTier;
+  ui_profile: UiProfile;
+  active_tasks_count: number;
+  state: OfficeBotState;
+  zone: OfficeZone;
+  is_working: boolean;
+  activity_label: string;
+  speech_bubble: string;
+  current_task: OfficeCurrentTask | null;
+  pending_tasks: OfficePendingTask[];
+  heartbeat: OfficeHeartbeatInfo | null;
+  playbook: OfficePlaybookInfo | null;
+  today_stats: OfficeTodayStats;
+  custom_tools_count: number;
+  recent_activities: OfficeActivityItem[];
+}
+
+export interface OfficeLiveSummary {
+  total_active: number;
+  working: number;
+  working_only: number;
+  evolving: number;
+  queued: number;
+  needs_boss: number;
+  slacking: number;
+  sleeping: number;
+  error: number;
+  archived: number;
+  online_workers: number;
+  probes_total?: number;
+  probes_enabled?: number;
+  active_delegations?: number;
+}
+
+export interface OfficeLiveSnapshot {
+  generated_at: number;
+  local_time: string;
+  summary: OfficeLiveSummary;
+  queue_workers: Record<string, { online: number; last_seen: number | null; queued: number; expired_leases: number; oldest_wait_seconds: number | null }>;
+  bots: OfficeBotSnapshot[];
+  probes?: OfficeChannelProbe[];
+  delegations?: OfficeDelegationItem[];
+  recent_feed: OfficeFeedItem[];
+  pause_policy?: { interactive_ttl_seconds: number; approval_ttl_seconds: number };
+}

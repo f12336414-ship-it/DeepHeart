@@ -1,6 +1,26 @@
 """Resolve prior dialogue on the controller; the model cannot choose its conversation scope."""
 
+import re
+
 from deepheart.scheduling.conversations import Conversations
+
+_EXPLICIT_SCHEDULE_RE = re.compile(
+    r"(?:"
+    r"定时|心跳|闹钟|巡航|巡检|作息|活跃时段|cron\b|schedule_heartbeat"
+    r"|每隔?\s*\d+|每\s*(?:天|周|小时|分钟|\d+)"
+    r"|(?:开启|打开|启动|启用|开启一下|设置|改成|改为|修改|调整|调成|启用).{0,12}(?:定时|心跳|巡航|巡检|作息|活跃|间隔|自主运营)"
+    r"|(?:schedule|heartbeat|every\s+\d+\s*(?:min|minute|minutes|hour|hours|day|days))"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def is_explicit_schedule_request(text: str) -> bool:
+    """Return True only when the user explicitly asks to configure or modify a periodic schedule/heartbeat."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    return bool(_EXPLICIT_SCHEDULE_RE.search(cleaned))
 
 
 DIRECT_ANSWER_ROUTING = (
@@ -27,8 +47,10 @@ DIRECT_ANSWER_ROUTING = (
     "intent=execute. The controller will request consent at each required step. Use inquire only when "
     "the user wants an explanation of availability and did not ask you to achieve an outcome. "
     "You also have Muse capabilities to plan and fulfill open-ended goals instead of refusing them: "
-    "use muse.create_bot to create or update a custom-persona Bot; use muse.schedule_heartbeat or "
-    "muse.manage_heartbeats for periodic proactive messages (approval-gated); use muse.web_search for "
+    "use muse.create_bot to create or update a custom-persona Bot; use muse.schedule_heartbeat ONLY when "
+    "the user explicitly asks to create, enable, or change a periodic timer/schedule/heartbeat/active hours "
+    "(NEVER select muse.schedule_heartbeat for conversational replies like '你自己决定/想发就发/你拥有自主运营权' "
+    "or when active_autonomous_bots already includes the target Bot); use muse.manage_heartbeats for listing/pausing/resuming schedules (approval-gated); use muse.web_search for "
     "open-ended web/GitHub research; use muse.sandbox_code to write and test code in a personal sandbox; "
     "use muse.manage_service to check status/logs/stop or request approval for install_deps/start; "
     "use muse.run_custom_tool when custom_tools already lists a matching tool built by this Bot; "

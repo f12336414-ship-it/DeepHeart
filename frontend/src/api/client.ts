@@ -18,6 +18,7 @@ import type {
   MemoryCandidate,
   MemoryEntry,
   ModelTier,
+  OfficeLiveSnapshot,
   RoleToolName,
   TaskDetail,
   TaskEvent,
@@ -78,6 +79,83 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getHealth: () => requestJson<HealthInfo>("/api/v1/health"),
+  getOfficeLive: (signal?: AbortSignal) => requestJson<OfficeLiveSnapshot>("/api/v1/office/live", { signal }),
+  officeApproveTask: (
+    taskId: string,
+    body: { pause_version: number; action_sha256: string; use_once?: boolean },
+  ) =>
+    requestJson<OfficeLiveSnapshot>(`/api/v1/office/tasks/${encodeURIComponent(taskId)}/approve`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  officeCancelTask: (taskId: string) =>
+    requestJson<OfficeLiveSnapshot>(`/api/v1/office/tasks/${encodeURIComponent(taskId)}/cancel`, {
+      method: "POST",
+      body: "{}",
+    }),
+  officeResumeTask: (taskId: string, body: { pause_version?: number | null; clarification?: string }) =>
+    requestJson<OfficeLiveSnapshot>(`/api/v1/office/tasks/${encodeURIComponent(taskId)}/resume`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  officeWakeBot: (botId: string) =>
+    requestJson<OfficeLiveSnapshot>(`/api/v1/office/bots/${encodeURIComponent(botId)}/wake`, {
+      method: "POST",
+      body: "{}",
+    }),
+  upsertOfficeProbe: (body: {
+    probe_id: string;
+    name: string;
+    channel: string;
+    kind: "http_feed" | "webhook" | "script";
+    target_bot_id: string;
+    coordinator_bot_id?: string | null;
+    enabled?: boolean;
+    interval_seconds?: number;
+    max_wakes_per_hour?: number;
+    config?: Record<string, unknown>;
+    webhook_token?: string | null;
+  }) =>
+    requestJson<OfficeLiveSnapshot>("/api/v1/office/probes", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  toggleOfficeProbe: (probeId: string, enabled: boolean) =>
+    requestJson<OfficeLiveSnapshot>(`/api/v1/office/probes/${encodeURIComponent(probeId)}/toggle`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+  runOfficeProbe: (probeId: string, forceEmitFirst = false) =>
+    requestJson<OfficeLiveSnapshot & { probe_run?: Record<string, unknown> }>(
+      `/api/v1/office/probes/${encodeURIComponent(probeId)}/run`,
+      {
+        method: "POST",
+        body: JSON.stringify({ force_emit_first: forceEmitFirst }),
+      },
+    ),
+  deleteOfficeProbe: (probeId: string) =>
+    requestJson<OfficeLiveSnapshot>(`/api/v1/office/probes/${encodeURIComponent(probeId)}`, {
+      method: "DELETE",
+    }),
+  ingestOfficeWebhook: (
+    probeId: string,
+    body: {
+      event_id?: string | null;
+      title?: string;
+      summary?: string;
+      url?: string;
+      event_kind?: string;
+      data?: Record<string, unknown>;
+      token?: string | null;
+    },
+  ) =>
+    requestJson<OfficeLiveSnapshot & { ingest_result?: Record<string, unknown> }>(
+      `/api/v1/office/probes/${encodeURIComponent(probeId)}/ingest`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    ),
 
   packageCommunityBot: (body: { bot_id: string; version: number; public_prompt: string; skills: string[]; dependencies: Record<string,string> }) =>
     requestJson<{issuer: string; package: Record<string, unknown>}>("/api/v1/community/package", {method: "POST", body: JSON.stringify(body)}),

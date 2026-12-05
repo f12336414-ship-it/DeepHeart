@@ -15,7 +15,7 @@ from deepheart.capabilities.documents.office_files import CHAT_FILE_CHANNELS
 from .connections import UNAVAILABLE_REASON
 from .connector_selection import ReferencedMailQuery, ToolCall, catalog, validate_call
 from deepheart.scheduling.notification_access import NotificationAccess
-from .dialogue import DIRECT_ANSWER_ROUTING, notification_bots, routing_role, user_request_scope
+from .dialogue import DIRECT_ANSWER_ROUTING, is_explicit_schedule_request, notification_bots, routing_role, user_request_scope
 from .specialists import Recipient, private_recipient, specialist_for
 from .record_review import record_pages
 from deepheart.runtime.state import relay_thread
@@ -125,12 +125,32 @@ def choose(root, channels, message, history, stopping):
     office = message.get("channel") in CHAT_FILE_CHANNELS
     tools = catalog(adapters, office=office, mail_reference=ReferencedMailQuery if any(r["ref"] for r in history) else None)
     custom_tools = []
+    active_autonomous_bots = []
     if (root / "muse.sqlite").is_file():
         from deepheart.scheduling.muse_store import MuseStore
+        muse = MuseStore(root)
         custom_tools = [
             {"name": t["name"], "description": t["description"], "kind": t["kind"]}
-            for t in MuseStore(root).list_custom_tools(bot_id=acting)
+            for t in muse.list_custom_tools(bot_id=acting)
         ]
+        active_autonomous_bots = sorted({
+            str(h["bot_id"])
+            for h in muse.list_heartbeats()
+            if h.get("enabled") and h.get("mode") == "autonomous" and h["bot_id"] in choices
+        })
+    proactive_msgs = [
+        p for p in (message.get("proactive_messages") or [])
+        if isinstance(p, dict) and p.get("bot") in choices
+    ]
+    dialogue_turns = [turn for turn in message.get("dialogue", []) if turn["bot"] in choices]
+    if proactive_msgs and not message.get("quoted"):
+        latest_pro = proactive_msgs[0]
+        if not any(t.get("assistant") == latest_pro.get("summary") and t.get("bot") == latest_pro.get("bot") for t in dialogue_turns):
+            dialogue_turns.append({
+                "user": "(系统主动推送进展)",
+                "assistant": latest_pro["summary"],
+                "bot": latest_pro["bot"],
+            })
     evidence = [
         {
             "index": i,
@@ -153,7 +173,9 @@ def choose(root, channels, message, history, stopping):
             "local_date": date.fromtimestamp(message["created"]).isoformat(),
             "bots": cards,
             "recent": evidence,
-            "dialogue": [turn for turn in message.get("dialogue", []) if turn["bot"] in choices],
+            "dialogue": dialogue_turns,
+            **({"recent_proactive_messages": proactive_msgs} if proactive_msgs else {}),
+            **({"active_autonomous_bots": active_autonomous_bots} if active_autonomous_bots else {}),
             "tools": tools,
             **({"custom_tools": custom_tools} if custom_tools else {}),
             "current_attachments": materials,
@@ -194,6 +216,10 @@ def choose(root, channels, message, history, stopping):
                        "preceding turn's bot). If it is uncertain which bot the user wants, return action='clarify' "
                        "with a short Chinese question listing the candidate bots with their name and @id "
                        "(e.g. 「名称」(@id)) and asking which one should handle it.")
+        system += (" When recent_proactive_messages shows a peer Bot just sent a proactive update and the user replied "
+                   "without @mentioning another Bot, hand off to that Bot (set bot to that peer's ID and leave tool, "
+                   "arguments, and reply empty). Never select muse.schedule_heartbeat unless the user explicitly asks "
+                   "to create, enable, or change a timer/schedule/active-hours.")
         system += (" For an external service task without a suitable authorized specialist, select acting_bot "
                    "and the next controller tool (capability.discover if missing), and add recipient with "
                    "bot_id='auto-<public service slug>', name and duty in the user's language. "
@@ -239,6 +265,11 @@ def choose(root, channels, message, history, stopping):
     if decision.bot != acting:
         return route
     scope = user_request_scope((turn for turn in message.get("dialogue", []) if turn["bot"] in choices), request)
+    if decision.tool == "muse.schedule_heartbeat" and not is_explicit_schedule_request(request):
+        if not explicit and proactive_msgs and proactive_msgs[0]["bot"] in choices and proactive_msgs[0]["bot"] != acting:
+            return {"entry_bot": acting, "bot": proactive_msgs[0]["bot"], "ref": None}
+        decision.tool = "conversation"
+        decision.arguments = {}
     call = validate_call(
         ToolCall(tool=decision.tool, arguments_json=json.dumps(decision.arguments)),
         adapters,
@@ -552,6 +583,7 @@ def dispatch(root, store, channels, key, stopping):
                     return
             history = store.context(msg)
             msg["dialogue"] = store.turns_for(key)
+            msg["proactive_messages"] = store.recent_proactive_messages(key)
             if msg.get("channel") == "weixin":
                 msg["materials"] = store.current_materials(key)
             error = None
@@ -655,6 +687,9 @@ def collect(store, channels):
                        or ("当前对话的工具无法完成这项操作，操作未执行。" if task.error == UNAVAILABLE_REASON
                            else "任务执行失败，可在 DeepHeart 控制台查看原因。"))
         elif task.status == "cancelled":
+            if isinstance(task.error, str) and task.error.startswith("auto_cancelled:"):
+                store.finish_silently(entry["id"])
+                continue
             content = "任务已取消。"
         else:
             continue

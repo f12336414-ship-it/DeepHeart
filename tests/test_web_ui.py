@@ -478,3 +478,333 @@ def test_cli_ui_subcommand_invokes_uvicorn(tmp_path):
     assert mock_run.call_count == 1
     _args, kwargs = mock_run.call_args
     assert kwargs["host"] == "127.0.0.1" and kwargs["port"] == 9876
+
+
+def test_office_live_aggregates_states_and_protects_privacy(tmp_path):
+    from datetime import datetime
+    from deepheart.bots.registry import BotCard
+    from deepheart.entrypoints.web.service import WebControlService
+    from deepheart.scheduling.muse_store import MuseStore
+    from deepheart.scheduling.scheduler import queue_for
+    from deepheart.workflows.runtime_stores import SQLiteRuntimeStores
+
+    state = tmp_path / "state"
+    stores = SQLiteRuntimeStores(state)
+    reg = stores.registry()
+    reg.register(
+        BotCard(
+            bot_id="dafeiyu",
+            name="派大星",
+            duty="自主调研与运营",
+            system_prompt="TOP_SECRET_SYSTEM_PROMPT_NEVER_LEAK",
+            tools=("web_search", "python"),
+            permissions=frozenset(),
+        )
+    )
+    reg.register(
+        BotCard(
+            bot_id="night-owl",
+            name="夜猫子",
+            duty="夜间值守",
+            system_prompt="OWL_SECRET_PROMPT",
+            tools=("web_search",),
+            permissions=frozenset(),
+        )
+    )
+    reg.register(
+        BotCard(
+            bot_id="fixer",
+            name="修锅侠",
+            duty="脚本维护",
+            system_prompt="FIXER_SECRET",
+            tools=("python",),
+            permissions=frozenset(),
+        )
+    )
+    reg.register(
+        BotCard(
+            bot_id="retired-bot",
+            name="退休老哥",
+            duty="已退居二线",
+            system_prompt="RETIRED_SECRET",
+            tools=(),
+            permissions=frozenset(),
+        )
+    )
+    reg.set_archived("retired-bot", True)
+
+    q = queue_for(state)
+    # 1. Running private chat task on analyst (must NOT expose raw message text)
+    q.submit(
+        {
+            "kind": "assistance",
+            "bot_id": "analyst",
+            "chat_context": {"inbound": "qq:secret"},
+            "request": "SUPER_PRIVATE_BOSS_CHAT_MESSAGE_12345",
+        },
+        task_id="task-chat-run",
+        pool="light",
+    )
+    q.claim("worker-1", pool="light")
+
+    # 2. Paused task waiting for boss on coder
+    q.submit({"kind": "coding", "request": "Patch billing bug"}, task_id="task-code-pause", pool="code")
+    paused_lease = q.claim("worker-code", pool="code")
+    q.pause(paused_lease, {"kind": "approval_required", "summary": "请蟹老板批准合并补丁"})
+
+    # 3. MuseStore heartbeats, playbooks & activities
+    ms = MuseStore(state)
+    hb_slacker = ms.upsert_heartbeat(
+        "dafeiyu",
+        "自主巡航",
+        60,
+        mode="autonomous",
+        active_start_hour=0,
+        active_end_hour=24,
+    )
+    ms.record_run(hb_slacker["id"], status="ok", summary="刚发完一篇英文长文，喝杯海草汁")
+    ms.log_activity("dafeiyu", heartbeat_id=hb_slacker["id"], action_type="post", goal="Share skills", status="ok", summary="Posted thread")
+    ms.log_activity("dafeiyu", heartbeat_id=hb_slacker["id"], action_type="rest", goal="Break", status="rest", summary="Coffee break")
+    ms.update_playbook("dafeiyu", "Be concise and technical.", reason="Boss update", source="owner")
+
+    hb_sleep = ms.upsert_heartbeat(
+        "night-owl",
+        "白天干活夜里睡",
+        60,
+        mode="autonomous",
+        active_start_hour=9,
+        active_end_hour=22,
+    )
+    ms.record_run(hb_sleep["id"], status="sleep", summary="Off hours sleep")
+
+    hb_err = ms.upsert_heartbeat(
+        "fixer",
+        "脚本自检",
+        30,
+        mode="autonomous",
+        active_start_hour=0,
+        active_end_hour=24,
+    )
+    ms.record_run(hb_err["id"], status="script_error", summary="exit=1 missing cookie selector")
+
+    app = create_app(state, stores=stores)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 5000)) as client:
+        res = client.get("/api/v1/office/live")
+        assert res.status_code == 200, res.text
+        data = res.json()
+        assert "TOP_SECRET_SYSTEM_PROMPT_NEVER_LEAK" not in res.text
+        assert "SUPER_PRIVATE_BOSS_CHAT_MESSAGE_12345" not in res.text
+        assert data["summary"]["needs_boss"] == 1
+        assert data["summary"]["working"] == 1
+        assert data["summary"]["sleeping"] == 1
+        assert data["summary"]["error"] == 1
+        assert data["summary"]["archived"] == 1
+
+        by_id = {b["bot_id"]: b for b in data["bots"]}
+        assert by_id["analyst"]["state"] == "working"
+        assert by_id["analyst"]["zone"] == "workstation"
+        assert by_id["coder"]["state"] == "needs_boss"
+        assert by_id["coder"]["zone"] == "meeting"
+        assert by_id["dafeiyu"]["state"] == "slacking"
+        assert by_id["dafeiyu"]["zone"] == "lounge"
+        assert by_id["dafeiyu"]["playbook"]["version"] == 1
+        assert by_id["dafeiyu"]["today_stats"]["posts"] == 1
+        assert by_id["dafeiyu"]["today_stats"]["rests"] == 1
+        assert by_id["night-owl"]["state"] == "sleeping"
+        assert by_id["night-owl"]["zone"] == "bedroom"
+        assert by_id["fixer"]["state"] == "error"
+        assert by_id["fixer"]["zone"] == "workshop"
+        assert by_id["retired-bot"]["state"] == "archived"
+        assert len(data["recent_feed"]) == 2
+        assert data["recent_feed"][0]["bot_name"] == "派大星"
+
+        assert client.get("/api/v1/office/live", headers={"X-DeepHeart-Form": "tok"}).status_code == 403
+
+    with TestClient(app, base_url="http://example.com", client=("127.0.0.1", 5000)) as non_local:
+        assert non_local.get("/api/v1/office/live").status_code == 403
+
+    # Verify active-hour rollover at 23:30 puts (9..22) heartbeat to sleep even if last_status='ok'
+    svc = WebControlService(state, stores=stores)
+    try:
+        ms.record_run(hb_sleep["id"], status="ok", summary="Still fine earlier")
+        late = svc.office_live(now=datetime(2026, 6, 1, 23, 30).timestamp())
+        late_by_id = {b["bot_id"]: b for b in late["bots"]}
+        assert late_by_id["night-owl"]["state"] == "sleeping"
+        assert late_by_id["night-owl"]["zone"] == "bedroom"
+    finally:
+        svc.close()
+
+
+def test_office_direct_approve_cancel_and_clarify_chat_tasks(tmp_path):
+    from deepheart.bots.registry import BotCard
+    from deepheart.scheduling.scheduler import queue_for
+    from deepheart.workflows.runtime_stores import SQLiteRuntimeStores
+
+    state = tmp_path / "state"
+    stores = SQLiteRuntimeStores(state)
+    stores.registry().register(
+        BotCard(
+            bot_id="dafeiyu",
+            name="派大星",
+            duty="自主运营",
+            system_prompt="SECRET_PROMPT",
+            tools=(),
+            permissions=frozenset(),
+        )
+    )
+    q = queue_for(state)
+
+    # 1. Chat-originated paused task needing approval
+    q.submit(
+        {
+            "kind": "assistance",
+            "bot_id": "dafeiyu",
+            "chat_context": {"inbound": "qq:owner"},
+            "request": "CHAT_REQUEST_SECRET",
+        },
+        task_id="chat-approve-1",
+        pool="light",
+    )
+    lease_approve = q.claim("w1", pool="light")
+    q.pause(
+        lease_approve,
+        {
+            "kind": "approval_required",
+            "summary": "确认开启定时巡航吗？",
+            "action": {"kind": "enable_heartbeat", "bot_id": "dafeiyu"},
+            "action_sha256": "a" * 64,
+        },
+    )
+
+    # 2. Chat-originated paused task needing clarification
+    q.submit(
+        {
+            "kind": "assistance",
+            "bot_id": "dafeiyu",
+            "chat_context": {"inbound": "qq:owner"},
+            "request": "CHAT_CLARIFY_SECRET",
+        },
+        task_id="chat-clarify-1",
+        pool="light",
+    )
+    lease_clarify = q.claim("w1", pool="light")
+    q.pause(lease_clarify, {"kind": "clarification", "summary": "要发英文还是中文？"})
+
+    # 3. Chat-originated paused task to cancel
+    q.submit(
+        {
+            "kind": "assistance",
+            "bot_id": "dafeiyu",
+            "chat_context": {"inbound": "qq:owner"},
+            "request": "CHAT_CANCEL_SECRET",
+        },
+        task_id="chat-cancel-1",
+        pool="light",
+    )
+    lease_cancel = q.claim("w1", pool="light")
+    q.pause(lease_cancel, {"kind": "browser_login", "summary": "需要登录 X"})
+
+    app = create_app(state, stores=stores)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 5000)) as client:
+        # Web owner isolation for /api/v1/tasks/{task_id} must remain intact (404)
+        assert client.get("/api/v1/tasks/chat-approve-1").status_code == 404
+
+        live = client.get("/api/v1/office/live").json()
+        assert "CHAT_REQUEST_SECRET" not in json.dumps(live, ensure_ascii=False)
+        patrick = next(b for b in live["bots"] if b["bot_id"] == "dafeiyu")
+        pending_by_id = {p["task_id"]: p for p in patrick["pending_tasks"]}
+        assert pending_by_id["chat-approve-1"]["can_approve"] is True
+        assert pending_by_id["chat-approve-1"]["action_sha256"] == "a" * 64
+        assert pending_by_id["chat-clarify-1"]["can_clarify"] is True
+        assert pending_by_id["chat-cancel-1"]["needs_form_auth"] is True
+
+        # Reject X-DeepHeart-Form on office actions
+        blocked = client.post(
+            "/api/v1/office/tasks/chat-approve-1/approve",
+            headers={"X-DeepHeart-Form": "tok"},
+            json={"pause_version": 1, "action_sha256": "a" * 64},
+        )
+        assert blocked.status_code == 403
+
+        # Approve chat task directly from office endpoint
+        approved = client.post(
+            "/api/v1/office/tasks/chat-approve-1/approve",
+            json={"pause_version": 1, "action_sha256": "a" * 64},
+        )
+        assert approved.status_code == 200, approved.text
+        assert q.get("chat-approve-1").status == "queued"
+
+        # Clarify chat task directly
+        clarified = client.post(
+            "/api/v1/office/tasks/chat-clarify-1/resume",
+            json={"pause_version": 1, "clarification": "全英文"},
+        )
+        assert clarified.status_code == 200, clarified.text
+        assert q.get("chat-clarify-1").status == "queued"
+        assert q.get("chat-clarify-1").approval == {"kind": "clarification", "answer": "全英文"}
+
+        # Cancel remaining paused task directly
+        cancelled = client.post("/api/v1/office/tasks/chat-cancel-1/cancel", json={})
+        assert cancelled.status_code == 200, cancelled.text
+        assert q.get("chat-cancel-1").status == "cancelled"
+
+        final_patrick = next(b for b in cancelled.json()["bots"] if b["bot_id"] == "dafeiyu")
+        assert final_patrick["pending_tasks"] == []
+
+    with TestClient(app, base_url="http://example.com", client=("127.0.0.1", 5000)) as non_local:
+        assert (
+            non_local.post(
+                "/api/v1/office/tasks/chat-approve-1/cancel",
+                json={},
+            ).status_code
+            == 403
+        )
+
+
+def test_office_wake_bot_enqueues_heartbeat_task(tmp_path):
+    from deepheart.bots.registry import BotCard
+    from deepheart.scheduling.muse_store import MuseStore
+    from deepheart.scheduling.scheduler import queue_for
+    from deepheart.workflows.runtime_stores import SQLiteRuntimeStores
+
+    state = tmp_path / "state"
+    stores = SQLiteRuntimeStores(state)
+    stores.registry().register(
+        BotCard(
+            bot_id="dafeiyu",
+            name="派大星",
+            duty="自主运营",
+            system_prompt="SECRET_PROMPT",
+            tools=(),
+            permissions=frozenset(),
+        )
+    )
+    ms = MuseStore(state)
+    hb = ms.upsert_heartbeat(
+        "dafeiyu",
+        "定时巡航任务",
+        60,
+        mode="autonomous",
+        active_start_hour=0,
+        active_end_hour=24,
+    )
+    ms.record_run(hb["id"], status="timeout", summary="Timed out earlier")
+
+    app = create_app(state, stores=stores)
+    with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 5000)) as client:
+        res = client.post("/api/v1/office/bots/dafeiyu/wake", json={})
+        assert res.status_code == 200, res.text
+        data = res.json()
+        patrick = next(b for b in data["bots"] if b["bot_id"] == "dafeiyu")
+        assert patrick["state"] == "queued"
+        assert patrick["zone"] == "workstation"
+        assert patrick["current_task"]["kind"] == "muse_heartbeat"
+
+        # Second wake call deduplicates cleanly without creating a second queued task
+        res2 = client.post("/api/v1/office/bots/dafeiyu/wake", json={})
+        assert res2.status_code == 200
+        q_tasks = [t for t in queue_for(state).active_tasks() if t.payload.get("bot_id") == "dafeiyu"]
+        assert len(q_tasks) == 1
+
+    with TestClient(app, base_url="http://example.com", client=("127.0.0.1", 5000)) as non_local:
+        assert non_local.post("/api/v1/office/bots/dafeiyu/wake", json={}).status_code == 403

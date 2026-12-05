@@ -270,3 +270,42 @@ class StartAcpAuthRequest(_StrictModel):
 
 class SubmitAcpAuthInputRequest(_StrictModel):
     value: str = Field(min_length=1, max_length=4096)
+
+
+class UpsertChannelProbeRequest(_StrictModel):
+    probe_id: str = Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,48}$")
+    name: str = Field(min_length=1, max_length=120)
+    channel: str = Field(min_length=1, max_length=48)
+    kind: Literal["http_feed", "webhook", "script"]
+    target_bot_id: str = Field(min_length=1, max_length=64)
+    coordinator_bot_id: str | None = Field(default="dafeiyu", max_length=64)
+    enabled: bool = True
+    interval_seconds: int = Field(default=300, ge=30, le=86400)
+    max_wakes_per_hour: int = Field(default=6, ge=1, le=60)
+    config: dict[str, Any] = Field(default_factory=dict)
+    webhook_token: str | None = Field(default=None, max_length=256)
+
+
+class ToggleProbeRequest(_StrictModel):
+    enabled: bool = Field(strict=True)
+
+
+class RunProbeRequest(_StrictModel):
+    force_emit_first: bool = False
+
+
+class IngestWebhookRequest(_StrictModel):
+    event_id: str | None = Field(default=None, max_length=120)
+    title: str = Field(default="", max_length=200)
+    summary: str = Field(default="", max_length=1200)
+    url: str = Field(default="", max_length=2048)
+    event_kind: str = Field(default="webhook", max_length=48)
+    data: dict[str, Any] = Field(default_factory=dict)
+    token: str | None = Field(default=None, max_length=256)
+
+
+class DispatchDelegationRequest(_StrictModel):
+    from_bot_id: str = Field(default="dafeiyu", min_length=1, max_length=64)
+    to_bot_id: str = Field(min_length=1, max_length=64)
+    channel: str = Field(default="", max_length=48)
+    goal: str = Field(min_length=1, max_length=1200)
