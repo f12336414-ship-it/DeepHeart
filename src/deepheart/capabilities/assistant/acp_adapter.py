@@ -178,6 +178,9 @@ class AcpAssistantAdapter:
         if timeout_seconds is not None:
             budget = min(timeout_seconds, budget)
         deadline = time.monotonic() + budget
+        turn_system = system
+        if "without invoking tools" not in turn_system.lower() and "do not call any" not in turn_system.lower():
+            turn_system += " Return ONLY raw JSON without invoking tools."
         # A retry cannot repeat external work because tools are denied on both turns.
         for attempt in range(2):
             if cancel_event is not None and cancel_event.is_set():
@@ -187,8 +190,8 @@ class AcpAssistantAdapter:
                 raise AcpTurnTimeout("模型回复超时。")
             turn_budget = min(remaining, first_attempt_seconds) if not attempt and first_attempt_seconds else remaining
             with tempfile.TemporaryDirectory(prefix="deepheart-structured-") as dirname:
-                request = AcpSessionRequest(cwd=Path(dirname), prompt=prompt, system_context=system, model=model,
-                                            timeout_seconds=turn_budget, reasoning_effort="low" if first_attempt_seconds else None)
+                request = AcpSessionRequest(cwd=Path(dirname), prompt=prompt, system_context=turn_system, model=model,
+                                            timeout_seconds=turn_budget, reasoning_effort="low")
                 try:
                     result = self._client.run_turn(request, permission_handler=StaticPermissionPolicy("deny_all"),
                                                    cancel_event=cancel_event)
@@ -198,8 +201,8 @@ class AcpAssistantAdapter:
                         raise
                     if attempt:
                         raise AcpTurnTimeout("模型回复超时。") from exc
-                    system += (" The previous turn timed out. Use only the supplied context. "
-                               "Return the requested JSON directly without investigating or executing the request.")
+                    turn_system += (" The previous turn timed out. Use only the supplied context. "
+                                    "Return the requested JSON directly without investigating or executing the request.")
                     continue
             if result.stop_reason != "end_turn":
                 raise AcpExecutionError("模型回复未完成。")
@@ -208,7 +211,7 @@ class AcpAssistantAdapter:
             except ValueError:
                 if attempt:
                     raise
-                system += " Return exactly one valid JSON object using the requested fields."
+                turn_system += " Return exactly one valid JSON object using the requested fields."
         raise AcpExecutionError("模型回复未完成。")
 
     def assist(

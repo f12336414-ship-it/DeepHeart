@@ -1,0 +1,91 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const fs = require('node:fs');
+
+const poster = require(
+  fs.existsSync(path.join(__dirname, 'csdn_poster.cjs'))
+    ? path.join(__dirname, 'csdn_poster.cjs')
+    : path.join(__dirname, '..', 'src', 'deepheart', 'capabilities', 'browser', 'csdn_poster.cjs')
+);
+
+test('parseArgs parses publish, draft, and comment options cleanly', () => {
+  const pub = poster.parseArgs([
+    '--mode', 'publish',
+    '--title', 'LangChain 从0到1实战 DeepHeart',
+    '--content', '这是一篇超过二十个字符的完整技术文章正文内容。',
+    '--tags', 'LangChain, AI Agent, Python, ExtraIgnored',
+    '--dry-run',
+    '--force',
+  ]);
+  assert.equal(pub.mode, 'publish');
+  assert.equal(pub.title, 'LangChain 从0到1实战 DeepHeart');
+  assert.equal(pub.dryRun, true);
+  assert.equal(pub.force, true);
+
+  const cmt = poster.parseArgs([
+    '--mode', 'comment',
+    '--url', 'https://blog.csdn.net/u/article/details/171253434',
+    '--comment', '写得很清晰！',
+  ]);
+  assert.equal(cmt.mode, 'comment');
+  assert.equal(poster.extractArticleId(cmt.url), '171253434');
+});
+
+test('normalizeTags deduplicates, caps at 3, and provides sensible defaults', () => {
+  assert.deepEqual(poster.normalizeTags('LangChain, Python, LangChain, LLM, Agent'), [
+    'LangChain',
+    'Python',
+    'LLM',
+  ]);
+  assert.deepEqual(poster.normalizeTags(''), ['LangChain', 'AI Agent', 'Python']);
+});
+
+test('validateDryRun validates title, body length, and comment parameters without launching Chrome', () => {
+  const shortTitle = poster.validateDryRun(
+    poster.parseArgs(['--mode', 'publish', '--title', '短', '--content', '足够长的测试正文内容超过了二十个字符', '--dry-run'])
+  );
+  assert.equal(shortTitle.ok, false);
+
+  const validPub = poster.validateDryRun(
+    poster.parseArgs([
+      '--mode', 'publish',
+      '--title', '从 0 到 1 学习 DeepHeart 与 LangChain',
+      '--content', '这是一篇完整介绍 DeepHeart 多 Bot 协作与 LangChain 工具调用的技术指南。',
+      '--tags', 'LangChain,DeepHeart',
+      '--dry-run',
+    ])
+  );
+  assert.equal(validPub.ok, true);
+  assert.equal(validPub.mode, 'publish');
+  assert.deepEqual(validPub.tags, ['LangChain', 'DeepHeart']);
+
+  const validCmt = poster.validateDryRun(
+    poster.parseArgs([
+      '--mode', 'comment',
+      '--url', 'https://blog.csdn.net/demo/article/details/987654',
+      '--comment', '期待下一章源码拆解！',
+      '--dry-run',
+    ])
+  );
+  assert.equal(validCmt.ok, true);
+  assert.equal(validCmt.article_id, '987654');
+});
+
+test('detectCaptchaResponse flags HTTP 521 and Security Verification / slide_v2 gates', () => {
+  assert.equal(poster.detectCaptchaResponse(521, 'https://blog.csdn.net/phoenix/web/v1/comment/submit', ''), true);
+  assert.equal(
+    poster.detectCaptchaResponse(200, 'https://blog.csdn.net/cdn_cgi_bs_captcha/convert?type=1', ''),
+    true
+  );
+  assert.equal(
+    poster.detectCaptchaResponse(200, 'https://blog.csdn.net/other', '<title>请进行安全验证(Security Verification)</title>'),
+    true
+  );
+  assert.equal(
+    poster.detectCaptchaResponse(200, 'https://blog.csdn.net/phoenix/web/v1/comment/submit', '{"code":200}'),
+    false
+  );
+});
