@@ -73,6 +73,45 @@ function detectCaptchaResponse(status, url, bodyText) {
   return false;
 }
 
+function checkMarkdownFormatting(markdown, stats) {
+  const normalized = String(markdown || '').replace(/\r\n?/g, '\n').trim();
+  const expectedLines = normalized
+    .split('\n')
+    .filter(l => l.trim().length > 0).length;
+  const withoutCode = normalized.replace(/```[\s\S]*?```/g, '');
+  const hasHeadings = /^\s*#{2,3}\s+/m.test(withoutCode);
+  const hasTables = /\|[\s:-]*---+/m.test(withoutCode);
+  const hasCodeBlocks = /^\s*```/m.test(normalized);
+  const hasLists = /^\s*(?:[-*+]|\d+\.)\s+/m.test(withoutCode);
+
+  const s = stats || {};
+  const preLines = Number(s.preLines || 0);
+  const headingTotal = Number(s.h2Count || 0) + Number(s.h3Count || 0);
+  const tableCount = Number(s.tableCount || 0);
+  const codeBlockCount = Number(s.codeBlockCount || 0);
+  const listCount = Number(s.listCount || 0);
+
+  if (expectedLines >= 5 && preLines < Math.ceil(expectedLines * 0.6)) {
+    return {
+      ok: false,
+      reason: `编辑器实际非空行数仅 ${preLines}/${expectedLines}，疑似换行丢失`,
+    };
+  }
+  if (hasHeadings && headingTotal === 0) {
+    return { ok: false, reason: '正文包含二级/三级标题但预览区未渲染出 h2/h3 节点' };
+  }
+  if (hasTables && tableCount === 0) {
+    return { ok: false, reason: '正文包含 Markdown 表格但预览区未渲染出 table 节点' };
+  }
+  if (hasCodeBlocks && codeBlockCount === 0) {
+    return { ok: false, reason: '正文包含围栏代码块但预览区未渲染出 pre/code 节点' };
+  }
+  if (hasLists && listCount === 0) {
+    return { ok: false, reason: '正文包含列表但预览区未渲染出 ul/ol 节点' };
+  }
+  return { ok: true };
+}
+
 function contentHash(title, content) {
   return crypto
     .createHash('sha256')
@@ -251,11 +290,12 @@ async function fetchRecentArticles(page, limit) {
 
 async function runPublishOrDraft(ctx, page, args, paths) {
   const title = args.title.trim();
-  const content = loadContent(args).trim();
+  const content = loadContent(args).replace(/\r\n?/g, '\n').trim();
   const tags = normalizeTags(args.tags);
   const hash = contentHash(title, content);
+  const editArticleId = extractArticleId(args.articleId || args.url);
 
-  if (args.mode === 'publish' && !args.force) {
+  if (args.mode === 'publish' && !args.force && !editArticleId) {
     const history = loadHistory(paths.historyPath);
     const dup = history.find(h => h.hash === hash && h.mode === 'publish' && h.url);
     if (dup) {
@@ -285,7 +325,10 @@ async function runPublishOrDraft(ctx, page, args, paths) {
   };
   page.on('response', onResponse);
 
-  await page.goto('https://editor.csdn.net/md/', { waitUntil: 'domcontentloaded', timeout: 30000 });
+  const editorUrl = editArticleId
+    ? `https://editor.csdn.net/md/?articleId=${encodeURIComponent(editArticleId)}`
+    : 'https://editor.csdn.net/md/';
+  await page.goto(editorUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await delay(4000);
   if (!(await isLoggedIn(ctx, page))) {
     return { ok: false, error: 'CSDN 未登录或会话已失效，请重新完成扫码登录后重试。' };
@@ -310,19 +353,52 @@ async function runPublishOrDraft(ctx, page, args, paths) {
   }, title);
   await delay(400);
 
-  // Fill markdown body
+  // Fill markdown body via ClipboardEvent paste so StackEdit preserves newlines & block structure
   const bodyEl = page.locator('pre.editor__inner.markdown-highlighting[contenteditable="true"]').first();
   await bodyEl.waitFor({ state: 'visible', timeout: 10000 });
   await bodyEl.click();
   await page.keyboard.press('Control+A');
   await page.keyboard.press('Backspace');
-  await delay(200);
-  const chunkSize = 1800;
-  for (let idx = 0; idx < content.length; idx += chunkSize) {
-    await page.keyboard.insertText(content.slice(idx, idx + chunkSize));
-    await delay(80);
+  await delay(250);
+  if (((await bodyEl.textContent().catch(() => '')) || '').trim().length > 0) {
+    await page.keyboard.press('Control+A');
+    await page.keyboard.press('Delete');
+    await delay(200);
   }
-  await delay(1000);
+  await bodyEl.evaluate((el, md) => {
+    el.focus();
+    const dt = new DataTransfer();
+    dt.setData('text/plain', md);
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, content);
+  await delay(1200);
+
+  const formatStats = await page.evaluate(() => {
+    const pre = document.querySelector('pre.editor__inner.markdown-highlighting');
+    const preview = document.querySelector('.preview__inner-2, #preview .preview__inner-2, .preview__inner');
+    const preText = pre ? pre.textContent || '' : '';
+    const preLines = preText
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .filter(l => l.trim().length > 0).length;
+    return {
+      preLines,
+      h2Count: preview ? preview.querySelectorAll('h2').length : 0,
+      h3Count: preview ? preview.querySelectorAll('h3').length : 0,
+      tableCount: preview ? preview.querySelectorAll('table').length : 0,
+      codeBlockCount: preview ? preview.querySelectorAll('pre code, pre').length : 0,
+      listCount: preview ? preview.querySelectorAll('ul, ol').length : 0,
+    };
+  });
+  const fmtCheck = checkMarkdownFormatting(content, formatStats);
+  if (!fmtCheck.ok) {
+    return {
+      ok: false,
+      mode: args.mode,
+      error: `Markdown 渲染校验未通过：${fmtCheck.reason}`,
+      format_stats: formatStats,
+    };
+  }
 
   if (args.mode === 'draft') {
     saveResponsePayload = null;
@@ -354,12 +430,22 @@ async function runPublishOrDraft(ctx, page, args, paths) {
   await modal.waitFor({ state: 'visible', timeout: 10000 });
   await delay(800);
 
-  // Add tags inside tag selector popover
+  // Add tags inside tag selector popover when missing (skip duplicates in edit mode)
+  const existingTagText = await modal
+    .locator('.mark_selection_title_el_tag')
+    .first()
+    .innerText()
+    .catch(() => '');
+  const existingTagLower = existingTagText.toLowerCase();
+  const existingTagCount = await modal.locator('.mark_selection_title_el_tag .el-tag').count().catch(() => 0);
+  const pendingTags = editArticleId && existingTagCount > 0 && !args.tags.trim()
+    ? []
+    : tags.filter(t => !existingTagLower.includes(t.toLowerCase()));
   const addTagBtn = modal.locator('button.tag__btn-tag').filter({ hasText: '添加文章标签' }).first();
-  if ((await addTagBtn.count()) > 0) {
+  if (pendingTags.length > 0 && (await addTagBtn.count()) > 0) {
     await addTagBtn.click().catch(() => {});
     await delay(600);
-    for (const tag of tags) {
+    for (const tag of pendingTags) {
       const tagInput = page.locator(
         '.mark_selection_box input:visible, .el-autocomplete input:visible, .tag-input input:visible, input[placeholder*="Enter" i]:visible, input[placeholder*="标签" i]:visible'
       ).first();
@@ -652,6 +738,7 @@ module.exports = {
   normalizeTags,
   extractArticleId,
   detectCaptchaResponse,
+  checkMarkdownFormatting,
   contentHash,
   validateDryRun,
 };

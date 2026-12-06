@@ -89,3 +89,51 @@ test('detectCaptchaResponse flags HTTP 521 and Security Verification / slide_v2 
     false
   );
 });
+
+test('checkMarkdownFormatting detects collapsed newlines or unrendered Markdown blocks', () => {
+  const sampleMd = [
+    '## 一、架构总览',
+    '',
+    '| 模块 | 职责 |',
+    '| --- | --- |',
+    '| Router | 路由派单 |',
+    '',
+    '- 列表项 A',
+    '',
+    '```bash',
+    'uv run deepheart',
+    '```',
+  ].join('\n');
+
+  assert.deepEqual(
+    poster.checkMarkdownFormatting(sampleMd, {
+      preLines: 8,
+      h2Count: 1,
+      h3Count: 0,
+      tableCount: 1,
+      codeBlockCount: 1,
+      listCount: 1,
+    }),
+    { ok: true }
+  );
+
+  const collapsed = poster.checkMarkdownFormatting(sampleMd, {
+    preLines: 1,
+    h2Count: 0,
+    h3Count: 0,
+    tableCount: 0,
+    codeBlockCount: 0,
+    listCount: 0,
+  });
+  assert.equal(collapsed.ok, false);
+
+  const missingTable = poster.checkMarkdownFormatting(sampleMd, {
+    preLines: 8,
+    h2Count: 1,
+    h3Count: 0,
+    tableCount: 0,
+    codeBlockCount: 1,
+    listCount: 1,
+  });
+  assert.equal(missingTable.ok, false);
+});
