@@ -34,7 +34,7 @@ from deepheart.bots.registry import BotCard, RegistryConflict
 from deepheart.capabilities.assistant.acp_adapter import resolve_assistant_acp_adapter
 from deepheart.capabilities.connections import installed_connectors
 from deepheart.capabilities.discovery import digest
-from deepheart.runtime.acp import AcpError
+from deepheart.runtime.acp import AcpError, AcpTurnTimeout
 from deepheart.runtime.models.model_router import BudgetLimit, ModelUnavailable
 from deepheart.scheduling.conversations import Conversations
 from deepheart.scheduling.muse_store import MuseStore
@@ -4660,43 +4660,48 @@ def run_bot_event_task(state_dir: Path, stores: Any, queue: TaskQueue, lease: Ta
                 evolution_mode=is_script_heal,
                 delegation_depth=effective_depth,
             )
-        except (AcpError, TimeoutError):
+        except (AcpError, TimeoutError, BudgetLimit, ModelUnavailable, ValidationError) as exc:
+            is_timeout = wake_cancel.timed_out or isinstance(exc, (AcpTurnTimeout, TimeoutError))
+            err_msg = (
+                f"事件处理超时（>{int(_AUTONOMOUS_WAKE_MAX_SECONDS)}s），已安全中止。"
+                if wake_cancel.timed_out
+                else f"事件处理失败: {type(exc).__name__}: {exc}"
+            )
+            muse_store.log_activity(
+                card.bot_id,
+                heartbeat_id=None,
+                action_type=action_type,
+                goal=title or summary[:120],
+                status="timeout" if is_timeout else "failed",
+                summary=err_msg,
+                metrics={"channel": channel, "event_kind": event_kind, "probe_id": probe_id, "delegation_id": delegation_id},
+                now=time.time(),
+            )
+            if delegation_id:
+                muse_store.update_delegation_by_child(task.task_id, status="failed", result_summary=err_msg)
+                if coordinator_bot_id and coordinator_bot_id != bot_id:
+                    try:
+                        cb = submit_bot_event(
+                            state_dir,
+                            f"delegate-reply:{delegation_id}",
+                            f"reply-{delegation_id}",
+                            bot_id=coordinator_bot_id,
+                            channel=channel,
+                            event_kind="delegation_result",
+                            title=f"{card.name} 任务单执行{'超时' if is_timeout else '失败'}",
+                            summary=err_msg,
+                            data={"delegation_id": delegation_id, "from_bot_id": bot_id, "status": "failed", "child_task_id": task.task_id},
+                            delegation_depth=1,
+                            delegated_by=bot_id,
+                            overlap="queue_one",
+                            stores=stores,
+                        )
+                        muse_store.update_delegation_by_child(task.task_id, status="failed", result_summary=err_msg, callback_task_id=cb.task_id)
+                    except (ValueError, KeyError, TaskConflict):
+                        pass
             if wake_cancel.timed_out:
-                err_msg = f"事件处理超时（>{int(_AUTONOMOUS_WAKE_MAX_SECONDS)}s），已安全中止。"
-                muse_store.log_activity(
-                    card.bot_id,
-                    heartbeat_id=None,
-                    action_type=action_type,
-                    goal=title or summary[:120],
-                    status="timeout",
-                    summary=err_msg,
-                    metrics={"channel": channel, "event_kind": event_kind, "probe_id": probe_id, "delegation_id": delegation_id},
-                    now=time.time(),
-                )
-                if delegation_id:
-                    muse_store.update_delegation_by_child(task.task_id, status="failed", result_summary=err_msg)
-                    if coordinator_bot_id and coordinator_bot_id != bot_id:
-                        try:
-                            cb = submit_bot_event(
-                                state_dir,
-                                f"delegate-reply:{delegation_id}",
-                                f"reply-{delegation_id}",
-                                bot_id=coordinator_bot_id,
-                                channel=channel,
-                                event_kind="delegation_result",
-                                title=f"{card.name} 任务单执行超时",
-                                summary=err_msg,
-                                data={"delegation_id": delegation_id, "from_bot_id": bot_id, "status": "failed", "child_task_id": task.task_id},
-                                delegation_depth=1,
-                                delegated_by=bot_id,
-                                overlap="queue_one",
-                                stores=stores,
-                            )
-                            muse_store.update_delegation_by_child(task.task_id, status="failed", result_summary=err_msg, callback_task_id=cb.task_id)
-                        except (ValueError, KeyError, TaskConflict):
-                            pass
                 return queue.finish(lease, {"tool": "muse.bot_event", "status": "timeout", "summary": err_msg}, steer_version=0)
-            raise
+            return queue.fail(lease, err_msg, public_summary=err_msg)
 
     finish_ts = time.time()
     step_list = (solve_task.result or {}).get("steps") or []

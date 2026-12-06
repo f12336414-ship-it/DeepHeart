@@ -665,5 +665,56 @@ def test_cookie_repair_uses_verify_url_and_active_probe_resumes_paused_login(tmp
     assert rep["sick_count"] == 0
 
 
+def test_describe_incident_repair_hides_login_url_on_non_auth_heartbeat_failure(tmp_path):
+    repair = bot_health.describe_incident_repair(
+        {
+            "incident_key": "hb:dafeiyu",
+            "bot_id": "dafeiyu",
+            "source_kind": "heartbeat",
+            "source_id": "9943dfb4dc7cf58421d7dcce",
+            "error_code": "hb_failed",
+            "summary": "已自动唤醒 派大星 进行诊断恢复：AcpTurnTimeout: 模型回复超时。（X / Twitter https://x.com/i/flow/login）",
+        },
+        state_dir=tmp_path,
+    )
+    assert repair["kind"] == "retry_probe"
+    assert repair["platform_label"] == "心跳/任务恢复"
+    assert repair["login_url"] is None
+    assert repair["session_name"] is None
+    assert repair["supports_window"] is False
+    assert "并非网站登录失效" in repair["cookie_hint"]
+
+
+def test_worker_run_once_marks_task_failed_instead_of_crashing_on_unhandled_error(tmp_path, monkeypatch):
+    import os
+    from deepheart.runtime.acp import AcpTurnTimeout
+    from deepheart.scheduling.scheduler import queue_for
+    from deepheart.workflows.runtime_stores import SQLiteRuntimeStores
+    from deepheart.workflows.worker import CodingWorker
+
+    tmp_path.chmod(0o700)
+    stores = SQLiteRuntimeStores(tmp_path)
+    queue = queue_for(tmp_path, stores=stores)
+    queue.submit(
+        {"kind": "bot_event", "bot_id": "dafeiyu", "request": "health_self_heal"},
+        task_id="worker-crash-guard-1",
+        pool="light",
+    )
+    worker = CodingWorker(
+        tmp_path,
+        worker_id="w-guard-1",
+        runner_factory=lambda: None,
+        pool="light",
+        stores=stores,
+        sweep_background=False,
+    )
+    monkeypatch.setattr(worker, "_run", lambda lease, cancel: (_ for _ in ()).throw(AcpTurnTimeout("模型回复超时。")))
+
+    res = worker.run_once()
+    assert res is not None
+    assert res.status == "failed"
+    assert "AcpTurnTimeout" in str(res.error or "")
+
+
 
 

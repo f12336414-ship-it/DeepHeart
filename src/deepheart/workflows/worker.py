@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import sys
 import time
+import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -253,6 +255,12 @@ class CodingWorker:
             return self._run(lease, cancel)
         except LeaseLost:
             return self.queue.get(lease.task.task_id)
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            try:
+                return self.queue.fail(lease, f"{type(exc).__name__}: {exc}")
+            except LeaseLost:
+                return self.queue.get(lease.task.task_id)
         finally:
             done.set()
             watchdog.join()

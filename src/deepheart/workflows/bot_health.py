@@ -129,7 +129,7 @@ PLATFORM_LOGIN_CONFIG: dict[str, dict[str, Any]] = {
         "preferred_methods": ["window", "cookies", "credentials"],
         "cli_binary": None,
         "cli_login_command": None,
-        "cookie_hint": "可点击「弹出本机浏览器登录」，或复制同时包含 auth_token 和 ct0 的 Cookie 粘贴保存。",
+        "cookie_hint": "可点击「弹出本机浏览器登录」，或复制同时包含 auth_token 和 ct0 的 Cookie 粘贴保存；注意仅点击右上角链接在外部浏览器登录不会同步 Cookie 到本机 Bot。",
     },
     "email": {
         "platform_label": "邮箱 (IMAP)",
@@ -1668,17 +1668,22 @@ def describe_incident_repair(incident: dict[str, Any], state_dir: Path | None = 
             "command_hint": None,
         }
 
+    platform_label = (
+        "心跳/任务恢复"
+        if source_kind in {"heartbeat", "task"}
+        else PLATFORM_LOGIN_CONFIG.get(platform or "", {}).get("platform_label", "渠道恢复")
+    )
     return {
         "kind": "retry_probe",
         "platform": platform,
-        "platform_label": PLATFORM_LOGIN_CONFIG.get(platform or "", {}).get("platform_label", "渠道恢复"),
-        "login_url": PLATFORM_LOGIN_CONFIG.get(platform or "", {}).get("login_url"),
-        "session_name": PLATFORM_LOGIN_CONFIG.get(platform or "", {}).get("session_name"),
+        "platform_label": platform_label,
+        "login_url": None,
+        "session_name": None,
         "supports_window": False,
         "supports_cookies": False,
         "supports_token": False,
         "supports_imap": False,
-        "cookie_hint": "点击下方「立即复检」尝试重新探测；若已手动处理可点「我修好了」。",
+        "cookie_hint": "本次异常属于模型超时或任务执行故障，并非网站登录失效（在外部浏览器登录官网不会解除此告警）。请确认后台 Worker 在线后点击「立即复检」，或确认无碍后点「我修好了」。",
         "command_hint": None,
     }
 

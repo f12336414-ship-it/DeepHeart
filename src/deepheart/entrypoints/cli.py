@@ -9,6 +9,7 @@ import signal
 import socket
 import sqlite3
 import sys
+import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -248,7 +249,14 @@ def _run_worker(
 
     def _run_loop(instance: CodingWorker) -> int:
         while not shutdown.is_set():
-            task = instance.run_once(shutdown=shutdown)
+            try:
+                task = instance.run_once(shutdown=shutdown)
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
+                if once:
+                    return 1
+                shutdown.wait(1.0)
+                continue
             if task is not None:
                 with print_lock:
                     _print(asdict(task))
