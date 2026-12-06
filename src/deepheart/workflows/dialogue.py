@@ -53,10 +53,9 @@ DIRECT_ANSWER_ROUTING = (
     "or when active_autonomous_bots already includes the target Bot); use muse.manage_heartbeats for listing/pausing/resuming schedules (approval-gated); use muse.web_search for "
     "open-ended web/GitHub research; use muse.sandbox_code to write and test code in a personal sandbox; "
     "use muse.manage_service to check status/logs/stop or request approval for install_deps/start; "
-    "use muse.run_custom_tool when custom_tools already lists a matching tool built by this Bot; "
-    "use muse.solve when an open-ended website/read/automation goal (like browsing X, Bilibili, Reddit, "
-    "or building & running a new capability) lacks a built-in connector so the Bot can iterate, open a "
-    "browser or write scripts, request login/install approval if needed, and save a reusable tool; "
+    "use muse.run_custom_tool ONLY when custom_tools lists a matching tool for a single-step invocation; "
+    "use muse.solve whenever the user requests a multi-step workflow (e.g., publish/draft then list verification and comment, or handling fallback on platform limits) or an open-ended website/read/automation goal (like browsing X, Bilibili, Reddit, "
+    "or building & running a new capability) lacks a built-in connector so the Bot can iterate, chain run_script/web/browser actions, request login/install approval if needed, and save a reusable tool; "
     "and use muse.plan for creating a new custom Bot plus heartbeat/code end-to-end."
 )
 

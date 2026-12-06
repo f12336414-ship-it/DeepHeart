@@ -123,7 +123,11 @@ function loadContent(args) {
   if (args.contentFile) {
     return fs.readFileSync(args.contentFile, 'utf8');
   }
-  return String(args.content || '');
+  const raw = String(args.content || '');
+  if (!raw.includes('\n') && raw.includes('\\n')) {
+    return raw.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\\t/g, '\t');
+  }
+  return raw;
 }
 
 function validateDryRun(args) {
@@ -503,10 +507,13 @@ async function runPublishOrDraft(ctx, page, args, paths) {
   let publishedLink = '';
   while (Date.now() < pubDeadline) {
     if (saveResponsePayload && saveResponsePayload.code && saveResponsePayload.code !== 200) {
+      const msg = String(saveResponsePayload.msg || '');
+      const dailyLimitReached = saveResponsePayload.code === 400300011 || /限制|上限|quota/i.test(msg);
       return {
         ok: false,
         mode: 'publish',
-        error: saveResponsePayload.msg || `CSDN 发布返回错误码 ${saveResponsePayload.code}`,
+        ...(dailyLimitReached ? { daily_limit_reached: true } : {}),
+        error: msg || `CSDN 发布返回错误码 ${saveResponsePayload.code}`,
         api_response: saveResponsePayload,
       };
     }
@@ -739,6 +746,7 @@ module.exports = {
   extractArticleId,
   detectCaptchaResponse,
   checkMarkdownFormatting,
+  loadContent,
   contentHash,
   validateDryRun,
 };

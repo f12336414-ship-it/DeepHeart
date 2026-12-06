@@ -137,3 +137,14 @@ test('checkMarkdownFormatting detects collapsed newlines or unrendered Markdown 
   });
   assert.equal(missingTable.ok, false);
 });
+
+test('loadContent unescapes literal backslash-n for inline CLI payloads', () => {
+  assert.equal(
+    poster.loadContent({ content: '## 标题\\n\\n- 列表 1\\n\\t缩进', contentFile: '' }),
+    '## 标题\n\n- 列表 1\n\t缩进'
+  );
+  assert.equal(
+    poster.loadContent({ content: '## 标题\n\n保留原有换行', contentFile: '' }),
+    '## 标题\n\n保留原有换行'
+  );
+});
