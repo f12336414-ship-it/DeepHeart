@@ -754,5 +754,76 @@ def test_maybe_ingest_profile_kpi_supports_csdn_channel_and_clears_refresh_flag(
     assert after["latest_kpi"]["channel"] == "csdn"
 
 
+def test_muse_store_backlog_crud_and_purge(tmp_path):
+    from deepheart.scheduling.muse_store import MuseStore
+
+    _seed_bots(tmp_path, ("auto-csdn",))
+    store = MuseStore(tmp_path)
+
+    ch2 = store.upsert_backlog_item(
+        "auto-csdn",
+        series_key="deepheart-langchain",
+        title="第 2 章：持久化浏览器会话与工具闭环",
+        status="draft",
+        priority=1,
+        external_ref="171934175",
+    )
+    ch3 = store.upsert_backlog_item(
+        "auto-csdn",
+        series_key="deepheart-langchain",
+        title="第 3 章：工具调度与结构化输出调优",
+        status="pending",
+        priority=2,
+        external_ref="171933872",
+    )
+    # Upsert same active title should update instead of duplicating
+    ch2_dup = store.upsert_backlog_item(
+        "auto-csdn",
+        title="第 2 章：持久化浏览器会话与工具闭环",
+        details="使用 --mode publish_draft --article-id 171934175",
+        status="draft",
+        priority=1,
+    )
+    assert ch2_dup["item_id"] == ch2["item_id"]
+
+    active = store.list_backlog_items("auto-csdn")
+    assert [i["item_id"] for i in active] == [ch2["item_id"], ch3["item_id"]]
+
+    done = store.update_backlog_item(
+        "auto-csdn",
+        ch2["item_id"],
+        status="done",
+        external_ref="https://blog.csdn.net/m0_59392335/article/details/171934175",
+        result_note="已公开发布",
+    )
+    assert done["status"] == "done"
+    assert [i["item_id"] for i in store.list_backlog_items("auto-csdn")] == [ch3["item_id"]]
+
+    purged = store.purge_bot("auto-csdn")
+    assert purged["backlog_items"] == 2
+    assert store.list_backlog_items("auto-csdn", include_done=True) == []
+
+
+def test_maybe_capture_owner_directive_persists_series_and_skips_simple_query(tmp_path):
+    from deepheart.scheduling.muse_store import MuseStore
+    from deepheart.workflows.muse import _maybe_capture_owner_directive
+
+    _seed_bots(tmp_path, ("auto-csdn",))
+    store = MuseStore(tmp_path)
+
+    assert _maybe_capture_owner_directive(store, "auto-csdn", "查一下最近文章列表") is None
+    assert store.list_backlog_items("auto-csdn") == []
+
+    saved = _maybe_capture_owner_directive(
+        store,
+        "auto-csdn",
+        "写 DeepHeart 的 LangChain 从0到1系列教程，分成几章陆续发到 CSDN",
+    )
+    assert saved is not None
+    assert saved["source"] == "owner_chat"
+    assert "LangChain" in saved["title"]
+    assert len(store.list_backlog_items("auto-csdn")) == 1
+
+
 
 

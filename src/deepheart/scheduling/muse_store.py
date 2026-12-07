@@ -191,6 +191,21 @@ CREATE TABLE IF NOT EXISTS bot_experiments (
     ended_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_bot_experiments_bot_status ON bot_experiments (bot_id, status, started_at DESC);
+CREATE TABLE IF NOT EXISTS bot_backlog_items (
+    item_id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    series_key TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('pending', 'in_progress', 'draft', 'done', 'cancelled')) DEFAULT 'pending',
+    priority INTEGER NOT NULL DEFAULT 10,
+    source TEXT NOT NULL DEFAULT 'owner',
+    external_ref TEXT NOT NULL DEFAULT '',
+    result_note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bot_backlog_bot_status ON bot_backlog_items (bot_id, status, priority ASC, created_at ASC);
 """
 
 
@@ -1548,6 +1563,181 @@ class MuseStore:
             ).fetchall()
             return [_row_dict(r) for r in rows]
 
+    def upsert_backlog_item(
+        self,
+        bot_id: str,
+        *,
+        title: str,
+        item_id: str | None = None,
+        series_key: str = "",
+        details: str = "",
+        status: str = "pending",
+        priority: int = 10,
+        source: str = "owner",
+        external_ref: str = "",
+        result_note: str = "",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        clean_bot = (bot_id or "").strip()
+        clean_title = (title or "").strip()[:200]
+        clean_status = (status or "pending").strip()
+        if not clean_bot:
+            raise ValueError("bot_id is required")
+        if not clean_title:
+            raise ValueError("title is required")
+        if clean_status not in {"pending", "in_progress", "draft", "done", "cancelled"}:
+            raise ValueError("invalid backlog status")
+        clean_series = (series_key or "").strip()[:64]
+        clean_details = (details or "").strip()[:1200]
+        clean_source = (source or "owner").strip()[:32] or "owner"
+        clean_ref = (external_ref or "").strip()[:512]
+        clean_note = (result_note or "").strip()[:400]
+        clamped_priority = max(1, min(100, int(priority)))
+        ts = time.time() if now is None else float(now)
+
+        with self._db.write() as conn:
+            existing = None
+            clean_id = (item_id or "").strip()
+            if clean_id:
+                existing = conn.execute(
+                    "SELECT * FROM bot_backlog_items WHERE bot_id = ? AND item_id = ?",
+                    (clean_bot, clean_id),
+                ).fetchone()
+            else:
+                existing = conn.execute(
+                    "SELECT * FROM bot_backlog_items WHERE bot_id = ? AND title = ? AND status IN ('pending', 'in_progress', 'draft') ORDER BY created_at DESC LIMIT 1",
+                    (clean_bot, clean_title),
+                ).fetchone()
+
+            if existing is not None:
+                row = conn.execute(
+                    """
+                    UPDATE bot_backlog_items
+                    SET series_key = CASE WHEN ? != '' THEN ? ELSE series_key END,
+                        title = ?,
+                        details = CASE WHEN ? != '' THEN ? ELSE details END,
+                        status = ?,
+                        priority = ?,
+                        external_ref = CASE WHEN ? != '' THEN ? ELSE external_ref END,
+                        result_note = CASE WHEN ? != '' THEN ? ELSE result_note END,
+                        updated_at = ?
+                    WHERE bot_id = ? AND item_id = ?
+                    RETURNING *
+                    """,
+                    (
+                        clean_series, clean_series,
+                        clean_title,
+                        clean_details, clean_details,
+                        clean_status,
+                        clamped_priority,
+                        clean_ref, clean_ref,
+                        clean_note, clean_note,
+                        ts,
+                        clean_bot,
+                        existing["item_id"],
+                    ),
+                ).fetchone()
+                return _row_dict(row)
+
+            new_id = clean_id or identity("bl", clean_bot, clean_title, f"{ts:.6f}")[:20]
+            row = conn.execute(
+                """
+                INSERT INTO bot_backlog_items (
+                    item_id, bot_id, series_key, title, details, status, priority,
+                    source, external_ref, result_note, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING *
+                """,
+                (
+                    new_id,
+                    clean_bot,
+                    clean_series,
+                    clean_title,
+                    clean_details,
+                    clean_status,
+                    clamped_priority,
+                    clean_source,
+                    clean_ref,
+                    clean_note,
+                    ts,
+                    ts,
+                ),
+            ).fetchone()
+            return _row_dict(row)
+
+    def list_backlog_items(
+        self,
+        bot_id: str,
+        *,
+        include_done: bool = False,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        clean_bot = (bot_id or "").strip()
+        with self._db.connect() as conn:
+            if include_done:
+                rows = conn.execute(
+                    "SELECT * FROM bot_backlog_items WHERE bot_id = ? ORDER BY priority ASC, created_at ASC LIMIT ?",
+                    (clean_bot, max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM bot_backlog_items WHERE bot_id = ? AND status IN ('pending', 'in_progress', 'draft') ORDER BY priority ASC, created_at ASC LIMIT ?",
+                    (clean_bot, max(1, int(limit))),
+                ).fetchall()
+            return [_row_dict(r) for r in rows]
+
+    def update_backlog_item(
+        self,
+        bot_id: str,
+        item_id: str,
+        *,
+        status: str | None = None,
+        details: str | None = None,
+        external_ref: str | None = None,
+        result_note: str | None = None,
+        priority: int | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        clean_bot = (bot_id or "").strip()
+        clean_id = (item_id or "").strip()
+        if not clean_bot or not clean_id:
+            return None
+        if status is not None and status not in {"pending", "in_progress", "draft", "done", "cancelled"}:
+            raise ValueError("invalid backlog status")
+        ts = time.time() if now is None else float(now)
+        with self._db.write() as conn:
+            cur = conn.execute(
+                "SELECT * FROM bot_backlog_items WHERE bot_id = ? AND item_id = ?",
+                (clean_bot, clean_id),
+            ).fetchone()
+            if cur is None:
+                return None
+            row = conn.execute(
+                """
+                UPDATE bot_backlog_items
+                SET status = ?,
+                    details = ?,
+                    external_ref = ?,
+                    result_note = ?,
+                    priority = ?,
+                    updated_at = ?
+                WHERE bot_id = ? AND item_id = ?
+                RETURNING *
+                """,
+                (
+                    status if status is not None else cur["status"],
+                    (details or "").strip()[:1200] if details is not None else cur["details"],
+                    (external_ref or "").strip()[:512] if external_ref is not None else cur["external_ref"],
+                    (result_note or "").strip()[:400] if result_note is not None else cur["result_note"],
+                    max(1, min(100, int(priority))) if priority is not None else cur["priority"],
+                    ts,
+                    clean_bot,
+                    clean_id,
+                ),
+            ).fetchone()
+            return _row_dict(row) if row is not None else None
+
     def growth_diagnosis(self, bot_id: str, *, now: float | None = None) -> dict[str, Any]:
         ts = time.time() if now is None else float(now)
         clean_bot = (bot_id or "").strip()
@@ -1688,6 +1878,7 @@ class MuseStore:
             activities = conn.execute("DELETE FROM bot_activity_log WHERE bot_id = ?", (clean_id,)).rowcount
             kpis = conn.execute("DELETE FROM bot_kpi_snapshots WHERE bot_id = ?", (clean_id,)).rowcount
             experiments = conn.execute("DELETE FROM bot_experiments WHERE bot_id = ?", (clean_id,)).rowcount
+            backlog_items = conn.execute("DELETE FROM bot_backlog_items WHERE bot_id = ?", (clean_id,)).rowcount
             delegations = conn.execute(
                 "DELETE FROM bot_delegations WHERE from_bot_id = ? OR to_bot_id = ?",
                 (clean_id, clean_id),
@@ -1701,5 +1892,6 @@ class MuseStore:
             "activities": int(activities or 0),
             "kpis": int(kpis or 0),
             "experiments": int(experiments or 0),
+            "backlog_items": int(backlog_items or 0),
             "delegations": int(delegations or 0),
         }

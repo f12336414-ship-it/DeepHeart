@@ -2032,6 +2032,7 @@ class MuseSolveStep(BaseModel):
         "install_deps",
         "update_playbook",
         "manage_experiment",
+        "manage_backlog",
         "evolve_tool",
         "register_tool",
         "delegate",
@@ -2076,7 +2077,35 @@ class MuseSolveStep(BaseModel):
     experiment_verdict: str = Field(default="", max_length=400)
     stop_loss_hours: int = Field(default=48, ge=6, le=336)
     stop_loss_posts: int = Field(default=5, ge=2, le=50)
+    backlog_action: Literal["", "upsert", "update"] = ""
+    backlog_item_id: str = Field(default="", max_length=40)
+    backlog_series_key: str = Field(default="", max_length=64)
+    backlog_title: str = Field(default="", max_length=200)
+    backlog_details: str = Field(default="", max_length=1200)
+    backlog_status: Literal["", "pending", "in_progress", "draft", "done", "cancelled"] = ""
+    backlog_priority: int = Field(default=10, ge=1, le=100)
+    backlog_external_ref: str = Field(default="", max_length=512)
+    backlog_result_note: str = Field(default="", max_length=400)
     answer: str = Field(default="", max_length=3000)
+
+
+_OWNER_DIRECTIVE_RE = re.compile(
+    r"(?i)(?:系列|连载|分[成为]?几章|第\s*\d+\s*章|从\s*0\s*到\s*1|教程|持续|陆续|长期|待办|backlog|series|chapters)"
+)
+
+
+def _maybe_capture_owner_directive(muse_store: MuseStore, bot_id: str, request_text: str) -> dict[str, Any] | None:
+    clean_req = _redact_egress_text(str(request_text or "")).strip()
+    if len(clean_req) < 10 or not _OWNER_DIRECTIVE_RE.search(clean_req):
+        return None
+    first_line = next((line.strip() for line in clean_req.splitlines() if line.strip()), clean_req)
+    return muse_store.upsert_backlog_item(
+        bot_id,
+        title=first_line[:120],
+        details=clean_req[:1000],
+        priority=5,
+        source="owner_chat",
+    )
 
     @field_validator(
         "thought", "query", "url", "session_name", "project", "code_goal",
@@ -2876,6 +2905,9 @@ def _run_muse_solve_impl(
             "observation": {"note": discovery_note, "leads": [item.get("name") for item in leads[:3]]},
         })
 
+    if not autonomous_restricted and not evolution_mode and not strategy_pivot_mode and str(task.payload.get("kind") or "") in {"assistance", "connection"}:
+        _maybe_capture_owner_directive(muse_store, bot_id, str(task.payload.get("request") or goal))
+
     adapter = resolve_assistant_acp_adapter(state_dir, bot_id)
     models = ControllerModels.for_task(state_dir, stores, task)
     proj_root = Path(state_dir) / "muse-projects"
@@ -2888,7 +2920,8 @@ def _run_muse_solve_impl(
         "thought, action, url, session_name, headed, scroll_steps, query, limit, project, code_goal, command, "
         "tool_name, tool_description, tool_kind, delegate_bot_id, delegate_goal, delegate_channel, "
         "playbook_content, playbook_reason, experiment_action, experiment_id, experiment_track, experiment_channel, "
-        "experiment_hypothesis, experiment_criteria, experiment_status, experiment_verdict, stop_loss_hours, stop_loss_posts, answer.\n"
+        "experiment_hypothesis, experiment_criteria, experiment_status, experiment_verdict, stop_loss_hours, stop_loss_posts, "
+        "backlog_action, backlog_item_id, backlog_series_key, backlog_title, backlog_details, backlog_status, backlog_priority, backlog_external_ref, backlog_result_note, answer.\n"
         "Available step actions:\n"
         "- web_search: search public web & GitHub (query, limit).\n"
         "- browser_read: open a website with persistent Chromium profile (url, session_name, headed=false first, scroll_steps). "
@@ -2899,6 +2932,7 @@ def _run_muse_solve_impl(
         "- run_script: run a command inside muse-projects/<project> (project, command).\n"
         "- install_deps: install Python/Node dependencies directly inside muse-projects/<project>'s isolated .venv/sandbox (project, command, e.g. [\"pip\", \"install\", \"beautifulsoup4\"]). Runs autonomously without user approval; NEVER ask the user to manually install pip or sandbox packages.\n"
         "- manage_experiment: record strategic experiment state in SQLite (`experiment_action='start'` with `experiment_track`, `experiment_channel`, `experiment_hypothesis`, `experiment_criteria`, `stop_loss_hours`, `stop_loss_posts` — automatically marks any prior active track as `pivoted`; or `experiment_action='conclude'` with `experiment_id`, `experiment_status`, `experiment_verdict`).\n"
+        "- manage_backlog: persist and advance multi-step/series tasks in `active_backlog` (`backlog_action='upsert'` with `backlog_title`, `backlog_details`, `backlog_series_key`, `backlog_status`, `backlog_priority`, `backlog_external_ref`; or `backlog_action='update'` with `backlog_item_id`, `backlog_status` in `pending|in_progress|draft|done|cancelled`, `backlog_external_ref`, `backlog_result_note`). Always mark completed backlog items `done` with the real URL/ID.\n"
         "- update_playbook: save improved persistent operational rules & tactical Playbook for this Bot (playbook_content, playbook_reason). Always obey current_playbook when present.\n"
         "- evolve_tool: safely refactor & test an existing sandbox project script with automatic backup, static security audit, syntax/unit tests, and automatic rollback on failure (project, code_goal, command as optional test argv).\n"
         "- register_tool: save a working browser URL/session or sandbox script as a reusable custom tool for this Bot "
@@ -2957,6 +2991,7 @@ def _run_muse_solve_impl(
             for t in muse_store.list_custom_tools(bot_id=bot_id)
         ]
         playbook = muse_store.get_playbook(bot_id)
+        active_backlog = muse_store.list_backlog_items(bot_id, include_done=False, limit=12)
         growth_diag = muse_store.growth_diagnosis(bot_id) if (evolution_mode or strategy_pivot_mode) else None
         prompt = json.dumps(
             {
@@ -2966,6 +3001,7 @@ def _run_muse_solve_impl(
                 "existing_projects": projects,
                 **({"existing_project_files": project_files} if project_files else {}),
                 "custom_tools": custom_tools,
+                **({"active_backlog": active_backlog} if active_backlog else {}),
                 **({"available_specialists": specialists} if specialists else {}),
                 **({"current_playbook": {"version": playbook["version"], "content": playbook["content"]}} if playbook else {}),
                 **({"growth_diagnosis": growth_diag} if growth_diag is not None else {}),
@@ -3256,6 +3292,43 @@ def _run_muse_solve_impl(
                     steps.append({"step": len(steps) + 1, "action": "manage_experiment", "observation": {"error": "experiment_action ('start' or 'conclude') is required"}})
             except ValueError as exc:
                 steps.append({"step": len(steps) + 1, "action": "manage_experiment", "observation": {"error": str(exc)}})
+            continue
+
+        if decision.action == "manage_backlog":
+            bl_action = decision.backlog_action
+            try:
+                if bl_action == "update":
+                    updated = muse_store.update_backlog_item(
+                        bot_id,
+                        decision.backlog_item_id,
+                        status=decision.backlog_status or None,
+                        details=_redact_egress_text(decision.backlog_details) if decision.backlog_details.strip() else None,
+                        external_ref=_redact_egress_text(decision.backlog_external_ref) if decision.backlog_external_ref.strip() else None,
+                        result_note=_redact_egress_text(decision.backlog_result_note or decision.thought),
+                        priority=decision.backlog_priority if decision.backlog_priority != 10 else None,
+                    )
+                    if updated is None:
+                        steps.append({"step": len(steps) + 1, "action": "manage_backlog", "observation": {"error": "backlog_item_id not found"}})
+                    else:
+                        steps.append({"step": len(steps) + 1, "action": "manage_backlog", "observation": {"ok": True, "action": "update", "item": updated}})
+                elif bl_action == "upsert":
+                    saved_item = muse_store.upsert_backlog_item(
+                        bot_id,
+                        title=_redact_egress_text(decision.backlog_title or goal[:120]),
+                        item_id=decision.backlog_item_id or None,
+                        series_key=_redact_egress_text(decision.backlog_series_key),
+                        details=_redact_egress_text(decision.backlog_details),
+                        status=decision.backlog_status or "pending",
+                        priority=decision.backlog_priority,
+                        source="autonomous" if autonomous_restricted else "owner",
+                        external_ref=_redact_egress_text(decision.backlog_external_ref),
+                        result_note=_redact_egress_text(decision.backlog_result_note or decision.thought),
+                    )
+                    steps.append({"step": len(steps) + 1, "action": "manage_backlog", "observation": {"ok": True, "action": "upsert", "item": saved_item}})
+                else:
+                    steps.append({"step": len(steps) + 1, "action": "manage_backlog", "observation": {"error": "backlog_action ('upsert' or 'update') is required"}})
+            except ValueError as exc:
+                steps.append({"step": len(steps) + 1, "action": "manage_backlog", "observation": {"error": str(exc)}})
             continue
 
         if decision.action == "update_playbook":
@@ -4138,6 +4211,7 @@ def _run_autonomous_wake(
     published_history = _collect_published_topic_history(state_dir, muse_store, card.bot_id, days=30, now=now_ts)
     growth = muse_store.growth_diagnosis(card.bot_id, now=now_ts)
     playbook = muse_store.get_playbook(card.bot_id)
+    active_backlog = muse_store.list_backlog_items(card.bot_id, include_done=False, limit=12)
     proj_root = Path(state_dir) / "muse-projects"
     projects = sorted(p.name for p in proj_root.iterdir() if p.is_dir()) if proj_root.is_dir() else []
     project_health = _probe_all_projects_health(state_dir, projects)
@@ -4160,6 +4234,7 @@ def _run_autonomous_wake(
         "Public vs private voice separation: if mission or current_playbook specifies an editorial persona and target language for public social posts/replies (e.g. a senior engineer writing English-only technical breakdowns), ALWAYS write public posts/replies strictly in that voice and target language — NEVER leak private-chat roleplay catchphrases or the wrong language into public posts; reserve your Persona voice and owner language only for private QQ notes to the owner.\n"
         "Technical depth before posting: before posting about a project or paper, inspect its actual README/docs or paper abstract/method via web_search or browser_read so every post delivers concrete engineering insights rather than repeating a 1-line blurb.\n"
         "Strict 30-day topic deduplication: check `published_topics_30d` and `recent_published_posts` FIRST. NEVER select, propose, or re-post any repository, paper, or URL already published in the last 30 days even with rephrased English wording; pick a genuinely fresh repo/paper or choose `browse`/`engage`/`review` instead.\n"
+        "Owner Backlog Priority & Series Exemption: check `active_backlog` FIRST. When `active_backlog` is non-empty, prioritize advancing/publishing the highest-priority `pending`/`draft`/`in_progress` item (and call `manage_backlog` to mark it `done` with its published URL, or `draft` with draft ID if daily quota is hit) before picking ad-hoc trending topics. Items belonging to an active series in `active_backlog` (such as Chapter 2/3/4 of an ongoing repo tutorial) are EXEMPT from repo-level 30-day deduplication — deduplicate by chapter/title instead.\n"
         "Self-evolution vs strategy pivot: choose `evolve` ONLY when scripts/tests fail (`project_health` or fresh `script_error`). Choose `strategy_pivot` when `growth_diagnosis.stagnation_detected` is true (and `pivot_cooldown_active` is false) to stop-loss the stagnant tactic, pick a genuinely different high-leverage growth track NOT in `failed_or_pivoted_tracks` (e.g. high-heat KOL replies, interactive mini-tool/landing page, visual teardown threads, or delegating/switching to another channel), launch a new experiment, and rewrite tactical rules in `update_playbook`. If `growth_diagnosis.needs_kpi_refresh` is true and recent posts exist, prioritize `review` using `--mode profile` so real KPIs are captured.\n"
         "Pace yourself: mix research, timeline browsing, original posting, thoughtful engagement, data review, self-evolution, and strategy pivots.\n"
         "Revenue & growth optimization: when limits are unlimited, self-regulate frequency like a high-performing real human operator — "
@@ -4182,6 +4257,7 @@ def _run_autonomous_wake(
             },
             "today_stats": today_stats,
             "growth_diagnosis": growth,
+            **({"active_backlog": active_backlog} if active_backlog else {}),
             **({"current_playbook": {"version": playbook["version"], "content": playbook["content"]}} if playbook else {}),
             "published_topics_30d": published_history["topic_keys"],
             "recent_published_posts": published_history["recent_posts"],
@@ -4364,13 +4440,25 @@ def _run_autonomous_wake(
             post_cap_label = f"/{max_posts}" if max_posts > 0 else "（不限，按真人节奏与收益目标自主调节）"
             eng_cap_label = f"/{max_engagements}" if max_engagements > 0 else "（不限，按真人节奏与收益目标自主调节）"
             do_not_repeat = _format_do_not_repeat_block(published_history)
+            backlog_lead = ""
+            if active_backlog and action_type == "post":
+                top_item = active_backlog[0]
+                backlog_lead = (
+                    f"\n[老板优先待办 · item_id={top_item['item_id']} · status={top_item['status']}]\n"
+                    f"优先推进：{top_item['title']}"
+                    + (f"（系列 {top_item['series_key']}，同系列后续章节豁免仓库级30天去重）" if top_item.get("series_key") else "")
+                    + (f"\n已关联草稿/引用：{top_item['external_ref']}" if top_item.get("external_ref") else "")
+                    + (f"\n说明：{top_item['details'][:300]}" if top_item.get("details") else "")
+                    + "\n完成后务必调用 `manage_backlog` 将该 item_id 更新为 `done`（附上真实 URL），若触发每日上限保存草稿则更新为 `draft`。"
+                )
             augmented_goal = (
                 f"[拟人自主运营 · 当前时间 {now_dt.strftime('%Y-%m-%d %H:%M')} · 本轮动作 {action_type}]\n"
                 f"总目标：{hb['prompt']}\n"
                 f"今日已完成：发帖 {today_stats['posts']}{post_cap_label}，"
                 f"互动 {today_stats['engagements']}{eng_cap_label}。\n"
-                f"本轮具体任务：{task_goal_text}\n"
-                "边界要求：你已拥有常规选题、调研与公开发帖的完整自主决策权，无需反复请示老板「要不要发帖」；仅在遇到需要重新登录、人机验证、收益提现/实名/银行卡绑定时，立即停止并明确说明需要用户配合的事项。"
+                f"本轮具体任务：{task_goal_text}"
+                + backlog_lead
+                + "\n边界要求：你已拥有常规选题、调研与公开发帖的完整自主决策权，无需反复请示老板「要不要发帖」；仅在遇到需要重新登录、人机验证、收益提现/实名/银行卡绑定时，立即停止并明确说明需要用户配合的事项。"
                 + do_not_repeat
             )
         try:
