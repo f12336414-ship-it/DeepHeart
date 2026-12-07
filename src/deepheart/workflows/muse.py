@@ -3233,9 +3233,39 @@ def _run_muse_solve_impl(
         or _resolve_no_progress_seconds(args.no_progress_seconds)
     )
     seen_progress_sigs: set[str] = set()
-    last_progress_at = time.monotonic()
+    solve_started_at = time.monotonic()
+    last_progress_at = solve_started_at
     consecutive_no_progress = 0
     progress_checked_steps = len(steps)
+    last_step_thought = ""
+
+    def _emit_progress(last_action: str = "", last_thought: str = "", last_obs: Any = None) -> None:
+        obs_summary = ""
+        if isinstance(last_obs, dict):
+            obs_summary = str(
+                last_obs.get("error")
+                or last_obs.get("final_url")
+                or last_obs.get("file")
+                or last_obs.get("title")
+                or (f"returncode={last_obs['returncode']}" if "returncode" in last_obs else "")
+                or json.dumps(last_obs, ensure_ascii=False, default=str)[:180]
+            )[:200]
+        elif last_obs is not None:
+            obs_summary = str(last_obs)[:200]
+        payload = {
+            "steps_completed": len([s for s in steps if s.get("step", 0) > 0]),
+            "last_action": str(last_action or ""),
+            "last_thought": str(last_thought or "")[:200],
+            "last_observation": obs_summary,
+            "elapsed_seconds": int(max(0.0, time.monotonic() - solve_started_at)),
+            "seconds_without_progress": int(max(0.0, time.monotonic() - last_progress_at)),
+        }
+        try:
+            queue.report_progress(lease, payload)
+        except Exception:
+            pass
+
+    _emit_progress(last_action="started", last_thought=goal[:200])
     safety_max_steps = _MUSE_SOLVE_SAFETY_MAX_STEPS
     for _ in range(safety_max_steps):
         while len(steps) > progress_checked_steps:
@@ -3255,6 +3285,11 @@ def _run_muse_solve_impl(
                         cancel.touch_progress()
                 else:
                     consecutive_no_progress += 1
+                _emit_progress(
+                    last_action=str(step_entry.get("action") or ""),
+                    last_thought=last_step_thought,
+                    last_obs=step_entry.get("observation"),
+                )
         if cancel.is_set():
             if getattr(cancel, "timed_out", False):
                 raise AcpError("muse.solve deadline exceeded")
@@ -3321,6 +3356,7 @@ def _run_muse_solve_impl(
                     + f" Validation issue: {str(exc)[:240]}"
                 )
         assert decision is not None
+        last_step_thought = str(decision.thought or "")[:200]
 
         if decision.action == "finish":
             summary = _redact_egress_text(decision.answer.strip() or "已完成当前目标的处理。")

@@ -246,3 +246,100 @@ def test_select_tool_retries_and_falls_back_to_muse_solve_on_validation_error(tm
     assert out["tool"] == "muse.solve"
     assert "DeepHeart" in out["arguments"]["goal"]
 
+
+def test_task_queue_live_progress_and_per_bot_serialization(tmp_path):
+    from deepheart.entrypoints.channels import LocalChannels
+
+    state = tmp_path / "state"
+    ch = LocalChannels(state)
+    # 1) Live progress reporting & retrieval without mutating task.result
+    t1 = ch.submit_readonly("run workflow", bot_id="analyst", task_id="solve-1", resource_key="bot-solve:analyst")
+    lease1 = ch.queue.claim("w-1", pool="light", lease_seconds=30)
+    assert lease1 is not None and lease1.task.task_id == "solve-1"
+    ch.queue.report_progress(lease1, {"steps_completed": 1, "last_action": "web_search"})
+    ch.queue.report_progress(lease1, {"steps_completed": 3, "last_action": "browser_read", "elapsed_seconds": 42})
+    prog = ch.queue.latest_progress(["solve-1", "missing-id"])
+    assert prog == {"solve-1": {"steps_completed": 3, "last_action": "browser_read", "elapsed_seconds": 42}}
+    assert ch.queue.get("solve-1").result is None
+
+    # 2) Second muse.solve for the same bot waits queued while first holds bot-solve:<bot>,
+    #    whereas an instant conversation task (resource_key=None) claims immediately!
+    t2 = ch.submit_readonly("nudge solve", bot_id="analyst", task_id="solve-2", resource_key="bot-solve:analyst")
+    assert t2.status == "queued"
+    assert ch.queue.claim("w-2", pool="light", lease_seconds=30) is None
+    conv = ch.submit_readonly("progress question", bot_id="analyst", task_id="conv-1", resource_key=None)
+    assert conv.status == "queued"
+    lease_conv = ch.queue.claim("w-2", pool="light", lease_seconds=30)
+    assert lease_conv is not None and lease_conv.task.task_id == "conv-1"
+
+
+def test_choose_exposes_active_running_tasks_and_omits_conversation(tmp_path, monkeypatch):
+    state, channels, msg = _setup_chat(tmp_path)
+    # Submit & claim one running muse.solve task and one running conversation task
+    channels.queue.submit(
+        {
+            "kind": "connection",
+            "bot_id": "auto-csdn",
+            "request": "打开学习课程并推进",
+            "tool_call": {"tool": "muse.solve", "arguments": {"goal": "完成学习模块"}},
+        },
+        task_id="live-solve-1",
+        pool="light",
+        resource_key="bot-solve:auto-csdn",
+    )
+    lease = channels.queue.claim("w-live", pool="light", lease_seconds=30)
+    assert lease is not None
+    channels.queue.report_progress(
+        lease,
+        {
+            "steps_completed": 4,
+            "last_action": "browser_read",
+            "last_thought": "Opening Study -> My courses page",
+            "last_observation": "https://learningzone.example/course",
+            "elapsed_seconds": 75,
+            "seconds_without_progress": 5,
+        },
+    )
+    channels.queue.submit(
+        {
+            "kind": "assistance",
+            "bot_id": "auto-csdn",
+            "request": "hi",
+            "tool_call": {"tool": "conversation", "arguments": {}},
+        },
+        task_id="live-conv-1",
+        pool="light",
+    )
+    conv_lease = channels.queue.claim("w-conv", pool="light", lease_seconds=30)
+    assert conv_lease is not None
+
+    seen_prompts: list[tuple[str, dict]] = []
+
+    def adapter(_root, _who):
+        def select_tool(system, prompt, **_kwargs):
+            seen_prompts.append((system, json.loads(prompt)))
+            return {
+                "bot": "@auto-csdn",
+                "action": "dispatch",
+                "tool": "conversation",
+                "arguments": {},
+                "reply": "我已经推到第4步啦！",
+            }
+
+        return SimpleNamespace(select_tool=select_tool)
+
+    monkeypatch.setattr(message_routing, "resolve_assistant_acp_adapter", adapter)
+    follow_msg = {**msg, "text": "@auto-csdn 搞这么久你怎么还没点击去看呢"}
+    route = message_routing.choose(state, channels, follow_msg, [], Event())
+    assert route["call"]["tool"] == "conversation"
+    assert len(seen_prompts) == 1
+    sys_txt, payload = seen_prompts[0]
+    assert "ACTIVE RUNNING TASKS POLICY" in sys_txt
+    active = payload.get("active_running_tasks")
+    assert isinstance(active, list) and len(active) == 1
+    assert active[0]["task_id"] == "live-solve-1"
+    assert active[0]["steps_completed"] == 4
+    assert active[0]["last_action"] == "browser_read"
+    assert active[0]["last_thought"] == "Opening Study -> My courses page"
+    assert active[0]["elapsed_seconds"] == 75
+

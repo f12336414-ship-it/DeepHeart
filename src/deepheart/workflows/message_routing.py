@@ -319,6 +319,36 @@ def choose(root, channels, message, history, stopping):
     ]
     notif_bots = notification_bots(root, binding, choices)
     notif_bot_ids = set(notif_bots)
+    active_running_tasks: list[dict[str, Any]] = []
+    try:
+        live_tasks = [
+            t for t in channels.queue.active_tasks()
+            if getattr(t, "status", None) in {"running", "queued"}
+            and getattr(t, "task_id", None) != message.get("id")
+            and ((getattr(t, "payload", None) or {}).get("bot_id") in choices)
+            and (((getattr(t, "payload", None) or {}).get("tool_call") or {}).get("tool") != "conversation")
+        ]
+        latest_progress_fn = getattr(channels.queue, "latest_progress", None)
+        prog_map = latest_progress_fn([t.task_id for t in live_tasks]) if (live_tasks and callable(latest_progress_fn)) else {}
+        for t in live_tasks[-5:]:
+            prog = prog_map.get(t.task_id) or {}
+            tpayload = t.payload or {}
+            goal_txt = str(((tpayload.get("tool_call") or {}).get("arguments") or {}).get("goal") or "")
+            active_running_tasks.append({
+                "task_id": t.task_id[:12],
+                "bot": tpayload.get("bot_id"),
+                "status": t.status,
+                "request": str(tpayload.get("request") or "")[:160],
+                "goal": goal_txt[:200],
+                "steps_completed": int(prog.get("steps_completed") or 0),
+                "last_action": str(prog.get("last_action") or ""),
+                "last_thought": str(prog.get("last_thought") or "")[:200],
+                "last_observation": str(prog.get("last_observation") or "")[:200],
+                "elapsed_seconds": int(prog.get("elapsed_seconds") or 0),
+                "seconds_without_progress": int(prog.get("seconds_without_progress") or 0),
+            })
+    except Exception:
+        active_running_tasks = []
     prompt = json.dumps(
         {
             "request": request,
@@ -331,6 +361,7 @@ def choose(root, channels, message, history, stopping):
             "dialogue": dialogue_turns,
             **({"recent_proactive_messages": proactive_msgs} if proactive_msgs else {}),
             **({"active_autonomous_bots": active_autonomous_bots} if active_autonomous_bots else {}),
+            **({"active_running_tasks": active_running_tasks} if active_running_tasks else {}),
             "tools": tools,
             **({"custom_tools": custom_tools} if custom_tools else {}),
             "current_attachments": materials,
@@ -381,6 +412,14 @@ def choose(root, channels, message, history, stopping):
                    "This proposes creation for human approval. Use public role descriptions only. "
                    "An explicit information-only inquiry needs no new specialist.")
     system += " " + DIRECT_ANSWER_ROUTING
+    if active_running_tasks:
+        system += (
+            " ACTIVE RUNNING TASKS POLICY: active_running_tasks lists tasks currently executing or queued in the background right now. "
+            "(1) If the user asks about progress, ETA, or why nothing happened yet, answer truthfully using active_running_tasks "
+            "(status, steps_completed, last_action, last_thought, elapsed_seconds) with tool='conversation' and direct reply — NEVER claim you have not started when active_running_tasks shows the task is already running. "
+            "(2) If the user nudges/urges the same already-running task (e.g. '继续', '快点', '尽快干吧', '怎么还没开始'), "
+            "DO NOT dispatch a duplicate muse.solve task; instead choose tool='conversation' and reply with the live progress from active_running_tasks."
+        )
     if office:
         system += " " + CHAT_FILE_CHANNELS[message["channel"]]
         system += (" Use document.create_file when asked for a finished attachment; infer format from the deliverable. "
@@ -898,12 +937,17 @@ def dispatch(root, store, channels, key, stopping):
         submitted_text = route.get("confirmed_request") or (
             msg["text"].lstrip().split(maxsplit=1)[1] if route.get("direct") else msg["text"]
         )
+        selected_tool = (route.get("call") or {}).get("tool")
+        submit_kwargs: dict[str, Any] = {}
+        if isinstance(selected_tool, str) and selected_tool.startswith("muse.") and selected_tool != "conversation":
+            submit_kwargs["resource_key"] = f"bot-solve:{route['bot']}"
         channels.submit_readonly(
             submitted_text,
             task_id=key,
             bot_id=route["bot"],
             choose_tool=True,
             chat_context={"inbound": key, "ref": route["ref"]},
+            **submit_kwargs,
         )
     except (RelayError, TaskConflict, ValueError, KeyError):
         store.reply(key, "当前业务 Bot 无法接收该任务，请在控制台检查后重新派单。")

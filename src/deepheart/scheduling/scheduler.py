@@ -606,6 +606,44 @@ class TaskQueue:
             row = self._live_lease(conn, lease, self._clock())
             return TaskControl(bool(row["cancel_requested"]), row["steer_version"], _read_json(row["steer_payload"]))
 
+    def report_progress(self, lease: TaskLease, progress: dict[str, Any]) -> None:
+        with self._db.write() as conn:
+            self._live_lease(conn, lease, self._clock())
+            conn.execute(
+                "INSERT INTO task_events(task_id, kind, body) VALUES (?, 'progress', ?)",
+                (lease.task.task_id, _json(progress)),
+            )
+
+    def latest_progress(self, task_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        clean_ids = [str(tid) for tid in task_ids if str(tid).strip()]
+        if not clean_ids:
+            return {}
+        placeholders = ",".join("?" for _ in clean_ids)
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT e.task_id, e.body
+                FROM task_events AS e
+                JOIN (
+                    SELECT task_id, MAX(cursor) AS max_cursor
+                    FROM task_events
+                    WHERE kind = 'progress' AND task_id IN ({placeholders})
+                    GROUP BY task_id
+                ) AS latest
+                  ON e.task_id = latest.task_id AND e.cursor = latest.max_cursor
+                """,
+                clean_ids,
+            ).fetchall()
+            out: dict[str, dict[str, Any]] = {}
+            for row in rows:
+                try:
+                    parsed = _read_json(row["body"])
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    out[str(row["task_id"])] = parsed
+            return out
+
     def finish(self, lease: TaskLease, result: Any, *, steer_version: int | None = None, useful_output: bool | None = None) -> Task:
         return self._release(lease, "completed", result=_json(result), steer_version=steer_version, useful_output=useful_output)
 

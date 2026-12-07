@@ -55,6 +55,7 @@ class TaskChannel(Protocol):
         model_overrides: Mapping[str, str] | None = None,
         bot_id: str | None = None, choose_tool: bool = False, chat_context: dict | None = None,
         web_dialog: dict | None = None,
+        resource_key: str | None = None,
     ) -> Task: ...
 
     def submit_coding(self, repo: Path, request: str, test_command: Sequence[str], **options) -> Task: ...
@@ -123,6 +124,7 @@ class LocalChannels:
         model_overrides: Mapping[str, str] | None = None,
         bot_id: str | None = None, choose_tool: bool = False, chat_context: dict | None = None,
         web_dialog: dict | None = None,
+        resource_key: str | None = None,
     ) -> Task:
         if not request.strip() or max_hops < 1:
             raise RelayError("A read-only task needs a request and positive hop limit")
@@ -188,12 +190,12 @@ class LocalChannels:
                     **selection,
                 }
                 if not inputs and documents is None:
-                    return self.queue.submit(payload, task_id=task_id, pool="light", priority=priority)
+                    return self.queue.submit(payload, task_id=task_id, pool="light", priority=priority, resource_key=resource_key)
                 with store.stage_intake({thread: task_id}) as writer:
                     payload["snapshot_ids"] = capture_readonly_inputs(writer, thread, inputs)
                     if documents is not None:
                         payload["document_manifest_id"] = capture_documents(writer, thread, documents, state_dir=self.state_dir)
-                receipt = self.queue.submit(payload, task_id=task_id, pool="light", priority=priority)
+                receipt = self.queue.submit(payload, task_id=task_id, pool="light", priority=priority, resource_key=resource_key)
                 store.resolve_intake(thread, task_id, keep=True)
                 return receipt
             raise RelayError(f"Task {task_id!r} already exists as a direct relay")
