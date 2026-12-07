@@ -91,6 +91,33 @@ const WAKE_SOURCE_LABEL: Record<string, string> = {
   chat: "老板私聊",
 };
 
+const ACTION_LABEL_ZH: Record<string, string> = {
+  started: "已启动",
+  web_search: "联网搜索",
+  browser_read: "浏览网页",
+  sandbox_code: "编写脚本",
+  draft_article: "撰写长文",
+  run_script: "执行脚本",
+  install_deps: "安装依赖",
+  manage_backlog: "更新待办",
+  manage_experiment: "记录实验",
+  update_playbook: "升级规范",
+  evolve_tool: "优化工具",
+  register_tool: "注册工具",
+  delegate: "派发协作",
+  request_approval: "发起审批",
+};
+
+function formatDurationZh(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  if (s < 60) return `${s}秒`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return `${m}分${rem}秒`;
+  const h = Math.floor(m / 60);
+  return `${h}小时${m % 60}分`;
+}
+
 const PROBE_KIND_LABEL: Record<string, string> = {
   http_feed: "HTTP / RSS",
   webhook: "Webhook",
@@ -1383,6 +1410,90 @@ export function OfficeWorkspace({
                       ) : null}
                     </div>
                     <div style={{ fontSize: "0.85rem" }}>{selectedBot.speech_bubble}</div>
+                    {selectedBot.current_task?.live_progress ? (
+                      <div
+                        className="office-live-progress"
+                        data-testid="office-live-progress"
+                        style={{
+                          marginTop: 8,
+                          padding: "8px 10px",
+                          borderRadius: 8,
+                          background: "rgba(15, 23, 42, 0.55)",
+                          border: "1px solid rgba(56, 189, 248, 0.25)",
+                          fontSize: "0.78rem",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                        }}
+                      >
+                        <div className="row-inline" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                          <span style={{ fontWeight: 600, color: "#38bdf8" }}>
+                            第 {selectedBot.current_task.live_progress.steps_completed} 步 ·{" "}
+                            {ACTION_LABEL_ZH[selectedBot.current_task.live_progress.last_action] ??
+                              (selectedBot.current_task.live_progress.last_action || "处理中")}
+                          </span>
+                          <span style={{ color: "rgba(226, 232, 240, 0.8)" }}>
+                            已耗时 {formatDurationZh(selectedBot.current_task.live_progress.elapsed_seconds)} · 距上次进展{" "}
+                            <span
+                              style={{
+                                color:
+                                  selectedBot.current_task.live_progress.seconds_without_progress >= 180
+                                    ? "#fbbf24"
+                                    : "#34d399",
+                                fontWeight: 600,
+                              }}
+                            >
+                              {formatDurationZh(selectedBot.current_task.live_progress.seconds_without_progress)}
+                            </span>
+                          </span>
+                        </div>
+                        {selectedBot.current_task.live_progress.last_observation ? (
+                          <div
+                            style={{
+                              color: "rgba(203, 213, 225, 0.85)",
+                              whiteSpace: "nowrap",
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                            }}
+                            title={selectedBot.current_task.live_progress.last_observation}
+                          >
+                            最新观测：{selectedBot.current_task.live_progress.last_observation}
+                          </div>
+                        ) : null}
+                        {selectedBot.current_task.recent_steps && selectedBot.current_task.recent_steps.length > 0 ? (
+                          <div
+                            style={{
+                              maxHeight: 112,
+                              overflowY: "auto",
+                              borderTop: "1px solid rgba(148, 163, 184, 0.16)",
+                              paddingTop: 5,
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 3,
+                            }}
+                          >
+                            {selectedBot.current_task.recent_steps.slice(0, 6).map((item, idx) => (
+                              <div
+                                key={`${item.steps_completed}-${item.last_action}-${idx}`}
+                                style={{
+                                  display: "flex",
+                                  gap: 6,
+                                  color: "rgba(203, 213, 225, 0.82)",
+                                  lineHeight: 1.35,
+                                }}
+                              >
+                                <span style={{ color: "#7dd3fc", flexShrink: 0 }}>
+                                  #{item.steps_completed} · {ACTION_LABEL_ZH[item.last_action] ?? (item.last_action || "处理")}
+                                </span>
+                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  {item.last_thought || item.last_observation || "执行完成"}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </div>
 
                   {isReadonlyEmployee(selectedBot) ? (

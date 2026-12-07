@@ -172,6 +172,34 @@ def _safe_office_text(text: str | None, *, limit: int = 160) -> str:
 
 _TASK_PRIORITY = {"paused": 3, "running": 2, "queued": 1}
 
+_PROGRESS_ACTION_LABELS: dict[str, str] = {
+    "started": "已启动",
+    "web_search": "联网搜索",
+    "browser_read": "浏览网页",
+    "sandbox_code": "编写脚本",
+    "draft_article": "撰写长文",
+    "run_script": "执行脚本",
+    "install_deps": "安装依赖",
+    "manage_backlog": "更新待办",
+    "manage_experiment": "记录实验",
+    "update_playbook": "升级规范",
+    "evolve_tool": "优化工具",
+    "register_tool": "注册工具",
+    "delegate": "派发协作",
+    "request_approval": "发起审批",
+}
+
+
+def _format_elapsed_zh(seconds: int) -> str:
+    secs = max(0, int(seconds))
+    if secs < 60:
+        return f"{secs}秒"
+    mins, rem = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}分{rem}秒"
+    hrs, rem_m = divmod(mins, 60)
+    return f"{hrs}小时{rem_m}分"
+
 
 def _describe_pause_state(pause_detail: dict[str, Any] | None) -> tuple[str, str]:
     kind = str((pause_detail or {}).get("kind") or "")
@@ -944,6 +972,13 @@ class WebControlService:
         cards = registry.list_all()
         profiles = self._profiles.resolve_map(cards)
         active_tasks = self._queue().active_tasks()
+        latest_progress_fn = getattr(self._queue(), "latest_progress", None)
+        progress_by_task = (
+            latest_progress_fn([t.task_id for t in active_tasks])
+            if (active_tasks and callable(latest_progress_fn))
+            else {}
+        )
+        recent_progress_fn = getattr(self._queue(), "recent_progress", None)
         reports = self._relay_reports(active_tasks)
         queue_workers = self._queue().queue_summary("")["workers"]
 
@@ -1145,6 +1180,30 @@ class WebControlService:
                     wake_source = "chat"
                 else:
                     wake_source = "task"
+                live_progress_info: dict[str, Any] | None = None
+                recent_steps_info: list[dict[str, Any]] = []
+                if top_task.status == "running":
+                    raw_prog = progress_by_task.get(top_task.task_id)
+                    if isinstance(raw_prog, dict):
+                        live_progress_info = {
+                            "steps_completed": int(raw_prog.get("steps_completed") or 0),
+                            "last_action": str(raw_prog.get("last_action") or ""),
+                            "last_thought": _safe_office_text(raw_prog.get("last_thought"), limit=140),
+                            "last_observation": _safe_office_text(raw_prog.get("last_observation"), limit=140),
+                            "elapsed_seconds": int(raw_prog.get("elapsed_seconds") or 0),
+                            "seconds_without_progress": int(raw_prog.get("seconds_without_progress") or 0),
+                        }
+                    if callable(recent_progress_fn):
+                        for entry in recent_progress_fn(top_task.task_id, limit=6):
+                            recent_steps_info.append({
+                                "steps_completed": int(entry.get("steps_completed") or 0),
+                                "last_action": str(entry.get("last_action") or ""),
+                                "last_thought": _safe_office_text(entry.get("last_thought"), limit=120),
+                                "last_observation": _safe_office_text(entry.get("last_observation"), limit=120),
+                                "elapsed_seconds": int(entry.get("elapsed_seconds") or 0),
+                                "seconds_without_progress": int(entry.get("seconds_without_progress") or 0),
+                                **({"recorded_at": str(entry["recorded_at"])} if entry.get("recorded_at") else {}),
+                            })
                 current_task_info = {
                     "task_id": top_task.task_id,
                     "kind": t_kind,
@@ -1155,6 +1214,8 @@ class WebControlService:
                     **({"channel": str(top_payload["channel"])} if top_payload.get("channel") else {}),
                     **({"delegated_by": str(top_payload["delegated_by"])} if top_payload.get("delegated_by") else {}),
                     "summary": t_summary,
+                    **({"live_progress": live_progress_info} if live_progress_info is not None else {}),
+                    **({"recent_steps": recent_steps_info} if recent_steps_info else {}),
                 }
 
             # State machine derivation
@@ -1174,6 +1235,20 @@ class WebControlService:
             elif top_task is not None and top_task.status == "running":
                 top_payload = top_task.payload if isinstance(top_task.payload, dict) else {}
                 state, zone, activity_label, speech_bubble = _describe_running_task(card.bot_id, top_payload)
+                lp = (current_task_info or {}).get("live_progress")
+                if isinstance(lp, dict):
+                    steps_n = int(lp.get("steps_completed") or 0)
+                    raw_act = str(lp.get("last_action") or "")
+                    act_zh = _PROGRESS_ACTION_LABELS.get(raw_act, raw_act or "处理中")
+                    elapsed_zh = _format_elapsed_zh(int(lp.get("elapsed_seconds") or 0))
+                    activity_label = f"第 {steps_n} 步 · {act_zh}" if steps_n > 0 else f"已开工 · {act_zh}"
+                    detail_txt = str(lp.get("last_thought") or lp.get("last_observation") or "").strip()
+                    speech_bubble = _safe_office_text(
+                        f"已推进 {steps_n} 步（已耗时 {elapsed_zh}）：{detail_txt}"
+                        if detail_txt
+                        else f"已推进 {steps_n} 步（已耗时 {elapsed_zh}），持续执行中…",
+                        limit=150,
+                    )
                 is_working = True
             elif top_task is not None and top_task.status == "queued":
                 state = "queued"

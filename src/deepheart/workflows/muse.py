@@ -46,10 +46,27 @@ from .model_calls import ControllerModels
 _RESERVED_BOT_IDS = frozenset({"analyst", "coder", "reviewer"})
 _SANDBOX_CODE_TIMEOUT_SECONDS = 180.0
 _MUSE_NO_PROGRESS_SECONDS = 600.0
+_MUSE_CHAT_PROGRESS_PUSH_SECONDS = 120.0
 _MUSE_SOLVE_MAX_SECONDS = 3600.0
 _MUSE_SOLVE_SAFETY_MAX_STEPS = 80
 _AUTONOMOUS_WAKE_MAX_SECONDS = 240.0
 _AUTONOMOUS_WAKE_TOTAL_MAX_SECONDS = 1200.0
+_STEP_ACTION_LABELS: dict[str, str] = {
+    "started": "已启动",
+    "web_search": "联网搜索",
+    "browser_read": "浏览网页",
+    "sandbox_code": "编写脚本",
+    "draft_article": "撰写长文",
+    "run_script": "执行脚本",
+    "install_deps": "安装依赖",
+    "manage_backlog": "更新待办",
+    "manage_experiment": "记录实验",
+    "update_playbook": "升级规范",
+    "evolve_tool": "优化工具",
+    "register_tool": "注册工具",
+    "delegate": "派发协作",
+    "request_approval": "发起审批",
+}
 _ARXIV_QUERY_RE = re.compile(r"(?i)\b(?:paper|papers|arxiv|llm|llms|agent|agents|model|models|benchmark|transformer|reasoning|eval|rag)\b|论文|研究|综述")
 _SEARCH_STOPWORDS = frozenset({"the", "a", "an", "for", "and", "or", "with", "in", "on", "of", "to", "how", "best", "top", "good"})
 _BUGFIX_EVOLVE_RE = re.compile(
@@ -3235,11 +3252,24 @@ def _run_muse_solve_impl(
     seen_progress_sigs: set[str] = set()
     solve_started_at = time.monotonic()
     last_progress_at = solve_started_at
+    last_chat_push_at = solve_started_at
+    chat_push_seq = 0
+    progress_push_binding: str | None = None
+    if (
+        "chat_context" in task.payload
+        and not autonomous_restricted
+        and not evolution_mode
+        and not strategy_pivot_mode
+    ):
+        cand_binding = _chat_binding_for_task(state_dir, task, distinguish_simulation=True)
+        if cand_binding and not cand_binding.startswith("simulation:"):
+            progress_push_binding = cand_binding
     consecutive_no_progress = 0
     progress_checked_steps = len(steps)
     last_step_thought = ""
 
     def _emit_progress(last_action: str = "", last_thought: str = "", last_obs: Any = None) -> None:
+        nonlocal last_chat_push_at, chat_push_seq
         obs_summary = ""
         if isinstance(last_obs, dict):
             obs_summary = str(
@@ -3252,18 +3282,44 @@ def _run_muse_solve_impl(
             )[:200]
         elif last_obs is not None:
             obs_summary = str(last_obs)[:200]
+        now_mono = time.monotonic()
+        elapsed_secs = int(max(0.0, now_mono - solve_started_at))
         payload = {
             "steps_completed": len([s for s in steps if s.get("step", 0) > 0]),
             "last_action": str(last_action or ""),
             "last_thought": str(last_thought or "")[:200],
             "last_observation": obs_summary,
-            "elapsed_seconds": int(max(0.0, time.monotonic() - solve_started_at)),
-            "seconds_without_progress": int(max(0.0, time.monotonic() - last_progress_at)),
+            "elapsed_seconds": elapsed_secs,
+            "seconds_without_progress": int(max(0.0, now_mono - last_progress_at)),
         }
         try:
             queue.report_progress(lease, payload)
         except Exception:
             pass
+        if (
+            progress_push_binding
+            and last_action != "started"
+            and _MUSE_CHAT_PROGRESS_PUSH_SECONDS > 0
+            and (now_mono - last_chat_push_at) >= _MUSE_CHAT_PROGRESS_PUSH_SECONDS
+        ):
+            last_chat_push_at = now_mono
+            chat_push_seq += 1
+            dur_txt = f"{elapsed_secs // 60}分{elapsed_secs % 60}秒" if elapsed_secs >= 60 else f"{elapsed_secs}秒"
+            act_zh = _STEP_ACTION_LABELS.get(str(last_action or ""), str(last_action or "执行中"))
+            detail = _redact_egress_text(str(last_thought or obs_summary or "")).strip()[:120]
+            push_msg = (
+                f"【{card.name} · 实时进度】已推进 {payload['steps_completed']} 步（已耗时 {dur_txt}）｜刚完成：{act_zh}"
+                + (f"｜当前：{detail}" if detail else "")
+            )
+            try:
+                Notifications(state_dir).enqueue_proactive(
+                    f"progress:{task.task_id}",
+                    progress_push_binding,
+                    push_msg,
+                    uid=chat_push_seq,
+                )
+            except Exception:
+                pass
 
     _emit_progress(last_action="started", last_thought=goal[:200])
     safety_max_steps = _MUSE_SOLVE_SAFETY_MAX_STEPS

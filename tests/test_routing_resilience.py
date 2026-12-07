@@ -343,3 +343,67 @@ def test_choose_exposes_active_running_tasks_and_omits_conversation(tmp_path, mo
     assert active[0]["last_thought"] == "Opening Study -> My courses page"
     assert active[0]["elapsed_seconds"] == 75
 
+
+def test_task_queue_recent_progress_and_office_live_progress(tmp_path):
+    from deepheart.entrypoints.web.service import WebControlService
+    from deepheart.workflows.engine import RelayEngine
+
+    state = tmp_path / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    try:
+        state.chmod(0o700)
+    except OSError:
+        pass
+    RelayEngine(state).require_readonly_bot("analyst")
+    svc = WebControlService(state)
+    try:
+        svc._channels.queue.submit(
+            {
+                "kind": "connection",
+                "bot_id": "analyst",
+                "request": "继续推进目标",
+                "tool_call": {"tool": "muse.solve", "arguments": {"goal": "执行多步调研"}},
+            },
+            task_id="office-live-prog-1",
+            pool="light",
+        )
+        lease = svc._channels.queue.claim("w-office", pool="light", lease_seconds=30)
+        assert lease is not None
+        svc._channels.queue.report_progress(
+            lease,
+            {
+                "steps_completed": 1,
+                "last_action": "web_search",
+                "last_thought": "Searching docs",
+                "last_observation": "3 results",
+                "elapsed_seconds": 15,
+                "seconds_without_progress": 0,
+            },
+        )
+        svc._channels.queue.report_progress(
+            lease,
+            {
+                "steps_completed": 2,
+                "last_action": "browser_read",
+                "last_thought": "Opening target page",
+                "last_observation": "https://example.com/ok?token=sk-1234567890abcdefghij",
+                "elapsed_seconds": 85,
+                "seconds_without_progress": 4,
+            },
+        )
+        recent = svc._channels.queue.recent_progress("office-live-prog-1", limit=5)
+        assert [r["steps_completed"] for r in recent] == [2, 1]
+
+        snap = svc.office_live(now=time.time())
+        analyst_snap = next(b for b in snap["bots"] if b["bot_id"] == "analyst")
+        assert analyst_snap["activity_label"] == "第 2 步 · 浏览网页"
+        assert "已推进 2 步（已耗时 1分25秒）" in analyst_snap["speech_bubble"]
+        ct = analyst_snap["current_task"]
+        assert ct is not None
+        assert ct["live_progress"]["steps_completed"] == 2
+        assert "sk-1234567890abcdefghij" not in ct["live_progress"]["last_observation"]
+        assert len(ct["recent_steps"]) == 2
+        assert ct["recent_steps"][0]["steps_completed"] == 2
+    finally:
+        svc.close()
+

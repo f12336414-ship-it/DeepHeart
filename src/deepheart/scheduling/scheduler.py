@@ -644,6 +644,32 @@ class TaskQueue:
                     out[str(row["task_id"])] = parsed
             return out
 
+    def recent_progress(self, task_id: str, *, limit: int = 8) -> list[dict[str, Any]]:
+        clean_id = str(task_id or "").strip()
+        if not clean_id:
+            return []
+        bounded = max(1, min(20, int(limit)))
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT body, recorded_at
+                FROM task_events
+                WHERE task_id = ? AND kind = 'progress'
+                ORDER BY cursor DESC
+                LIMIT ?
+                """,
+                (clean_id, bounded),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                try:
+                    parsed = _read_json(row["body"])
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    out.append({**parsed, "recorded_at": row["recorded_at"]})
+            return out
+
     def finish(self, lease: TaskLease, result: Any, *, steer_version: int | None = None, useful_output: bool | None = None) -> Task:
         return self._release(lease, "completed", result=_json(result), steer_version=steer_version, useful_output=useful_output)
 

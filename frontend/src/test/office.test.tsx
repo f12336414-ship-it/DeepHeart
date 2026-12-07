@@ -840,4 +840,66 @@ describe("OfficeWorkspace", () => {
     );
     expect(await within(detail).findByText("7×24 全天无休")).toBeInTheDocument();
   });
+
+  it("renders live step progress and recent steps timeline for a working bot", async () => {
+    const progressSnapshot: OfficeLiveSnapshot = {
+      ...sampleSnapshot,
+      bots: sampleSnapshot.bots.map((b) =>
+        b.bot_id === "dafeiyu"
+          ? {
+              ...b,
+              state: "working",
+              zone: "workstation",
+              is_working: true,
+              activity_label: "第 5 步 · 浏览网页",
+              speech_bubble: "已推进 5 步（已耗时 2分15秒）：正在读取课程页面",
+              current_task: {
+                task_id: "t-live-1",
+                kind: "connection",
+                status: "running",
+                pool: "light",
+                started_by_chat: true,
+                wake_source: "chat",
+                summary: "继续无人机课程",
+                live_progress: {
+                  steps_completed: 5,
+                  last_action: "browser_read",
+                  last_thought: "正在读取课程页面",
+                  last_observation: "https://learningzone.example/course/1",
+                  elapsed_seconds: 135,
+                  seconds_without_progress: 12,
+                },
+                recent_steps: [
+                  {
+                    steps_completed: 5,
+                    last_action: "browser_read",
+                    last_thought: "正在读取课程页面",
+                    last_observation: "https://learningzone.example/course/1",
+                    elapsed_seconds: 135,
+                    seconds_without_progress: 12,
+                  },
+                  {
+                    steps_completed: 4,
+                    last_action: "web_search",
+                    last_thought: "搜索入口 URL",
+                    last_observation: "找到 3 条结果",
+                    elapsed_seconds: 90,
+                    seconds_without_progress: 0,
+                  },
+                ],
+              },
+            }
+          : b,
+      ),
+    };
+    vi.spyOn(api, "getOfficeLive").mockResolvedValue(progressSnapshot);
+    render(<OfficeWorkspace onSelectBot={vi.fn()} onOpenApprovals={vi.fn()} onError={vi.fn()} />);
+
+    const detail = await screen.findByRole("region", { name: "派大星 实时档案" });
+    const progressBox = await within(detail).findByTestId("office-live-progress");
+    expect(within(progressBox).getByText("第 5 步 · 浏览网页")).toBeInTheDocument();
+    expect(within(progressBox).getByText(/已耗时 2分15秒/)).toBeInTheDocument();
+    expect(within(progressBox).getByText(/最新观测：https:\/\/learningzone\.example\/course\/1/)).toBeInTheDocument();
+    expect(within(progressBox).getByText("#4 · 联网搜索")).toBeInTheDocument();
+  });
 });

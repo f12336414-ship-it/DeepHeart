@@ -2607,6 +2607,100 @@ def test_muse_solve_step_validators_truncate_long_fields_and_coerce_inputs():
     assert step.backlog_priority == 100
 
 
+def test_muse_solve_throttled_proactive_progress_push(tmp_path, monkeypatch):
+    from deepheart.scheduling.notifications import Notifications
+    from deepheart.workflows import muse as muse_mod
+    from deepheart.workflows.muse import MuseSolveStep
+
+    channels, store, _binding = _bind_qq(tmp_path)
+
+    monkeypatch.setattr(muse_mod, "_web_search", lambda query, limit=5: {
+        "query": query,
+        "items": [{"title": query, "url": f"https://example.com/{query}", "snippet": "ok"}],
+    })
+
+    # 1) Fast task (< _MUSE_CHAT_PROGRESS_PUSH_SECONDS) pushes ZERO proactive progress notices
+    monkeypatch.setattr(muse_mod, "_MUSE_CHAT_PROGRESS_PUSH_SECONDS", 120.0)
+    in_key_fast = store.receive("qq-app", "owner", "m-fast", "fast")
+    assert in_key_fast is not None
+    store.pin(in_key_fast, {"entry_bot": "analyst", "bot": "analyst", "ref": None})
+    store.submitted(in_key_fast)
+    fast_n = {"n": 0}
+
+    def fake_fast(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "muse-solve":
+            fast_n["n"] += 1
+            if fast_n["n"] == 1:
+                return MuseSolveStep(action="web_search", query="fast-q", thought="searching fast")
+            return MuseSolveStep(action="finish", answer="done fast")
+        raise AssertionError(stage)
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_fast)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "快速任务",
+        "chat_context": {"inbound": in_key_fast},
+        "tool_call": {"tool": "muse.solve", "arguments": {"goal": "快速任务"}},
+    }, task_id="qq-in-fast", pool="light")
+
+    r_fast = CodingWorker(tmp_path, "w-fast", lambda: None, pool="light", sweep_background=False).run_once()
+    assert r_fast is not None and r_fast.status == "completed"
+    assert len(Notifications(tmp_path).pending(time.time() + 10, "notifications")) == 0
+
+    # 2) Long task (>= _MUSE_CHAT_PROGRESS_PUSH_SECONDS) pushes throttled proactive progress notice
+    monkeypatch.setattr(muse_mod, "_MUSE_CHAT_PROGRESS_PUSH_SECONDS", 0.02)
+    in_key_slow = store.receive("qq-app", "owner", "m-slow", "slow")
+    assert in_key_slow is not None
+    store.pin(in_key_slow, {"entry_bot": "analyst", "bot": "analyst", "ref": None})
+    store.submitted(in_key_slow)
+    slow_n = {"n": 0}
+
+    def fake_slow(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "muse-solve":
+            slow_n["n"] += 1
+            if slow_n["n"] == 1:
+                time.sleep(0.03)
+                return MuseSolveStep(action="web_search", query="slow-q-1", thought="checking course portal")
+            if slow_n["n"] == 2:
+                return MuseSolveStep(action="web_search", query="slow-q-2", thought="reading module list")
+            return MuseSolveStep(action="finish", answer="done slow")
+        raise AssertionError(stage)
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_slow)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "慢速任务",
+        "chat_context": {"inbound": in_key_slow},
+        "tool_call": {"tool": "muse.solve", "arguments": {"goal": "慢速任务"}},
+    }, task_id="qq-in-slow", pool="light")
+    r_slow = CodingWorker(tmp_path, "w-slow", lambda: None, pool="light", sweep_background=False).run_once()
+    assert r_slow is not None and r_slow.status == "completed"
+    pend = Notifications(tmp_path).pending(time.time() + 10, "notifications")
+    assert len(pend) >= 1
+    sent_texts: list[str] = []
+
+    async def fake_send_qq(grant, content, *, before_send, **kwargs):
+        before_send()
+        sent_texts.append(content)
+        return "qq-prog-1"
+
+    class MemQueue:
+        def __init__(self):
+            self.items = []
+        def put(self, d, a, e):
+            self.items.append((d, a))
+            return True
+        def take(self):
+            return self.items.pop(0) if self.items else None
+
+    q = MemQueue()
+    publish(Notifications(tmp_path), q)
+    assert take_and_send(tmp_path, q, channels={"qq": ("api.bot.qq.com", fake_send_qq), "weixin": ("", None)})
+    assert any("实时进度" in msg and "已推进" in msg and "checking course portal" in msg for msg in sent_texts)
+
+
 
 
 

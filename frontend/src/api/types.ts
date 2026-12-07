@@ -496,6 +496,16 @@ export type OfficeBotState =
 
 export type OfficeZone = "workstation" | "workshop" | "meeting" | "lounge" | "bedroom" | "archived";
 
+export interface OfficeLiveProgress {
+  steps_completed: number;
+  last_action: string;
+  last_thought: string;
+  last_observation: string;
+  elapsed_seconds: number;
+  seconds_without_progress: number;
+  recorded_at?: string;
+}
+
 export interface OfficeCurrentTask {
   task_id: string;
   kind: string;
@@ -506,6 +516,8 @@ export interface OfficeCurrentTask {
   channel?: string;
   delegated_by?: string;
   summary: string;
+  live_progress?: OfficeLiveProgress | null;
+  recent_steps?: OfficeLiveProgress[];
 }
 
 export interface OfficeChannelProbe {
