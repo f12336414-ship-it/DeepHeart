@@ -8,6 +8,7 @@ stable DeepHeart interfaces.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
@@ -64,6 +65,36 @@ class AcpTurnTimeout(AcpExecutionError):
 
 class AcpQuotaError(AcpExecutionError):
     """The upstream ACP agent/model reported quota or rate-limit exhaustion."""
+
+
+_QUOTA_SIGNAL_RE = re.compile(
+    r"(?i)\b(?:individual\s+quota\s+reached|quota\s+(?:exceeded|reached|exhausted|limit)|insufficient_quota|usage\s+limit(?:\s+reached)?|credit\s+balance\s+is\s+too\s+low|out\s+of\s+credits?|rate\s+limit\s+exceeded|too\s+many\s+requests|resource_exhausted)\b|额度已用尽|配额已用尽|配额不足|余额不足"
+)
+_QUOTA_RESET_RE = re.compile(r"(?i)resets?\s+in\s+([0-9a-zA-Z\s:]+?)(?:[.,!]|$)")
+
+
+def detect_acp_quota_message(raw_text: str) -> str | None:
+    """Detect upstream ACP quota/rate-limit notices and translate to a clear user-facing error."""
+    candidate = str(raw_text or "").strip()
+    if not candidate or len(candidate) > 1200:
+        return None
+    if candidate.startswith("{"):
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict) and not (
+                parsed.get("error") or parsed.get("code") in {"quota_exceeded", "insufficient_quota", "rate_limit_exceeded"}
+            ):
+                return None
+        except json.JSONDecodeError:
+            pass
+    if not _QUOTA_SIGNAL_RE.search(candidate):
+        return None
+    m_reset = _QUOTA_RESET_RE.search(candidate)
+    if m_reset:
+        reset_str = re.sub(r"\s+", " ", m_reset.group(1)).strip()
+        if reset_str:
+            return f"模型额度已用尽（预计 {reset_str} 后重置），请等待重置或在控制台切换其他模型/账号。"
+    return "模型额度已用尽或触发上游限流，请稍后重试或在控制台切换其他模型/账号。"
 
 
 def validate_acp_agent_id(agent_id: str) -> str:

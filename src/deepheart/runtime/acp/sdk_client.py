@@ -56,6 +56,7 @@ from .protocol import (
     AcpError,
     AcpEventHandler,
     AcpExecutionError,
+    AcpQuotaError,
     AcpTurnTimeout,
     AcpPermissionHandler,
     AcpPermissionOption,
@@ -64,6 +65,7 @@ from .protocol import (
     AcpTurnResult,
     AcpUpdateEvent,
     StaticPermissionPolicy,
+    detect_acp_quota_message,
     validate_acp_session_id,
 )
 from .registry import AcpAgentRegistry
@@ -1114,7 +1116,7 @@ class SdkAcpClientFactory:
 
 _POOL_IDLE_TTL_SECONDS = 600.0
 _MAX_IDLE_PER_KEY = 2
-_PoolKey = tuple[str, str, tuple[str, ...], tuple[tuple[str, str], ...], str]
+_PoolKey = tuple[str, str, tuple[str, ...], tuple[tuple[str, str], ...], str, str]
 
 
 @dataclass
@@ -1193,6 +1195,30 @@ class _PersistentAcpPool:
         for entry in stale:
             self._entries_by_id.pop(id(entry), None)
             await self._close_entry(entry)
+
+    async def _evict_key(self, key: _PoolKey) -> None:
+        entries = self._idle.pop(key, [])
+        for entry in entries:
+            self._entries_by_id.pop(id(entry), None)
+            await self._close_entry(entry)
+
+    async def _evict_superseded_for_agent(self, agent_id: str, keep_key: _PoolKey) -> None:
+        stale_keys = [k for k in self._idle if k[0] == agent_id and k != keep_key]
+        for k in stale_keys:
+            await self._evict_key(k)
+
+    async def _invalidate_async(self, agent_id: str | None = None) -> None:
+        keys = [k for k in self._idle if agent_id is None or k[0] == agent_id]
+        for k in keys:
+            await self._evict_key(k)
+
+    def invalidate(self, agent_id: str | None = None) -> None:
+        with self._lock:
+            loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        with contextlib.suppress(Exception):
+            asyncio.run_coroutine_threadsafe(self._invalidate_async(agent_id), loop).result(timeout=5.0)
 
     def _pop_idle(self, key: _PoolKey) -> _PooledAcpEntry | None:
         entries = self._idle.get(key)
@@ -1309,9 +1335,12 @@ class _PersistentAcpPool:
                 cancel_event=cancel_event,
                 deadline=deadline,
             )
+            turn_text = result.final_message if result.final_message is not None else result.text
+            quota_hit = bool(detect_acp_quota_message(turn_text))
             reusable = (
                 result.stop_reason == "end_turn"
                 and not entry.bridge.overflow_error
+                and not quota_hit
                 and entry.process.returncode is None
                 and (cancel_event is None or not cancel_event.is_set())
             )
@@ -1332,13 +1361,21 @@ class _PersistentAcpPool:
         cancel_event: threading.Event | None,
     ) -> AcpTurnResult:
         await self._evict_expired()
+        auth = client._profile.authorization
+        auth_stamp = (
+            f"{auth.credential_id}|{auth.authorized_at}|{auth.verified_at}"
+            if auth is not None
+            else ""
+        )
         key: _PoolKey = (
             client._profile.agent_id,
             executable,
             tuple(client._profile.command[1:]),
             tuple(sorted(resolved_env.items())),
             client._profile.auth_method or "",
+            auth_stamp,
         )
+        await self._evict_superseded_for_agent(client._profile.agent_id, key)
         timeout = request.timeout_seconds if request.timeout_seconds is not None else client._profile.timeout_seconds
         deadline = time.monotonic() + timeout
 
@@ -1347,7 +1384,7 @@ class _PersistentAcpPool:
             reused.bridge.reset_turn(permission_handler=permission_handler, event_handler=event_handler)
             reused.stderr_buffer.clear()
             try:
-                return await self._execute_with_entry(
+                reused_res = await self._execute_with_entry(
                     reused,
                     client=client,
                     request=request,
@@ -1356,6 +1393,17 @@ class _PersistentAcpPool:
                     cancel_event=cancel_event,
                     deadline=deadline,
                 )
+                reused_text = reused_res.final_message if reused_res.final_message is not None else reused_res.text
+                if detect_acp_quota_message(reused_text):
+                    await self._evict_key(key)
+                    if deadline - time.monotonic() <= 2.0 or (cancel_event is not None and cancel_event.is_set()):
+                        return reused_res
+                else:
+                    return reused_res
+            except AcpQuotaError:
+                await self._evict_key(key)
+                if deadline - time.monotonic() <= 2.0 or (cancel_event is not None and cancel_event.is_set()):
+                    raise
             except AcpBlockedError as exc:
                 if reused.bridge.prompt_started or "does not accept images" in str(exc):
                     raise
@@ -1440,6 +1488,11 @@ _ACP_POOL = _PersistentAcpPool()
 def close_acp_process_pool() -> None:
     """Close any idle pooled ACP agent subprocesses and stop the pool loop."""
     _ACP_POOL.close()
+
+
+def invalidate_acp_process_pool(agent_id: str | None = None) -> None:
+    """Evict idle pooled ACP subprocesses for one agent (or all agents) without stopping the pool."""
+    _ACP_POOL.invalidate(agent_id)
 
 
 atexit.register(close_acp_process_pool)

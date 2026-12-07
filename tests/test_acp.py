@@ -1325,3 +1325,159 @@ def test_acp_quota_detection_and_structured_reply_fast_fail():
     with pytest.raises(AcpQuotaError, match="1h41m46s"):
         adapter.structured_reply("sys", "prompt")
     assert calls["n"] == 1
+
+
+def test_acp_pool_invalidates_idle_process_when_authorization_changes(tmp_path, monkeypatch):
+    from deepheart.runtime.acp import (
+        AcpAuthorizationGrant,
+        close_acp_process_pool,
+        invalidate_acp_process_pool,
+    )
+
+    agent_script = _write_fixture_agent(tmp_path)
+    monkeypatch.setenv("DEEPHEART_ACP_POOL", "1")
+    close_acp_process_pool()
+    try:
+        grant1 = AcpAuthorizationGrant.issue(
+            agent_id="pooled-auth-switch",
+            executable=sys.executable,
+            auth_method_id="terminal-login",
+            auth_method_name="Terminal Login",
+        )
+        time.sleep(0.01)
+        grant2 = AcpAuthorizationGrant.issue(
+            agent_id="pooled-auth-switch",
+            executable=sys.executable,
+            auth_method_id="terminal-login",
+            auth_method_name="Terminal Login",
+        )
+        p1 = AcpAgentProfile(
+            agent_id="pooled-auth-switch",
+            name="Pooled Auth Switch",
+            command=(sys.executable, str(agent_script)),
+            permission_policy="allow_all",
+            timeout_seconds=10.0,
+            authorization=grant1,
+        )
+        p2 = AcpAgentProfile(
+            agent_id="pooled-auth-switch",
+            name="Pooled Auth Switch",
+            command=(sys.executable, str(agent_script)),
+            permission_policy="allow_all",
+            timeout_seconds=10.0,
+            authorization=grant2,
+        )
+
+        cwd = tmp_path / "work"
+        cwd.mkdir()
+        r1 = SdkAcpClient(p1).run_turn(AcpSessionRequest(cwd=cwd, prompt="t1"))
+        r2 = SdkAcpClient(p1).run_turn(AcpSessionRequest(cwd=cwd, prompt="t2"))
+        pid1 = json.loads(r1.text)["pid"]
+        assert json.loads(r2.text)["pid"] == pid1
+
+        r3 = SdkAcpClient(p2).run_turn(AcpSessionRequest(cwd=cwd, prompt="t3"))
+        pid2 = json.loads(r3.text)["pid"]
+        assert pid2 != pid1
+
+        invalidate_acp_process_pool("pooled-auth-switch")
+        r4 = SdkAcpClient(p2).run_turn(AcpSessionRequest(cwd=cwd, prompt="t4"))
+        pid3 = json.loads(r4.text)["pid"]
+        assert pid3 != pid2
+    finally:
+        close_acp_process_pool()
+
+
+def test_acp_pool_discards_and_retries_fresh_process_on_stale_quota_error(tmp_path, monkeypatch):
+    from deepheart.runtime.acp import close_acp_process_pool, detect_acp_quota_message
+    from deepheart.runtime.acp.sdk_client import _ACP_POOL
+
+    count_file = tmp_path / "spawn_count.txt"
+    quota_agent = tmp_path / "quota_pool_agent.py"
+    quota_agent.write_text(
+        f"""
+import asyncio, json, os
+from pathlib import Path
+from acp import Agent, PROTOCOL_VERSION, run_agent
+from acp.schema import (
+    AgentCapabilities,
+    AgentMessageChunk,
+    Implementation,
+    InitializeResponse,
+    NewSessionResponse,
+    PromptResponse,
+    TextContentBlock,
+)
+
+COUNT_FILE = Path({str(count_file)!r})
+
+class QuotaSwitchingAgent(Agent):
+    def __init__(self):
+        existing = int(COUNT_FILE.read_text()) if COUNT_FILE.exists() else 0
+        self.spawn_no = existing + 1
+        COUNT_FILE.write_text(str(self.spawn_no))
+        self.turns = 0
+
+    async def initialize(self, protocol_version, **kwargs):
+        return InitializeResponse(
+            protocol_version=min(protocol_version, PROTOCOL_VERSION),
+            agent_capabilities=AgentCapabilities(load_session=True),
+            agent_info=Implementation(name="quota-switch-acp", version="1.0"),
+        )
+
+    async def new_session(self, cwd, **kwargs):
+        return NewSessionResponse(session_id=f"s-{{self.spawn_no}}-{{self.turns}}")
+
+    async def prompt(self, prompt, session_id, **kwargs):
+        self.turns += 1
+        text_in = "\\n".join(getattr(b, "text", "") for b in prompt)
+        if "[ALWAYS_QUOTA]" in text_in or (self.spawn_no == 1 and self.turns >= 2):
+            reply = "⚠ Individual quota reached. Resets in 2h23m17s."
+        else:
+            reply = json.dumps({{"ok": True, "spawn": self.spawn_no, "pid": os.getpid()}})
+        await self._conn.session_update(
+            session_id=session_id,
+            update=AgentMessageChunk(session_update="agent_message_chunk", content=TextContentBlock(type="text", text=reply)),
+        )
+        return PromptResponse(stop_reason="end_turn")
+
+    def on_connect(self, conn):
+        self._conn = conn
+
+asyncio.run(run_agent(QuotaSwitchingAgent()))
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("DEEPHEART_ACP_POOL", "1")
+    close_acp_process_pool()
+    try:
+        profile = AcpAgentProfile(
+            agent_id="quota-retry-agent",
+            name="Quota Retry Agent",
+            command=(sys.executable, str(quota_agent)),
+            permission_policy="allow_all",
+            timeout_seconds=10.0,
+        )
+        client = SdkAcpClient(profile)
+        cwd = tmp_path / "cwd"
+        cwd.mkdir()
+
+        # Turn 1 spawns process #1 and pools it cleanly
+        r1 = client.run_turn(AcpSessionRequest(cwd=cwd, prompt="turn 1"))
+        d1 = json.loads(r1.text)
+        assert d1["spawn"] == 1
+
+        # Turn 2 reuses stale process #1 -> gets quota error -> transparently evicts #1 & retries on fresh process #2!
+        r2 = client.run_turn(AcpSessionRequest(cwd=cwd, prompt="turn 2"))
+        d2 = json.loads(r2.text)
+        assert d2["ok"] is True
+        assert d2["spawn"] == 2
+        assert d2["pid"] != d1["pid"]
+
+        # When upstream itself still has no quota on fresh process, returns quota notice and leaves no idle entry
+        r3 = client.run_turn(AcpSessionRequest(cwd=cwd, prompt="[ALWAYS_QUOTA]"))
+        assert detect_acp_quota_message(r3.text) is not None
+        assert len(_ACP_POOL._idle) == 0
+    finally:
+        close_acp_process_pool()
+

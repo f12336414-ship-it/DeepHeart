@@ -26,7 +26,7 @@ from .protocol import (
     AcpBlockedError,
 )
 from .registry import AcpAgentRegistry
-from .sdk_client import SdkAcpClient
+from .sdk_client import SdkAcpClient, invalidate_acp_process_pool
 from .store import AcpConfigStore, BotExecutionBinding, GlobalAcpBinding
 
 
@@ -194,6 +194,7 @@ class AcpAuthSessionManager:
         )
         store = AcpConfigStore(self.state_dir)
         store.upsert_agent(updated_profile, set_default=(bind_scope == "all"))
+        invalidate_acp_process_pool(updated_profile.agent_id)
         registry = AcpAgentRegistry.from_environment(self._environ, state_dir=self.state_dir)
         known_ids = {p.agent_id for p in registry.list_profiles()}
 

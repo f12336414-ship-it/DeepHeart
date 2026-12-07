@@ -26,12 +26,13 @@ from .protocol import (
     AcpTurnResult,
     AcpUpdateEvent,
     StaticPermissionPolicy,
+    detect_acp_quota_message,
     validate_acp_agent_id,
     validate_acp_session_id,
 )
 from .registry import AcpAgentRegistry
 from .resolver import ResolvedBotExecution, parse_tool_spec, resolve_bot_execution
-from .sdk_client import SdkAcpClient, SdkAcpClientFactory, close_acp_process_pool
+from .sdk_client import SdkAcpClient, SdkAcpClientFactory, close_acp_process_pool, invalidate_acp_process_pool
 from .store import (
     AcpConfigStore,
     AcpStoredConfig,
@@ -82,8 +83,10 @@ __all__ = [
     "StaticPermissionPolicy",
     "acp_state_root",
     "close_acp_process_pool",
+    "detect_acp_quota_message",
     "discover_acp_providers",
     "find_discovered_provider",
+    "invalidate_acp_process_pool",
     "parse_tool_spec",
     "resolve_bot_execution",
     "validate_acp_agent_id",
