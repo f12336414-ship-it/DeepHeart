@@ -854,5 +854,93 @@ def test_draft_article_schema_and_solve_step_contract():
     assert len(ok.markdown) >= 1200
 
 
+def test_quota_exhausted_health_classification_and_run_muse_public_errors(tmp_path, monkeypatch):
+    from threading import Event
+    from deepheart.entrypoints.web.service import WebControlService
+    from deepheart.runtime.acp import AcpQuotaError
+    from deepheart.scheduling.muse_store import MuseStore
+    from deepheart.scheduling.scheduler import queue_for
+    from deepheart.workflows.bot_health import describe_incident_repair, sweep_bot_health
+    from deepheart.workflows.model_calls import ControllerModels
+    from deepheart.workflows.muse import run_muse
+    from deepheart.workflows.runtime_stores import SQLiteRuntimeStores
+
+    tmp_path.chmod(0o700)
+    _seed_bots(tmp_path, ("dafeiyu",))
+    stores = SQLiteRuntimeStores(tmp_path)
+    queue = queue_for(tmp_path, stores=stores)
+
+    # 1) run_muse catches AcpQuotaError cleanly with clear ⚠️ message
+    queue.submit(
+        {
+            "kind": "connection",
+            "bot_id": "dafeiyu",
+            "request": "继续申请",
+            "tool_call": {"tool": "muse.solve", "arguments": {"goal": "继续申请"}},
+        },
+        task_id="quota-task-1",
+        pool="light",
+    )
+    lease = queue.claim("w-q1", pool="light", lease_seconds=30)
+    assert lease is not None
+    monkeypatch.setattr(
+        ControllerModels,
+        "structured",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AcpQuotaError("模型额度已用尽（预计 1h41m 后重置），请等待重置或在控制台切换其他模型/账号。")
+        ),
+    )
+    failed = run_muse(tmp_path, stores, queue, lease, Event())
+    assert failed.status == "failed"
+    assert failed.result["public_error"].startswith("⚠️ 模型额度已用尽")
+
+    # 2) sweep_bot_health marks task as quota_exhausted with 0 self-heal events and Web UI headline
+    report = sweep_bot_health(tmp_path, stores=stores, bot_id="dafeiyu", now=time.time())
+    assert report["healed"] == 0
+    inc = MuseStore(tmp_path).get_health_incident("task:dafeiyu")
+    assert inc is not None
+    assert inc["error_code"] == "quota_exhausted"
+    assert inc["status"] == "needs_boss"
+    assert inc["max_heal_attempts"] == 0
+    assert not any(t.payload.get("event_kind") == "health_self_heal" for t in queue.active_tasks())
+    repair = describe_incident_repair(inc, state_dir=tmp_path)
+    assert repair["platform_label"] == "模型额度已用尽"
+    assert repair["login_url"] is None
+
+    svc = WebControlService(tmp_path, stores=stores)
+    try:
+        snap = svc.office_live(now=time.time())
+        dafeiyu_snap = next(b for b in snap["bots"] if b["bot_id"] == "dafeiyu")
+        assert dafeiyu_snap["health"]["headline"] == "模型额度已用尽"
+        assert dafeiyu_snap["activity_label"] == "模型额度已用尽"
+    finally:
+        svc.close()
+
+    # 3) Non-quota plain-text ACP output includes redacted model reply preview
+    queue.submit(
+        {
+            "kind": "connection",
+            "bot_id": "dafeiyu",
+            "request": "继续",
+            "tool_call": {"tool": "muse.solve", "arguments": {"goal": "继续"}},
+        },
+        task_id="preview-task-2",
+        pool="light",
+    )
+    lease2 = queue.claim("w-q2", pool="light", lease_seconds=30)
+    assert lease2 is not None
+    monkeypatch.setattr(
+        ControllerModels,
+        "structured",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            ValueError("ACP output did not contain a valid JSON object (preview: Refused due to policy with sk-secretkey1234567890)")
+        ),
+    )
+    failed2 = run_muse(tmp_path, stores, queue, lease2, Event())
+    assert failed2.status == "failed"
+    assert "模型回复摘要" in failed2.result["public_error"]
+    assert "sk-secretkey1234567890" not in failed2.result["public_error"]
+
+
 
 

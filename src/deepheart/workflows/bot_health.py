@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 import threading
@@ -318,11 +319,22 @@ _PLATFORM_COOKIE_RULES: dict[str, tuple[tuple[str, ...], frozenset[str], bool]] 
 }
 
 
+_QUOTA_ERROR_RE = re.compile(
+    r"(?i)(?:AcpQuotaError|quota_exhausted|individual\s+quota\s+reached|quota\s+(?:exceeded|reached|exhausted|limit)|insufficient_quota|usage\s+limit|rate\s+limit\s+exceeded)|模型额度已用尽|配额已用尽|额度已用尽|余额不足"
+)
+
+
 def _is_auth_failure(text: str | None) -> bool:
     if not text:
         return False
     lowered = text.lower()
     return any(marker in lowered for marker in _AUTH_MARKERS)
+
+
+def _is_quota_failure(text: str | None) -> bool:
+    if not text:
+        return False
+    return bool(_QUOTA_ERROR_RE.search(text))
 
 
 def _safe_summary(text: Any, limit: int = 240) -> str:
@@ -1300,19 +1312,29 @@ def _sweep_bot_runtime_health(
             )
             if hb_bad:
                 summary = _safe_summary(hb.get("last_summary")) or f"{name} 巡航执行异常（{hb_status}）"
-                auth_err = _is_auth_failure(summary)
+                quota_err = _is_quota_failure(summary)
+                auth_err = (not quota_err) and _is_auth_failure(summary)
+                if quota_err:
+                    hb_err_code = "quota_exhausted"
+                    hb_hint = "当前模型额度已用尽，请等待额度重置或在控制台切换其他模型/账号。"
+                elif auth_err:
+                    hb_err_code = "auth_expired"
+                    hb_hint = "请检查该渠道登录状态或前往办公室操作台查看报错详情。"
+                else:
+                    hb_err_code = f"hb_{hb_status}"
+                    hb_hint = "后台已触发自修一次，若仍失败请协助处理。"
                 incident = muse_store.record_health_failure(
                     hb_key,
                     bot_id=bid,
                     source_kind="heartbeat",
                     source_id=str(hb["id"]),
-                    error_code="auth_expired" if auth_err else f"hb_{hb_status}",
+                    error_code=hb_err_code,
                     summary=summary,
-                    recovery_hint="请检查该渠道登录状态或前往办公室操作台查看报错详情。" if auth_err else "后台已触发自修一次，若仍失败请协助处理。",
-                    max_heal_attempts=0 if auth_err else 1,
+                    recovery_hint=hb_hint,
+                    max_heal_attempts=0 if (auth_err or quota_err) else 1,
                     now=now,
                 )
-                if not auth_err and incident["status"] == "healing" and not is_busy and int(incident["heal_attempts"]) < int(incident["max_heal_attempts"]):
+                if not auth_err and not quota_err and incident["status"] == "healing" and not is_busy and int(incident["heal_attempts"]) < int(incident["max_heal_attempts"]):
                     is_script_err = hb_status == "script_error"
                     diag_snippet = ""
                     failed_goal = ""
@@ -1409,7 +1431,8 @@ def _sweep_bot_runtime_health(
                     now=now,
                 )
         elif latest_status == "failed" and latest_err:
-            auth_err = _is_auth_failure(latest_err)
+            quota_err = _is_quota_failure(latest_err)
+            auth_err = (not quota_err) and _is_auth_failure(latest_err)
             existing_task_inc = muse_store.get_health_incident(task_key)
             expected_summary = f"最近任务失败：{latest_err}"
             already_resolved_same = (
@@ -1418,18 +1441,27 @@ def _sweep_bot_runtime_health(
                 and existing_task_inc.get("summary") == expected_summary
             )
             if not already_resolved_same:
+                if quota_err:
+                    task_err_code = "quota_exhausted"
+                    task_hint = "当前模型额度已用尽，请等待额度重置或在控制台切换其他模型/账号。"
+                elif auth_err:
+                    task_err_code = "auth_expired"
+                    task_hint = "请重新登录对应平台账号或检查授权配置。"
+                else:
+                    task_err_code = "task_failed"
+                    task_hint = "若自修后仍失败，请查看工位日志处理。"
                 incident = muse_store.record_health_failure(
                     task_key,
                     bot_id=bid,
                     source_kind="recent_task",
                     source_id=bid,
-                    error_code="auth_expired" if auth_err else "task_failed",
+                    error_code=task_err_code,
                     summary=expected_summary,
-                    recovery_hint="请重新登录对应平台账号或检查授权配置。" if auth_err else "若自修后仍失败，请查看工位日志处理。",
-                    max_heal_attempts=0 if auth_err else 1,
+                    recovery_hint=task_hint,
+                    max_heal_attempts=0 if (auth_err or quota_err) else 1,
                     now=now,
                 )
-                if not auth_err and incident["status"] == "healing" and not is_busy and int(incident["heal_attempts"]) < int(incident["max_heal_attempts"]):
+                if not auth_err and not quota_err and incident["status"] == "healing" and not is_busy and int(incident["heal_attempts"]) < int(incident["max_heal_attempts"]):
                     try:
                         submit_bot_event(
                             state_dir,
@@ -1665,6 +1697,21 @@ def describe_incident_repair(incident: dict[str, Any], state_dir: Path | None = 
             "mcp_auth_url": str(mcp_info.get("authorization_url") or "") if isinstance(mcp_info, dict) else None,
             "cli_login_command": str(cli_info.get("login_command") or "") if isinstance(cli_info, dict) else None,
             "cookie_hint": str(auth_opts.get("login_hint") or cfg["cookie_hint"]),
+            "command_hint": None,
+        }
+
+    if error_code == "quota_exhausted":
+        return {
+            "kind": "retry_probe",
+            "platform": None,
+            "platform_label": "模型额度已用尽",
+            "login_url": None,
+            "session_name": None,
+            "supports_window": False,
+            "supports_cookies": False,
+            "supports_token": False,
+            "supports_imap": False,
+            "cookie_hint": "当前绑定的模型/ACP 额度已用尽（并非网站登录失效）。请等待配额重置，或在控制台切换其他模型/账号后点击「立即复检」。",
             "command_hint": None,
         }
 

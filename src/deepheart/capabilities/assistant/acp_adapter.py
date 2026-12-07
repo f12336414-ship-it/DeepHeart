@@ -15,7 +15,7 @@ from pydantic import ValidationError
 
 from deepheart.bots.registry import BotCard
 from deepheart.bots.skills.skill_catalog import ReadOnlySkill
-from deepheart.capabilities.acp_shared import answer_text, extract_json_object, memory_mcp_servers, read_rules_text
+from deepheart.capabilities.acp_shared import answer_text, detect_acp_quota_message, extract_json_object, memory_mcp_servers, read_rules_text
 from deepheart.capabilities.documents.documents import DocumentSearch
 from deepheart.runtime.acp import (
     AcpAgentClient,
@@ -23,6 +23,7 @@ from deepheart.runtime.acp import (
     AcpError,
     AcpEventHandler,
     AcpExecutionError,
+    AcpQuotaError,
     AcpSessionRequest,
     AcpTurnTimeout,
     SdkAcpClient,
@@ -163,7 +164,10 @@ class AcpAssistantAdapter:
                                            cancel_event=cancel_event)
         if result.stop_reason != "end_turn":
             raise AcpExecutionError("Photo description did not finish")
-        return answer_text(result)
+        txt = answer_text(result)
+        if quota_msg := detect_acp_quota_message(txt):
+            raise AcpQuotaError(quota_msg)
+        return txt
 
     def select_tool(self, system: str, prompt: str, *, model=None, cancel_event=None, timeout_seconds=None) -> dict:
         budget = _SELECTION_SECONDS if timeout_seconds is None else min(timeout_seconds, _SELECTION_SECONDS)
@@ -206,8 +210,13 @@ class AcpAssistantAdapter:
                     continue
             if result.stop_reason != "end_turn":
                 raise AcpExecutionError("模型回复未完成。")
+            raw_txt = answer_text(result)
+            if quota_msg := detect_acp_quota_message(raw_txt):
+                raise AcpQuotaError(quota_msg)
             try:
-                return extract_json_object(answer_text(result))
+                return extract_json_object(raw_txt)
+            except AcpQuotaError:
+                raise
             except ValueError:
                 if attempt:
                     raise
@@ -288,6 +297,8 @@ class AcpAssistantAdapter:
         answer = answer_text(result)
         if not answer:
             raise AcpExecutionError("ACP assistant returned an empty response")
+        if quota_msg := detect_acp_quota_message(answer):
+            raise AcpQuotaError(quota_msg)
         return _parse_decision(
             answer,
             allowed_artifacts=allowed_artifacts,

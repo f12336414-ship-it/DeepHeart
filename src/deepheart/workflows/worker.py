@@ -21,7 +21,7 @@ from deepheart.capabilities.browser.browser import BrowserJobNotFound, BrowserSe
 from deepheart.capabilities.coding.publication import publication_destination
 from deepheart.capabilities.coding.runner import ToolBlockedError, ToolExecutionError, ToolRunner
 from deepheart.memory.memory_harvest import harvest_finalized_coding
-from deepheart.runtime.acp import AcpTurnTimeout
+from deepheart.runtime.acp import AcpQuotaError, AcpTurnTimeout
 from deepheart.runtime.contracts import authentication_needed
 from deepheart.runtime.errors import LeaseLost, RelayCancelled, RelayError, TaskNotFound
 from deepheart.runtime.models.model_router import CODING_MODEL_ROLES, BudgetLimit, ModelUnavailable, model_selection
@@ -328,6 +328,8 @@ class CodingWorker:
                     return self.queue.interrupt_planning(lease)
                 if isinstance(exc, (BudgetLimit, ModelUnavailable)):
                     return self.queue.fail(lease, str(exc), public_summary="当前模型预算或配置无法选择工具。")
+                if isinstance(exc, AcpQuotaError):
+                    return self.queue.fail(lease, f"AcpQuotaError: {exc}", public_summary=f"⚠️ {exc}")
                 if isinstance(exc, (AcpTurnTimeout, TimeoutError)):
                     return self.queue.fail(lease, str(exc), public_summary="模型未在时限内选好工具，本次没有执行业务操作。请重试。")
                 return self.queue.fail(lease, f"未能选择可执行的工具（{type(exc).__name__}），请重试或补充查询目标。")

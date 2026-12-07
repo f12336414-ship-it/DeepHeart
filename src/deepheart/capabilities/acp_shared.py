@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from deepheart.memory.memory_mcp import write_grant_file
-from deepheart.runtime.acp import AcpBlockedError, AcpMcpServer, AcpTurnResult
+from deepheart.runtime.acp import AcpBlockedError, AcpMcpServer, AcpQuotaError, AcpTurnResult
 
 if TYPE_CHECKING:
     from deepheart.memory.memory import MemoryPrincipal, MemoryStore
@@ -39,11 +39,41 @@ def read_rules_text(rules: Path | None) -> str | None:
         raise AcpBlockedError(f"Could not read verified ACP rules file: {exc}") from exc
 
 
+_QUOTA_SIGNAL_RE = re.compile(
+    r"(?i)\b(?:individual\s+quota\s+reached|quota\s+(?:exceeded|reached|exhausted|limit)|insufficient_quota|usage\s+limit(?:\s+reached)?|credit\s+balance\s+is\s+too\s+low|out\s+of\s+credits?|rate\s+limit\s+exceeded|too\s+many\s+requests|resource_exhausted)\b|额度已用尽|配额已用尽|配额不足|余额不足"
+)
+_QUOTA_RESET_RE = re.compile(r"(?i)resets?\s+in\s+([0-9a-zA-Z\s:]+?)(?:[.,!]|$)")
+
+
+def detect_acp_quota_message(raw_text: str) -> str | None:
+    """Detect upstream ACP quota/rate-limit notices and translate to a clear user-facing error."""
+    candidate = str(raw_text or "").strip()
+    if not candidate or len(candidate) > 1200:
+        return None
+    if candidate.startswith("{"):
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict) and not (
+                parsed.get("error") or parsed.get("code") in {"quota_exceeded", "insufficient_quota", "rate_limit_exceeded"}
+            ):
+                return None
+        except json.JSONDecodeError:
+            pass
+    if not _QUOTA_SIGNAL_RE.search(candidate):
+        return None
+    m_reset = _QUOTA_RESET_RE.search(candidate)
+    if m_reset:
+        reset_str = re.sub(r"\s+", " ", m_reset.group(1)).strip()
+        if reset_str:
+            return f"模型额度已用尽（预计 {reset_str} 后重置），请等待重置或在控制台切换其他模型/账号。"
+    return "模型额度已用尽或触发上游限流，请稍后重试或在控制台切换其他模型/账号。"
+
+
 def extract_json_object(raw_text: str) -> dict[str, Any]:
     """Parse a raw, fenced, or prose-embedded JSON object returned by an ACP agent."""
     candidate = raw_text.strip()
     if not candidate:
-        raise ValueError("ACP output did not contain a valid JSON object")
+        raise ValueError("ACP output did not contain a valid JSON object (empty output)")
     if candidate.startswith("```"):
         lines = candidate.splitlines()
         if len(lines) >= 3 and lines[0].startswith("```") and lines[-1].strip() == "```":
@@ -78,7 +108,11 @@ def extract_json_object(raw_text: str) -> dict[str, Any]:
             pos = idx + 1
     if best_obj is not None:
         return best_obj
-    raise ValueError("ACP output did not contain a valid JSON object")
+    quota_msg = detect_acp_quota_message(raw_text)
+    if quota_msg is not None:
+        raise AcpQuotaError(quota_msg)
+    preview = re.sub(r"\s+", " ", candidate)[:180]
+    raise ValueError(f"ACP output did not contain a valid JSON object (preview: {preview})")
 
 
 @contextmanager

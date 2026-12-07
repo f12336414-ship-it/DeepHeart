@@ -1283,3 +1283,45 @@ def test_acp_process_pool_reuses_stateless_process_and_evicts_on_failure(tmp_pat
         assert json.loads(decision.summary)["effort"] == "low"
     finally:
         close_acp_process_pool()
+
+
+def test_acp_quota_detection_and_structured_reply_fast_fail():
+    from types import SimpleNamespace
+    from deepheart.capabilities.acp_shared import detect_acp_quota_message, extract_json_object
+    from deepheart.capabilities.assistant.acp_adapter import AcpAssistantAdapter
+    from deepheart.runtime.acp import AcpQuotaError, AcpTurnResult
+
+    quota_raw = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h41m46s."
+    msg = detect_acp_quota_message(quota_raw)
+    assert msg is not None
+    assert "模型额度已用尽" in msg and "1h41m46s" in msg
+
+    # Valid JSON discussing quota must NOT false-trigger
+    assert detect_acp_quota_message('{"summary": "quota exceeded discussion"}') is None
+    assert extract_json_object('{"summary": "quota exceeded discussion"}')["summary"] == "quota exceeded discussion"
+
+    # Quota text raises AcpQuotaError
+    with pytest.raises(AcpQuotaError, match="模型额度已用尽"):
+        extract_json_object(quota_raw)
+
+    # Non-quota plain text includes compact preview
+    with pytest.raises(ValueError, match="preview: Sorry, I cannot help"):
+        extract_json_object("Sorry, I cannot help with that request.")
+
+    # AcpAssistantAdapter.structured_reply fails fast on first attempt WITHOUT retrying
+    calls = {"n": 0}
+
+    class QuotaClient:
+        profile = SimpleNamespace(timeout_seconds=30.0)
+
+        def preflight(self):
+            return None
+
+        def run_turn(self, *_a, **_kw):
+            calls["n"] += 1
+            return AcpTurnResult(session_id="s-1", stop_reason="end_turn", text=quota_raw)
+
+    adapter = AcpAssistantAdapter(QuotaClient())
+    with pytest.raises(AcpQuotaError, match="1h41m46s"):
+        adapter.structured_reply("sys", "prompt")
+    assert calls["n"] == 1

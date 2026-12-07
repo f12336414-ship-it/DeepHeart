@@ -1356,9 +1356,10 @@ class WebControlService:
                 }
                 for inc in raw_incidents
             ]
+            has_quota = any(inc.get("error_code") == "quota_exhausted" for inc in safe_incidents)
             if any(inc["status"] == "needs_boss" for inc in safe_incidents):
                 health_status = "sick"
-                health_headline = "生病需老板介入"
+                health_headline = "模型额度已用尽" if has_quota else "生病需老板介入"
             elif safe_incidents:
                 health_status = "healing"
                 health_headline = "后台自动恢复中"
@@ -1370,7 +1371,7 @@ class WebControlService:
                 state = "error"
                 zone = "workshop"
                 is_working = False
-                activity_label = "生病待救·需老板介入"
+                activity_label = "模型额度已用尽" if has_quota else "生病待救·需老板介入"
                 speech_bubble = safe_incidents[0]["summary"] or speech_bubble
 
             summary_counts[state] += 1

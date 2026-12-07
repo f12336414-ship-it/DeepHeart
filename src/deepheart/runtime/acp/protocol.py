@@ -62,6 +62,10 @@ class AcpTurnTimeout(AcpExecutionError):
     """The prompt exceeded its deadline after the session started."""
 
 
+class AcpQuotaError(AcpExecutionError):
+    """The upstream ACP agent/model reported quota or rate-limit exhaustion."""
+
+
 def validate_acp_agent_id(agent_id: str) -> str:
     """Validate and return a safe ACP agent identifier."""
     if not isinstance(agent_id, str) or not ACP_AGENT_ID_PATTERN.fullmatch(agent_id) or ".." in agent_id:

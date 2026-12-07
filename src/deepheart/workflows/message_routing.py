@@ -6,7 +6,7 @@ from datetime import date
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-from deepheart.runtime.acp import AcpError, AcpTurnTimeout
+from deepheart.runtime.acp import AcpError, AcpQuotaError, AcpTurnTimeout
 from deepheart.bots.profiles import UiProfileStore
 
 from deepheart.capabilities.assistant.acp_adapter import resolve_assistant_acp_adapter
@@ -886,6 +886,8 @@ def dispatch(root, store, channels, key, stopping):
                 error = type(exc).__name__
                 if isinstance(exc, (BudgetLimit, ModelUnavailable)):
                     question = "当前模型预算或配置无法派单，请在控制台检查模型配置。"
+                elif isinstance(exc, AcpQuotaError):
+                    question = f"⚠️ {exc}"
                 elif isinstance(exc, (AcpTurnTimeout, TimeoutError)):
                     question = "模型未在时限内选好工具，本次没有执行业务操作。请重试。"
                 elif isinstance(exc, AcpError):

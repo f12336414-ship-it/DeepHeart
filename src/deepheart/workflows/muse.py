@@ -35,7 +35,7 @@ from deepheart.bots.registry import BotCard, RegistryConflict
 from deepheart.capabilities.assistant.acp_adapter import resolve_assistant_acp_adapter
 from deepheart.capabilities.connections import installed_connectors
 from deepheart.capabilities.discovery import digest
-from deepheart.runtime.acp import AcpError, AcpTurnTimeout
+from deepheart.runtime.acp import AcpError, AcpQuotaError, AcpTurnTimeout
 from deepheart.runtime.models.model_router import BudgetLimit, ModelUnavailable
 from deepheart.scheduling.conversations import Conversations
 from deepheart.scheduling.muse_store import MuseStore
@@ -4356,13 +4356,25 @@ def run_muse(state_dir: Path, stores: Any, queue: TaskQueue, lease: TaskLease, c
         return queue.fail(lease, f"未知 Muse 工具: {tool}")
     except (BudgetLimit, ModelUnavailable) as exc:
         return queue.fail(lease, str(exc), public_summary="当前模型预算或配置无法执行 Muse 任务。")
+    except AcpQuotaError as exc:
+        return queue.fail(lease, f"AcpQuotaError: {exc}", public_summary=f"⚠️ {exc}")
     except (json.JSONDecodeError, ValidationError, AcpError) as exc:
         return queue.fail(lease, f"{type(exc).__name__}: {exc}", public_summary="模型本次未能生成有效的执行步骤，请重试。")
     except (subprocess.SubprocessError, OSError) as exc:
         return queue.fail(lease, str(exc), public_summary="执行命令或读取本地环境失败，请重试或在控制台查看详细日志。")
     except (ValueError, KeyError) as exc:
         msg = str(exc)
-        public = "模型本次未能生成有效的执行步骤，请重试。" if "ACP output" in msg else msg
+        if "ACP output" in msg:
+            preview = ""
+            if "(preview: " in msg:
+                preview = _redact_egress_text(msg.split("(preview: ", 1)[1].rstrip(")"))[:160].strip()
+            public = (
+                f"模型本次未返回可执行步骤（模型回复摘要：{preview}）。"
+                if preview
+                else "模型本次未能生成有效的执行步骤，请重试。"
+            )
+        else:
+            public = msg
         return queue.fail(lease, msg, public_summary=public)
 
 
