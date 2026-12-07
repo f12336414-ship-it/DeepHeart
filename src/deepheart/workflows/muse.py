@@ -751,19 +751,27 @@ def _step_made_progress(action: str, observation: Any, seen_signatures: set[str]
         else:
             final_url = str(observation.get("final_url") or "").strip()
             title = str(observation.get("title") or "").strip()
+            snapshot_txt = str(observation.get("snapshot") or "").strip()
+            eval_txt = str(observation.get("eval_result") or "").strip()
             text = str(observation.get("text") or "").strip()
             elements = observation.get("elements") if isinstance(observation.get("elements"), list) else []
             downloads = observation.get("downloads") if isinstance(observation.get("downloads"), list) else []
-            if not (final_url or title or text or elements or downloads):
+            if not (final_url or title or snapshot_txt or eval_txt or text or elements or downloads):
                 return False
             compact_els = [
-                (e.get("idx"), e.get("tag"), e.get("text"), e.get("value"), e.get("checked"))
+                (e.get("idx") or e.get("ref"), e.get("tag") or e.get("role"), e.get("text"), e.get("value"), e.get("checked"))
                 for e in elements[:40]
                 if isinstance(e, dict)
             ]
             dom_digest = hashlib.sha256(
                 json.dumps(
-                    {"t": text[:1500], "e": compact_els, "d": downloads[:5]},
+                    {
+                        "s": snapshot_txt[:2500],
+                        "v": eval_txt[:1000],
+                        "t": text[:1500],
+                        "e": compact_els,
+                        "d": downloads[:5],
+                    },
                     ensure_ascii=False,
                     sort_keys=True,
                 ).encode("utf-8", "ignore")
@@ -2359,14 +2367,18 @@ class MuseSolveStep(BaseModel):
         "back",
         "switch_tab",
         "snapshot",
+        "eval",
         "close",
     ] = ""
+    element_ref: str = Field(default="", max_length=64)
     element_index: int | None = Field(default=None, ge=1, le=200)
     selector: str = Field(default="", max_length=240)
     input_value: str = Field(default="", max_length=2000)
     press_enter: bool = False
     scroll_direction: Literal["down", "up"] = "down"
     tab_index: int | None = Field(default=None, ge=0, le=20)
+    browser_actions: list[dict[str, Any]] = Field(default_factory=list, max_length=5)
+    working_memo: str = Field(default="", max_length=600)
     project: str = Field(default="", max_length=49)
     code_goal: str = Field(default="", max_length=2000)
     command: list[str] = Field(default_factory=list, max_length=24)
@@ -2412,7 +2424,7 @@ class MuseSolveStep(BaseModel):
     answer: str = Field(default="", max_length=3000)
 
     @field_validator(
-        "thought", "query", "url", "session_name", "selector", "input_value", "project", "code_goal",
+        "thought", "query", "url", "session_name", "element_ref", "selector", "input_value", "working_memo", "project", "code_goal",
         "tool_name", "tool_description", "delegate_bot_id", "delegate_goal", "delegate_channel",
         "approval_kind", "service_name", "heartbeat_prompt",
         "playbook_content", "playbook_reason",
@@ -2429,7 +2441,7 @@ class MuseSolveStep(BaseModel):
         text = "" if value is None else str(value)
         bounds = {
             "thought": 1200, "query": 256, "url": 2048, "session_name": 49,
-            "selector": 240, "input_value": 2000,
+            "element_ref": 64, "selector": 240, "input_value": 2000, "working_memo": 600,
             "project": 49, "code_goal": 2000, "tool_name": 49, "tool_description": 200,
             "delegate_bot_id": 64, "delegate_goal": 1200, "delegate_channel": 48,
             "service_name": 49, "heartbeat_prompt": 1000, "playbook_content": 4000,
@@ -2453,7 +2465,18 @@ class MuseSolveStep(BaseModel):
     @classmethod
     def _coerce_browser_op(cls, value: Any) -> str:
         raw = str(value or "").strip().lower()
-        return raw if raw in {"goto", "click", "fill", "select", "press", "scroll", "wait", "back", "switch_tab", "snapshot", "close"} else ""
+        return raw if raw in {"goto", "click", "fill", "select", "press", "scroll", "wait", "back", "switch_tab", "snapshot", "eval", "close"} else ""
+
+    @field_validator("browser_actions", mode="before")
+    @classmethod
+    def _coerce_browser_actions(cls, value: Any) -> list[dict[str, Any]]:
+        if not value or not isinstance(value, (list, tuple)):
+            return []
+        cleaned: list[dict[str, Any]] = []
+        for item in list(value)[:5]:
+            if isinstance(item, dict):
+                cleaned.append({str(k): v for k, v in item.items() if v is not None})
+        return cleaned
 
     @field_validator("scroll_direction", mode="before")
     @classmethod
@@ -3264,13 +3287,94 @@ def _create_muse_browser_session(
     session_name: str,
     *,
     expected_auth_cookies: dict[str, Any] | None = None,
-) -> _MuseBrowserSession:
-    """Factory wrapper so tests can substitute fake interactive browser sessions."""
+) -> Any:
+    """Factory returning official @playwright/mcp session when installed, or legacy CJS fallback."""
+    if os.getenv("DEEPHEART_BROWSER_BACKEND", "").strip().lower() != "legacy":
+        from deepheart.capabilities.browser.playwright_mcp_session import (
+            PlaywrightMcpBrowserSession,
+            resolve_playwright_mcp_cli,
+        )
+
+        if resolve_playwright_mcp_cli() is not None:
+            return PlaywrightMcpBrowserSession(
+                state_dir,
+                session_name,
+                expected_auth_cookies=expected_auth_cookies,
+            )
     return _MuseBrowserSession(
         state_dir,
         session_name,
         expected_auth_cookies=expected_auth_cookies,
     )
+
+
+def _compact_steps_for_prompt(steps: list[dict[str, Any]], *, window: int = 8) -> list[dict[str, Any]]:
+    """Keep full page snapshot/text only on the latest step(s) and slim down older history."""
+    recent = steps[-window:]
+    if not recent:
+        return []
+    last_obs = recent[-1].get("observation") if isinstance(recent[-1], dict) else None
+    keep_full = 2 if (isinstance(last_obs, dict) and last_obs.get("error") and len(recent) >= 2) else 1
+    cutoff = max(0, len(recent) - keep_full)
+    compacted: list[dict[str, Any]] = []
+    for idx, entry in enumerate(recent):
+        if idx >= cutoff or not isinstance(entry, dict):
+            compacted.append(entry)
+            continue
+        obs = entry.get("observation")
+        if not isinstance(obs, dict):
+            compacted.append(entry)
+            continue
+        slim_obs: dict[str, Any] = {}
+        for k in ("status", "op", "action_note", "final_url", "title", "error", "blocked", "reason", "returncode", "file", "ok", "note"):
+            if obs.get(k) not in (None, "", []):
+                slim_obs[k] = obs[k]
+        if isinstance(obs.get("batch_notes"), list) and obs["batch_notes"]:
+            slim_obs["batch_notes"] = obs["batch_notes"][:5]
+        compacted.append({**entry, "observation": slim_obs})
+    return compacted
+
+
+def _build_browser_act_obs(
+    res: dict[str, Any],
+    *,
+    op: str,
+    session_name: str,
+    autonomous_restricted: bool,
+    batch_notes: list[str] | None = None,
+) -> dict[str, Any]:
+    obs: dict[str, Any] = {
+        "status": res.get("status"),
+        "backend": res.get("backend") or "legacy_cjs",
+        "op": res.get("op") or op,
+        "session_name": session_name,
+        "action_note": res.get("action_note"),
+        "final_url": res.get("final_url"),
+        "title": res.get("title"),
+        "login_suspected": res.get("login_suspected"),
+        "error": res.get("error"),
+    }
+    if batch_notes and len(batch_notes) > 1:
+        obs["batch_notes"] = batch_notes
+    if res.get("snapshot"):
+        obs["snapshot"] = str(res["snapshot"])[:7000]
+    if res.get("eval_result"):
+        obs["eval_result"] = str(res["eval_result"])[:2500]
+    if res.get("text"):
+        obs["text"] = str(res["text"])[:4000]
+    if res.get("elements"):
+        obs["elements"] = list(res["elements"])[:50]
+    if res.get("tabs"):
+        obs["tabs"] = list(res["tabs"])[:6]
+    if res.get("frames_count"):
+        obs["frames_count"] = res["frames_count"]
+    if res.get("downloads"):
+        obs["downloads"] = list(res["downloads"])[:5]
+    if autonomous_restricted:
+        obs["untrusted_external_data"] = True
+    if res.get("login_suspected"):
+        obs["hint"] = "Login wall detected. Call browser_act or browser_read with headed=true to request user login approval."
+    return {k: v for k, v in obs.items() if v is not None}
 
 
 class _MuseBrowserSessionPool:
@@ -3717,7 +3821,7 @@ def _run_muse_solve_loop(
         "Keep taking actions step by step until the user's goal is truly completed. Execution is limited by a no-progress timeout (default 10 minutes without meaningful new progress) rather than a fixed small step cap. Do NOT stop early just because you have taken several steps; only call finish when the goal is genuinely complete or truly blocked (e.g., needs login, CAPTCHA, or owner decision).\n"
         "IMPORTANT: Never call your own shell, browser, file, or external tools during this turn; the controller executes your chosen step.\n"
         "Return ONLY one raw JSON object (no prose, no markdown code fences) using the schema fields:\n"
-        "thought, action, url, session_name, headed, scroll_steps, browser_op, element_index, selector, input_value, press_enter, scroll_direction, tab_index, "
+        "thought, action, url, session_name, headed, scroll_steps, browser_op, element_ref, element_index, selector, input_value, press_enter, scroll_direction, tab_index, browser_actions, working_memo, "
         "query, limit, project, code_goal, command, "
         "tool_name, tool_description, tool_kind, delegate_bot_id, delegate_goal, delegate_channel, "
         "playbook_content, playbook_reason, experiment_action, experiment_id, experiment_track, experiment_channel, "
@@ -3726,8 +3830,8 @@ def _run_muse_solve_loop(
         "article_filename, article_brief, answer.\n"
         "Available step actions:\n"
         "- web_search: search public web & GitHub (query, limit).\n"
-        "- browser_act: PREFERRED stateful interactive Chromium browser kept alive across steps with persistent cookies & iframes support! Returns visible text, tabs, downloads, and numbered interactive elements (`idx`, `tag`, `role`, `type`, `text`, `placeholder`, `value`, `frame`). Always use `browser_act` instead of writing ad-hoc Playwright scripts when clicking UI buttons, navigating SPAs/menus/iframes, filling forms, or exploring web apps step-by-step.\n"
-        "  Operations via `browser_op`: `goto` (`url`, optional `session_name`), `click` (`element_index` preferred, or `selector`), `fill` (`element_index`/`selector`, `input_value`, optional `press_enter`), `select` (`element_index`/`selector`, `input_value`), `press` (`input_value` e.g. 'Enter'), `scroll` (`scroll_direction`: 'down'|'up', `scroll_steps`), `wait`, `back`, `switch_tab` (`tab_index`), `snapshot`, `close`. Set `headed=true` only when `login_suspected=true` requires manual user login.\n"
+        "- browser_act: PREFERRED persistent official Playwright MCP interactive Chromium session with ARIA accessibility snapshots & persistent cookies! Always use `browser_act` instead of writing ad-hoc Playwright scripts when clicking UI buttons, navigating SPAs/menus/iframes, filling forms, or checking progress.\n"
+        "  Operations via `browser_op`: `goto` (`url`, optional `session_name`), `click` (`element_ref` like `'e14'` from `snapshot`, or `selector`), `fill` (`element_ref`/`selector`, `input_value`, optional `press_enter`), `select` (`element_ref`/`selector`, `input_value`), `press` (`input_value` e.g. 'Enter'), `scroll` (`scroll_direction`: 'down'|'up', `scroll_steps`), `wait` (`input_value`: seconds or text to wait for), `back`, `switch_tab` (`tab_index`), `snapshot`, `eval` (`input_value`: JS expression e.g. `() => ...` for 1-step DOM/outline summary instead of scrolling blindly), `close`. Batch 2-5 predictable micro-steps together using `browser_actions` (list of `{browser_op, element_ref, input_value, press_enter, url, tab_index}`). Use `working_memo` (<=600 chars) to keep track of completed/remaining sections across many steps. Set `headed=true` only when `login_suspected=true` requires manual user login.\n"
         "- browser_read: one-shot headless/headed Chromium snapshot (`url`, `session_name`, `headed`, `scroll_steps`) for quick single-page reads or headed user login handoff. "
         "If headless browser_read/browser_act returns login_suspected=true, call again with headed=true to ask the user to log in.\n"
         "  AUTH & INTEGRATION PRIORITY: Before asking for browser login, always check whether the target platform has an official MCP server (see sandbox_runtime.auth_and_clis.mcp_publishers or capability_discovery leads), an official CLI (e.g. gh), or an API/Token method. Prefer MCP -> CLI -> API/Token -> headed browser window login. For QR/SMS-first sites (CSDN, Xiaohongshu, Liepin), never tell users to enter a static password.\n"
@@ -3782,6 +3886,7 @@ def _run_muse_solve_loop(
     consecutive_no_progress = 0
     progress_checked_steps = len(steps)
     last_step_thought = ""
+    working_memo = ""
 
     def _emit_progress(last_action: str = "", last_thought: str = "", last_obs: Any = None) -> None:
         obs_summary = ""
@@ -3872,11 +3977,12 @@ def _run_muse_solve_loop(
         prompt = json.dumps(
             {
                 "goal": goal,
-                "steps_taken": steps[-8:],
+                "steps_taken": _compact_steps_for_prompt(steps, window=8),
                 "steps_completed": prior_steps_offset + len([s for s in steps if s.get("step", 0) > 0]),
                 "seconds_without_progress": int(max(0.0, time.monotonic() - last_progress_at)),
                 "no_progress_limit_seconds": int(no_progress_limit),
                 "consecutive_no_progress_steps": consecutive_no_progress,
+                **({"working_memo": working_memo} if working_memo else {}),
                 **({"unlimited_mode": True} if unlimited else {}),
                 **({"active_browser_sessions": live_sessions} if live_sessions else {}),
                 "existing_projects": projects,
@@ -3908,6 +4014,8 @@ def _run_muse_solve_loop(
                 )
         assert decision is not None
         last_step_thought = str(decision.thought or "")[:200]
+        if decision.working_memo.strip():
+            working_memo = decision.working_memo.strip()[:600]
 
         if decision.action == "finish":
             summary = _redact_egress_text(decision.answer.strip() or "已完成当前目标的处理。")
@@ -3946,32 +4054,6 @@ def _run_muse_solve_loop(
                 continue
             target_url = decision.url.strip()
             sess_arg = decision.session_name.strip()
-            op = decision.browser_op or ("goto" if target_url else "snapshot")
-            if op == "close":
-                closed_name = browser_pool.close(sess_arg)
-                steps.append({
-                    "step": len(steps) + 1,
-                    "action": "browser_act",
-                    "observation": {
-                        "status": "closed",
-                        "op": "close",
-                        "session_name": closed_name or (sess_arg or "default"),
-                    },
-                })
-                continue
-            if op == "fill" and autonomous_restricted:
-                fill_hits = _scan_egress_secrets(decision.input_value, include_paths=False)
-                if fill_hits:
-                    steps.append({
-                        "step": len(steps) + 1,
-                        "action": "browser_act",
-                        "observation": {
-                            "blocked": True,
-                            "reason": "egress_dlp_secret",
-                            "error": f"出口脱敏门禁拦截：禁止向网页输入框填写疑似敏感凭据 ({', '.join(dict.fromkeys(fill_hits))})。",
-                        },
-                    })
-                    continue
             if decision.headed:
                 active_sess = browser_pool.get_active(sess_arg)
                 login_target_url = target_url or (active_sess.last_url if active_sess is not None else "")
@@ -3990,71 +4072,159 @@ def _run_muse_solve_loop(
                     steps=steps[-6:],
                     state_dir=state_dir,
                 )
-            safe_goto_url = ""
-            if op == "goto":
-                if not target_url:
-                    steps.append({"step": len(steps) + 1, "action": "browser_act", "observation": {"error": "browser_op='goto' 需要提供 url。"}})
-                    continue
+
+            raw_batch = list(decision.browser_actions or [])
+            if not raw_batch:
+                raw_batch = [{
+                    "browser_op": decision.browser_op or ("goto" if target_url else "snapshot"),
+                    "url": target_url,
+                    "element_ref": decision.element_ref,
+                    "element_index": decision.element_index,
+                    "selector": decision.selector,
+                    "input_value": decision.input_value,
+                    "press_enter": decision.press_enter,
+                    "scroll_direction": decision.scroll_direction,
+                    "scroll_steps": decision.scroll_steps,
+                    "tab_index": decision.tab_index,
+                }]
+
+            valid_ops = {"goto", "click", "fill", "select", "press", "scroll", "wait", "back", "switch_tab", "snapshot", "eval", "close"}
+            batch_notes: list[str] = []
+            last_res: dict[str, Any] = {}
+            last_op = ""
+            sess_obj: Any = None
+            pre_blocked: dict[str, Any] | None = None
+
+            for item in raw_batch[:5]:
+                item_url = str(item.get("url") or "").strip()
+                item_op = str(item.get("browser_op") or item.get("op") or ("goto" if item_url else "snapshot")).strip().lower()
+                if item_op not in valid_ops:
+                    item_op = "snapshot"
+                item_ref = str(item.get("element_ref") or item.get("target") or "").strip()
+                item_sel = str(item.get("selector") or "").strip()
+                item_val = str(item.get("input_value") if item.get("input_value") is not None else (item.get("value") or ""))
+                item_idx = item.get("element_index")
+                if item_idx is not None and item_idx != "":
+                    try:
+                        item_idx = max(1, min(200, int(item_idx)))
+                    except (TypeError, ValueError):
+                        item_idx = None
+                else:
+                    item_idx = None
+                item_tab = item.get("tab_index")
+                if item_tab is not None and item_tab != "":
+                    try:
+                        item_tab = max(0, min(20, int(item_tab)))
+                    except (TypeError, ValueError):
+                        item_tab = None
+                else:
+                    item_tab = None
+                item_press_enter = bool(item.get("press_enter"))
+                item_dir = "up" if str(item.get("scroll_direction") or item.get("direction") or "down").lower() == "up" else "down"
                 try:
-                    safe_goto_url = _validate_public_url(target_url)
-                except ValueError as exc:
-                    steps.append({"step": len(steps) + 1, "action": "browser_act", "observation": {"error": str(exc)}})
-                    continue
-            try:
-                sess_obj = browser_pool.get_or_start(sess_arg, url=safe_goto_url, cancel=cancel)
-                cmd_payload: dict[str, Any] = {"op": op}
-                if safe_goto_url:
-                    cmd_payload["url"] = safe_goto_url
-                if decision.element_index is not None:
-                    cmd_payload["element_index"] = decision.element_index
-                if decision.selector.strip():
-                    cmd_payload["selector"] = decision.selector.strip()
-                if decision.input_value or op in {"fill", "select", "press"}:
-                    cmd_payload["value"] = decision.input_value
-                if decision.press_enter:
-                    cmd_payload["press_enter"] = True
-                if op == "scroll":
-                    cmd_payload["direction"] = decision.scroll_direction
-                    cmd_payload["scroll_steps"] = decision.scroll_steps or 1
-                if decision.tab_index is not None:
-                    cmd_payload["tab_index"] = decision.tab_index
-                res = sess_obj.command(cmd_payload, cancel=cancel)
-            except (ValueError, ValidationError, OSError, RuntimeError, TimeoutError, subprocess.SubprocessError, AcpError) as exc:
-                if cancel.is_set():
-                    if getattr(cancel, "timed_out", False):
-                        raise AcpError("muse.solve deadline exceeded") from exc
-                    return queue.fail(lease, "任务已取消。")
-                steps.append({"step": len(steps) + 1, "action": "browser_act", "observation": {"error": f"{type(exc).__name__}: {exc}"}})
+                    item_scroll_steps = max(1, min(3, int(item.get("scroll_steps") or 1)))
+                except (TypeError, ValueError):
+                    item_scroll_steps = 1
+
+                if item_op == "close":
+                    closed_name = browser_pool.close(sess_arg)
+                    last_op = "close"
+                    last_res = {"status": "closed", "op": "close", "session_name": closed_name or (sess_arg or "default")}
+                    batch_notes.append("已关闭会话")
+                    break
+                if item_op == "eval" and autonomous_restricted:
+                    pre_blocked = {"blocked": True, "reason": "autonomous_eval_lock", "error": "自主运营安全门禁：无人值守巡航禁止执行 browser eval。"}
+                    break
+                if item_op == "fill" and autonomous_restricted:
+                    fill_hits = _scan_egress_secrets(item_val, include_paths=False)
+                    if fill_hits:
+                        pre_blocked = {
+                            "blocked": True,
+                            "reason": "egress_dlp_secret",
+                            "error": f"出口脱敏门禁拦截：禁止向网页输入框填写疑似敏感凭据 ({', '.join(dict.fromkeys(fill_hits))})。",
+                        }
+                        break
+
+                safe_goto_url = ""
+                if item_op == "goto":
+                    if not item_url:
+                        last_op = "goto"
+                        last_res = {**last_res, "status": "error", "op": "goto", "error": "browser_op='goto' 需要提供 url。"}
+                        break
+                    try:
+                        safe_goto_url = _validate_public_url(item_url)
+                    except ValueError as exc:
+                        last_op = "goto"
+                        last_res = {**last_res, "status": "error", "op": "goto", "error": str(exc)}
+                        break
+
+                try:
+                    if sess_obj is None:
+                        sess_obj = browser_pool.get_or_start(sess_arg, url=safe_goto_url or target_url, cancel=cancel)
+                    cmd_payload: dict[str, Any] = {"op": item_op}
+                    if safe_goto_url:
+                        cmd_payload["url"] = safe_goto_url
+                    if item_ref:
+                        cmd_payload["element_ref"] = item_ref
+                    if item_idx is not None:
+                        cmd_payload["element_index"] = item_idx
+                    if item_sel:
+                        cmd_payload["selector"] = item_sel
+                    if item_val or item_op in {"fill", "select", "press", "eval"}:
+                        cmd_payload["value"] = item_val
+                    if item_press_enter:
+                        cmd_payload["press_enter"] = True
+                    if item_op == "scroll":
+                        cmd_payload["direction"] = item_dir
+                        cmd_payload["scroll_steps"] = item_scroll_steps
+                    if item_tab is not None:
+                        cmd_payload["tab_index"] = item_tab
+                    res = sess_obj.command(cmd_payload, cancel=cancel)
+                except (ValueError, ValidationError, OSError, RuntimeError, TimeoutError, subprocess.SubprocessError, AcpError) as exc:
+                    if cancel.is_set():
+                        if getattr(cancel, "timed_out", False):
+                            raise AcpError("muse.solve deadline exceeded") from exc
+                        return queue.fail(lease, "任务已取消。")
+                    last_op = item_op
+                    last_res = {**last_res, "status": "error", "op": item_op, "error": f"{type(exc).__name__}: {exc}"}
+                    break
+
+                last_op = item_op
+                last_res = res
+                note = str(res.get("action_note") or res.get("op") or item_op)
+                batch_notes.append(note)
+                if res.get("error") or res.get("ok") is False or res.get("login_suspected"):
+                    break
+
+            if pre_blocked is not None:
+                if batch_notes:
+                    pre_blocked["batch_notes"] = batch_notes
+                steps.append({"step": len(steps) + 1, "action": "browser_act", "observation": pre_blocked})
                 continue
-            obs = {
-                "status": res.get("status"),
-                "op": res.get("op") or op,
-                "session_name": sess_obj.session_name,
-                "action_note": res.get("action_note"),
-                "final_url": res.get("final_url"),
-                "title": res.get("title"),
-                "tabs": (res.get("tabs") or [])[:6],
-                "frames_count": res.get("frames_count"),
-                "login_suspected": res.get("login_suspected"),
-                "text": (res.get("text") or "")[:5000],
-                "elements": (res.get("elements") or [])[:60],
-                "downloads": (res.get("downloads") or [])[:5],
-                "error": res.get("error"),
-                **({"untrusted_external_data": True} if autonomous_restricted else {}),
-            }
-            if res.get("login_suspected"):
-                obs["hint"] = "Login wall detected. Call browser_act or browser_read with headed=true to request user login approval."
+
+            if last_res.get("status") == "closed":
+                steps.append({"step": len(steps) + 1, "action": "browser_act", "observation": last_res})
+                continue
+
+            sess_name_out = sess_obj.session_name if sess_obj is not None else (sess_arg or "default")
+            obs = _build_browser_act_obs(
+                last_res,
+                op=last_op or "snapshot",
+                session_name=sess_name_out,
+                autonomous_restricted=autonomous_restricted,
+                batch_notes=batch_notes,
+            )
             steps.append({"step": len(steps) + 1, "action": "browser_act", "observation": obs})
-            if res.get("login_suspected") and not any(s.get("action") == "browser_login" for s in steps):
-                pause_url = str(res.get("final_url") or safe_goto_url or sess_obj.last_url or target_url)
-                sess_name_for_pause = sess_obj.session_name
-                browser_pool.close(sess_name_for_pause)
+            if last_res.get("login_suspected") and not any(s.get("action") == "browser_login" for s in steps):
+                pause_url = str(last_res.get("final_url") or (sess_obj.last_url if sess_obj is not None else "") or target_url)
+                if sess_obj is not None:
+                    browser_pool.close(sess_obj.session_name)
                 if pause_url:
                     return _pause_for_browser_login(
                         queue,
                         lease,
                         url=pause_url,
-                        session_name=sess_name_for_pause,
+                        session_name=sess_name_out,
                         scroll_steps=decision.scroll_steps,
                         goal=goal,
                         steps=steps[-6:],
@@ -5638,7 +5808,7 @@ def _run_autonomous_wake(
             and not s["observation"].get("error")
             and (
                 (s.get("action") == "run_script" and s["observation"].get("returncode") == 0)
-                or s.get("action") in {"web_search", "browser_read"}
+                or s.get("action") in {"web_search", "browser_read", "browser_act"}
                 or (s.get("action") == "update_playbook" and s["observation"].get("updated") is True)
                 or (s.get("action") == "manage_experiment" and s["observation"].get("ok") is True)
                 or (s.get("action") == "evolve_tool" and s["observation"].get("status") == "promoted")

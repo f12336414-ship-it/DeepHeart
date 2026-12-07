@@ -3097,6 +3097,172 @@ def test_muse_solve_limit_lift_rejection_max_duration_and_autonomous_cap(tmp_pat
     assert res_auto.status == "completed"
 
 
+def test_playwright_mcp_parser_compacting_and_step_batch_validation(tmp_path):
+    from deepheart.capabilities.browser.playwright_mcp_session import _parse_mcp_tool_output
+    from deepheart.workflows.muse import MuseSolveStep, _compact_steps_for_prompt
+
+    # 1. File-linked snapshot + inline YAML + eval Result
+    yml_file = tmp_path / "page-123.yml"
+    yml_file.write_text('- generic [ref=e1]:\n  - textbox "Name" [ref=e2]\n  - button "Apply" [ref=e3]\n', encoding="utf-8")
+    raw_file_md = (
+        "### Page\n"
+        "- Page URL: https://example.org/app\n"
+        "- Page Title: App Portal\n"
+        "### Snapshot\n"
+        f"- [Snapshot]({yml_file.name})\n"
+    )
+    parsed = _parse_mcp_tool_output(raw_file_md, output_dir=tmp_path)
+    assert parsed["backend"] == "playwright_mcp"
+    assert parsed["final_url"] == "https://example.org/app"
+    assert parsed["title"] == "App Portal"
+    assert parsed["login_suspected"] is False
+    assert "button \"Apply\" [ref=e3]" in parsed["snapshot"]
+    assert [e["ref"] for e in parsed["elements"]] == ["e2", "e3"]
+
+    raw_inline = (
+        "### Result\n42\n"
+        "### Page\n- Page URL: https://example.org/login\n- Page Title: Sign In\n"
+        "### Snapshot\n```yaml\n- textbox \"Password\" [ref=e9]\n```\n"
+    )
+    parsed_login = _parse_mcp_tool_output(raw_inline)
+    assert parsed_login["eval_result"] == "42"
+    assert parsed_login["login_suspected"] is True
+
+    # 2. _compact_steps_for_prompt strips old snapshot/text while keeping latest full observation
+    steps = [
+        {"step": 1, "action": "browser_act", "observation": {"status": "completed", "op": "goto", "final_url": "https://a.test", "snapshot": "S" * 3000, "text": "T" * 2000}},
+        {"step": 2, "action": "browser_act", "observation": {"status": "completed", "op": "click", "action_note": "已点击 e3", "final_url": "https://b.test", "snapshot": "LATEST_SNAP", "text": "LATEST_TEXT"}},
+    ]
+    compact = _compact_steps_for_prompt(steps, window=8)
+    assert "snapshot" not in compact[0]["observation"]
+    assert "text" not in compact[0]["observation"]
+    assert compact[0]["observation"]["final_url"] == "https://a.test"
+    assert compact[1]["observation"]["snapshot"] == "LATEST_SNAP"
+
+    # 3. MuseSolveStep coercion for batching, element_ref, eval, working_memo
+    step = MuseSolveStep(
+        action="browser_act",
+        browser_op="EVAL",
+        element_ref="e14",
+        working_memo="m" * 900,
+        browser_actions=[{"browser_op": "click", "element_ref": f"e{i}"} for i in range(8)],
+    )
+    assert step.browser_op == "eval"
+    assert step.element_ref == "e14"
+    assert len(step.working_memo) == 600
+    assert len(step.browser_actions) == 5
+
+
+def test_muse_solve_browser_act_batch_memo_and_autonomous_productive_ok(tmp_path, monkeypatch):
+    from deepheart.scheduling.notifications import Notifications
+    from deepheart.workflows import muse as muse_mod
+    from deepheart.workflows.muse import MuseSolveStep
+
+    channels, _store, binding = _bind_qq(tmp_path)
+    monkeypatch.setattr(muse_mod, "_validate_public_url", lambda url: url)
+
+    commands_seen = []
+
+    class FakeMcpSession:
+        backend = "playwright_mcp"
+
+        def __init__(self, state_dir, session_name: str, *, expected_auth_cookies=None):
+            self.session_name = session_name
+            self.last_url = ""
+            self.last_title = ""
+            self.closed = False
+
+        def start(self, *, timeout: float = 30.0, cancel=None) -> None:
+            pass
+
+        def command(self, payload, *, timeout: float = 35.0, cancel=None):
+            commands_seen.append(payload)
+            op = payload.get("op")
+            if op == "goto":
+                self.last_url = payload["url"]
+                self.last_title = "Batch Page"
+            return {
+                "ok": True,
+                "status": "completed",
+                "backend": "playwright_mcp",
+                "op": op,
+                "action_note": f"{op}:{payload.get('element_ref') or payload.get('url') or ''}",
+                "final_url": self.last_url,
+                "title": self.last_title,
+                "snapshot": f"- generic [ref=e1]: step {len(commands_seen)}",
+                "login_suspected": False,
+            }
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(muse_mod, "_create_muse_browser_session", lambda state_dir, session_name, expected_auth_cookies=None: FakeMcpSession(state_dir, session_name, expected_auth_cookies=expected_auth_cookies))
+
+    # 1. Batch execution + working_memo persistence across turns
+    prompts = []
+
+    def fake_batch(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        p = json.loads(prompt)
+        prompts.append(p)
+        n = int(p.get("steps_completed", 0))
+        if n == 0:
+            return MuseSolveStep(
+                action="browser_act",
+                working_memo="Checked module 1; doing module 2",
+                browser_actions=[
+                    {"browser_op": "goto", "url": "https://example.org/batch"},
+                    {"browser_op": "fill", "element_ref": "e2", "input_value": "Alice"},
+                    {"browser_op": "click", "element_ref": "e3"},
+                ],
+            )
+        return MuseSolveStep(action="finish", answer="批处理完成")
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_batch)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "批处理测试",
+        "tool_call": {"tool": "muse.solve", "arguments": {"goal": "批处理测试"}},
+    }, task_id="muse-mcp-batch", pool="light")
+    res_batch = CodingWorker(tmp_path, "w-mcp-batch", lambda: None, pool="light", sweep_background=False).run_once()
+    assert res_batch is not None and res_batch.status == "completed"
+    assert [c["op"] for c in commands_seen] == ["goto", "fill", "click"]
+    assert commands_seen[2]["element_ref"] == "e3"
+    assert len(res_batch.result["steps"][0]["observation"]["batch_notes"]) == 3
+    assert prompts[1]["working_memo"] == "Checked module 1; doing module 2"
+
+    # 2. Autonomous heartbeat using browser_act after a blocked step marks productive_ok=True (no false DLP push)
+    commands_seen.clear()
+    muse = MuseStore(tmp_path)
+    hb = muse.upsert_heartbeat("analyst", "自主探索", 30, binding=binding, channel="qq", mode="autonomous", now=time.time() - 2000)
+
+    def fake_hb(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "muse-autonomous-wake":
+            from deepheart.workflows.muse import _AutonomousWakeDecision
+            return _AutonomousWakeDecision(should_act=True, action_type="research", reason="check", goal="巡航调研", delay_minutes=30)
+        p = json.loads(prompt)
+        n = int(p.get("steps_completed", 0))
+        if n == 0:
+            return MuseSolveStep(action="run_script", project="demo", command=["bash", "-lc", "echo hi"])
+        if n == 1:
+            return MuseSolveStep(action="browser_act", browser_op="goto", url="https://example.org/research")
+        return MuseSolveStep(action="finish", answer="调研完毕")
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_hb)
+    channels.queue.submit({
+        "kind": "muse_heartbeat",
+        "bot_id": "analyst",
+        "heartbeat_id": hb["id"],
+        "request": "自主探索",
+    }, task_id="muse-hb-bact", pool="light")
+    hb_res = CodingWorker(tmp_path, "w-hb-bact", lambda: None, pool="light", sweep_background=False).run_once()
+    assert hb_res is not None and hb_res.status == "completed"
+    # Verify NO "自主运营安全门禁已拦截" push was emitted because browser_act succeeded
+    pending_notices = Notifications(tmp_path).pending(time.time() + 10, "notifications")
+    assert all("自主运营安全门禁已拦截" not in str(n) for n in pending_notices)
+
+
+
 
 
 
