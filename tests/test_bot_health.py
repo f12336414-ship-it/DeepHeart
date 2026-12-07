@@ -1009,6 +1009,18 @@ def test_acp_pass_clears_stale_model_and_quota_incidents_and_prevents_reopen(tmp
     assert r3["sick_count"] == 0
     assert r3["open_incidents"] == 0
 
+    # 4) WebControlService.office_live() also exits 'error' state cleanly after ACP recovery
+    from deepheart.entrypoints.web.service import WebControlService
+    svc = WebControlService(tmp_path, stores=stores)
+    try:
+        snap = svc.office_live(now=time.time())
+        assert snap["summary"]["error"] == 0
+        assert snap["summary"]["sick"] == 0
+        dafeiyu_snap = next(b for b in snap["bots"] if b["bot_id"] == "dafeiyu")
+        assert dafeiyu_snap["state"] != "error"
+    finally:
+        svc.close()
+
 
 
 

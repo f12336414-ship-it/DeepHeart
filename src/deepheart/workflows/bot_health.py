@@ -400,8 +400,10 @@ def resolve_acp_recovered_incidents(
     allowed = {b.strip() for b in bot_ids if b and b.strip()} if bot_ids is not None else None
     muse_store = MuseStore(state_dir)
     resolved_count = 0
+    recovered_bots: set[str] = set()
     for inc in muse_store.list_health_incidents(include_resolved=False, limit=200):
-        if allowed is not None and str(inc.get("bot_id") or "") not in allowed:
+        bid = str(inc.get("bot_id") or "")
+        if allowed is not None and bid not in allowed:
             continue
         err_code = str(inc.get("error_code") or "")
         src_kind = str(inc.get("source_kind") or "")
@@ -417,6 +419,38 @@ def resolve_acp_recovered_incidents(
             continue
         if muse_store.resolve_health_incident(str(inc["incident_key"]), now=ts) is not None:
             resolved_count += 1
+            if bid:
+                recovered_bots.add(bid)
+
+    for hb in muse_store.list_heartbeats():
+        bid = str(hb.get("bot_id") or "")
+        if not bid or (allowed is not None and bid not in allowed) or not hb.get("enabled"):
+            continue
+        last_status = str(hb.get("last_status") or "")
+        last_sum = str(hb.get("last_summary") or "")
+        last_run = float(hb.get("last_run_at") or 0.0)
+        is_acp_hb = last_status in {"failed", "timeout"} and (
+            _is_quota_failure(last_sum) or _is_acp_or_model_failure(last_sum)
+        )
+        if not is_acp_hb and bid not in recovered_bots:
+            continue
+        recent_acts = muse_store.recent_activities(bid, limit=3)
+        already_ok = any(
+            act.get("status") == "ok"
+            and act.get("action_type") == "health_ok"
+            and float(act.get("created_at") or 0.0) >= last_run
+            for act in recent_acts
+        )
+        if not already_ok:
+            muse_store.log_activity(
+                bid,
+                heartbeat_id=str(hb.get("id") or "") or None,
+                action_type="health_ok",
+                goal="ACP 验证通过",
+                status="ok",
+                summary="ACP 授权/握手验证已通过，历史模型异常已恢复。",
+                now=ts,
+            )
     return resolved_count
 
 

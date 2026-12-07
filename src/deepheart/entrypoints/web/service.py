@@ -1001,6 +1001,12 @@ class WebControlService:
                 tasks_by_bot.setdefault(primary, []).append((task, reports[task.task_id]))
 
         has_muse_db = (self.state_dir / "muse.sqlite").is_file()
+        from deepheart.workflows.bot_health import (
+            _is_acp_or_model_failure,
+            _is_quota_failure,
+            _latest_acp_verified_at,
+        )
+        acp_verified_at = _latest_acp_verified_at(self.state_dir)
         muse_store = MuseStore(self.state_dir) if has_muse_db else None
         heartbeats_by_bot: dict[str, dict[str, Any]] = {}
         custom_tool_counts: Counter[str] = Counter()
@@ -1273,6 +1279,31 @@ class WebControlService:
                 end_h = int(hb["active_end_hour"]) if hb.get("active_end_hour") is not None else 23
                 last_status = str(hb.get("last_status") or "")
                 last_run_at = float(hb["last_run_at"]) if hb.get("last_run_at") is not None else None
+                hb_sum = str(hb.get("last_summary") or "")
+                hb_resolved_inc = muse_store.get_health_incident(f"hb:{card.bot_id}") if muse_store is not None else None
+                has_open_hb_inc = any(
+                    inc.get("source_kind") == "heartbeat"
+                    for inc in open_incidents_by_bot.get(card.bot_id, [])
+                )
+                hb_recovered_by_act = any(
+                    act.get("status") == "ok"
+                    and act.get("action_type") in {"evolve", "health_ok"}
+                    and float(act.get("created_at") or 0.0) >= (last_run_at or 0.0)
+                    for act in recent_acts
+                )
+                hb_recovered_by_acp = bool(
+                    (_is_quota_failure(hb_sum) or _is_acp_or_model_failure(hb_sum))
+                    and acp_verified_at is not None
+                    and (last_run_at is None or acp_verified_at >= last_run_at)
+                )
+                hb_recovered_by_resolve = bool(
+                    hb_resolved_inc is not None
+                    and hb_resolved_inc.get("status") == "resolved"
+                    and float(hb_resolved_inc.get("resolved_at") or 0.0) >= (last_run_at or 0.0)
+                )
+                hb_error_cleared = (not has_open_hb_inc) and (
+                    hb_recovered_by_act or hb_recovered_by_acp or hb_recovered_by_resolve
+                )
                 if hb.get("mode") == "autonomous" and (
                     not _in_active_hours(local_dt.hour, start_h, end_h) or last_status == "sleep"
                 ):
@@ -1284,18 +1315,7 @@ class WebControlService:
                 elif (
                     last_status in {"script_error", "timeout", "failed", "blocked_dlp"}
                     and (last_run_at is None or ts - last_run_at <= 7200)
-                    and not (
-                        any(
-                            act.get("status") == "ok"
-                            and act.get("action_type") in {"evolve", "health_ok"}
-                            and float(act.get("created_at") or 0.0) >= (last_run_at or 0.0)
-                            for act in recent_acts
-                        )
-                        and not any(
-                            inc.get("source_kind") == "heartbeat"
-                            for inc in open_incidents_by_bot.get(card.bot_id, [])
-                        )
-                    )
+                    and not hb_error_cleared
                 ):
                     state = "error"
                     zone = "workshop"
