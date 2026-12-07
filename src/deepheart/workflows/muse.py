@@ -2243,7 +2243,7 @@ class MuseSolveStep(BaseModel):
         "request_approval",
         "finish",
     ]
-    thought: str = Field(default="", max_length=400)
+    thought: str = Field(default="", max_length=1200)
     query: str = Field(default="", max_length=256)
     limit: int = Field(default=5, ge=1, le=8)
     url: str = Field(default="", max_length=2048)
@@ -2294,33 +2294,6 @@ class MuseSolveStep(BaseModel):
     article_brief: str = Field(default="", max_length=2000)
     answer: str = Field(default="", max_length=3000)
 
-
-class _DraftArticleOutput(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    title: str = Field(min_length=5, max_length=100)
-    summary: str = Field(min_length=20, max_length=256)
-    tags: list[str] = Field(min_length=1, max_length=3)
-    markdown: str = Field(min_length=1200, max_length=25000)
-
-
-_OWNER_DIRECTIVE_RE = re.compile(
-    r"(?i)(?:系列|连载|分[成为]?几章|第\s*\d+\s*章|从\s*0\s*到\s*1|教程|持续|陆续|长期|待办|backlog|series|chapters)"
-)
-
-
-def _maybe_capture_owner_directive(muse_store: MuseStore, bot_id: str, request_text: str) -> dict[str, Any] | None:
-    clean_req = _redact_egress_text(str(request_text or "")).strip()
-    if len(clean_req) < 10 or not _OWNER_DIRECTIVE_RE.search(clean_req):
-        return None
-    first_line = next((line.strip() for line in clean_req.splitlines() if line.strip()), clean_req)
-    return muse_store.upsert_backlog_item(
-        bot_id,
-        title=first_line[:120],
-        details=clean_req[:1000],
-        priority=5,
-        source="owner_chat",
-    )
-
     @field_validator(
         "thought", "query", "url", "session_name", "project", "code_goal",
         "tool_name", "tool_description", "delegate_bot_id", "delegate_goal", "delegate_channel",
@@ -2328,6 +2301,9 @@ def _maybe_capture_owner_directive(muse_store: MuseStore, bot_id: str, request_t
         "playbook_content", "playbook_reason",
         "experiment_id", "experiment_track", "experiment_channel",
         "experiment_hypothesis", "experiment_criteria", "experiment_verdict",
+        "backlog_item_id", "backlog_series_key", "backlog_title", "backlog_details",
+        "backlog_external_ref", "backlog_result_note",
+        "article_filename", "article_brief",
         "answer",
         mode="before",
     )
@@ -2335,13 +2311,16 @@ def _maybe_capture_owner_directive(muse_store: MuseStore, bot_id: str, request_t
     def _coerce_str(cls, value: Any, info: Any) -> str:
         text = "" if value is None else str(value)
         bounds = {
-            "thought": 400, "query": 256, "url": 2048, "session_name": 49,
+            "thought": 1200, "query": 256, "url": 2048, "session_name": 49,
             "project": 49, "code_goal": 2000, "tool_name": 49, "tool_description": 200,
             "delegate_bot_id": 64, "delegate_goal": 1200, "delegate_channel": 48,
             "service_name": 49, "heartbeat_prompt": 1000, "playbook_content": 4000,
             "playbook_reason": 300,
             "experiment_id": 40, "experiment_track": 80, "experiment_channel": 32,
             "experiment_hypothesis": 400, "experiment_criteria": 300, "experiment_verdict": 400,
+            "backlog_item_id": 40, "backlog_series_key": 64, "backlog_title": 200,
+            "backlog_details": 1200, "backlog_external_ref": 512, "backlog_result_note": 400,
+            "article_filename": 80, "article_brief": 2000,
             "answer": 3000,
         }
         limit = bounds.get(getattr(info, "field_name", ""))
@@ -2447,10 +2426,54 @@ def _maybe_capture_owner_directive(muse_store: MuseStore, bot_id: str, request_t
             return 5
         return max(2, min(50, int(value)))
 
+    @field_validator("backlog_action", mode="before")
+    @classmethod
+    def _coerce_backlog_action(cls, value: Any) -> str:
+        return value if value in {"upsert", "update"} else ""
+
+    @field_validator("backlog_status", mode="before")
+    @classmethod
+    def _coerce_backlog_status(cls, value: Any) -> str:
+        return value if value in {"pending", "in_progress", "draft", "done", "cancelled"} else ""
+
+    @field_validator("backlog_priority", mode="before")
+    @classmethod
+    def _clamp_backlog_priority(cls, value: Any) -> int:
+        if value is None or value == "":
+            return 10
+        return max(1, min(100, int(value)))
+
     @field_validator("command", mode="before")
     @classmethod
     def _coerce_cmd(cls, value: Any) -> list[str]:
-        return _normalize_command(value, max_items=16)
+        return _normalize_command(value, max_items=24)
+
+
+class _DraftArticleOutput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    title: str = Field(min_length=5, max_length=100)
+    summary: str = Field(min_length=20, max_length=256)
+    tags: list[str] = Field(min_length=1, max_length=3)
+    markdown: str = Field(min_length=1200, max_length=25000)
+
+
+_OWNER_DIRECTIVE_RE = re.compile(
+    r"(?i)(?:系列|连载|分[成为]?几章|第\s*\d+\s*章|从\s*0\s*到\s*1|教程|持续|陆续|长期|待办|backlog|series|chapters)"
+)
+
+
+def _maybe_capture_owner_directive(muse_store: MuseStore, bot_id: str, request_text: str) -> dict[str, Any] | None:
+    clean_req = _redact_egress_text(str(request_text or "")).strip()
+    if len(clean_req) < 10 or not _OWNER_DIRECTIVE_RE.search(clean_req):
+        return None
+    first_line = next((line.strip() for line in clean_req.splitlines() if line.strip()), clean_req)
+    return muse_store.upsert_backlog_item(
+        bot_id,
+        title=first_line[:120],
+        details=clean_req[:1000],
+        priority=5,
+        source="owner_chat",
+    )
 
 
 _COMPACT_COUNT_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*([KMBkmb]|万|千|亿)?")
@@ -3289,12 +3312,13 @@ def _run_muse_solve_impl(
                     MuseSolveStep, step_system, prompt, cancel, adapter, stage="muse-solve", long_form=False
                 )
                 break
-            except (ValueError, ValidationError):
+            except (ValueError, ValidationError) as exc:
                 if parse_try == 1:
                     raise
                 step_system = (
                     system
                     + "\nPrevious output was not valid JSON. Return ONLY one raw JSON object with fields thought and action."
+                    + f" Validation issue: {str(exc)[:240]}"
                 )
         assert decision is not None
 

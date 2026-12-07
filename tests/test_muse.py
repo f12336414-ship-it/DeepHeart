@@ -2585,6 +2585,28 @@ def test_muse_solve_continues_past_legacy_step_cap_and_stops_on_no_progress(tmp_
     assert "无新进展" in stalled.result.get("summary", "")
 
 
+def test_muse_solve_step_validators_truncate_long_fields_and_coerce_inputs():
+    from deepheart.workflows.muse import MuseSolveStep
+
+    step = MuseSolveStep(
+        action="manage_backlog",
+        thought="t" * 2000,
+        answer="a" * 5000,
+        article_brief="b" * 3000,
+        command="script.py --flag",
+        backlog_action="bad",
+        backlog_status="bad",
+        backlog_priority=999,
+    )
+    assert len(step.thought) == 1200
+    assert len(step.answer) == 3000
+    assert len(step.article_brief) == 2000
+    assert step.command == [sys.executable, "script.py", "--flag"]
+    assert step.backlog_action == ""
+    assert step.backlog_status == ""
+    assert step.backlog_priority == 100
+
+
 
 
 
