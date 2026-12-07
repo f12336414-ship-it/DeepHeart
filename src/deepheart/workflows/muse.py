@@ -2368,6 +2368,7 @@ class MuseSolveStep(BaseModel):
         "switch_tab",
         "snapshot",
         "eval",
+        "run_code",
         "close",
     ] = ""
     element_ref: str = Field(default="", max_length=64)
@@ -2465,7 +2466,7 @@ class MuseSolveStep(BaseModel):
     @classmethod
     def _coerce_browser_op(cls, value: Any) -> str:
         raw = str(value or "").strip().lower()
-        return raw if raw in {"goto", "click", "fill", "select", "press", "scroll", "wait", "back", "switch_tab", "snapshot", "eval", "close"} else ""
+        return raw if raw in {"goto", "click", "fill", "select", "press", "scroll", "wait", "back", "switch_tab", "snapshot", "eval", "run_code", "close"} else ""
 
     @field_validator("browser_actions", mode="before")
     @classmethod
@@ -3831,7 +3832,7 @@ def _run_muse_solve_loop(
         "Available step actions:\n"
         "- web_search: search public web & GitHub (query, limit).\n"
         "- browser_act: PREFERRED persistent official Playwright MCP interactive Chromium session with ARIA accessibility snapshots & persistent cookies! Always use `browser_act` instead of writing ad-hoc Playwright scripts when clicking UI buttons, navigating SPAs/menus/iframes, filling forms, or checking progress.\n"
-        "  Operations via `browser_op`: `goto` (`url`, optional `session_name`), `click` (`element_ref` like `'e14'` from `snapshot`, or `selector`), `fill` (`element_ref`/`selector`, `input_value`, optional `press_enter`), `select` (`element_ref`/`selector`, `input_value`), `press` (`input_value` e.g. 'Enter'), `scroll` (`scroll_direction`: 'down'|'up', `scroll_steps`), `wait` (`input_value`: seconds or text to wait for), `back`, `switch_tab` (`tab_index`), `snapshot`, `eval` (`input_value`: JS expression e.g. `() => ...` for 1-step DOM/outline summary instead of scrolling blindly), `close`. Batch 2-5 predictable micro-steps together using `browser_actions` (list of `{browser_op, element_ref, input_value, press_enter, url, tab_index}`). Use `working_memo` (<=600 chars) to keep track of completed/remaining sections across many steps. Set `headed=true` only when `login_suspected=true` requires manual user login.\n"
+        "  Operations via `browser_op`: `goto` (`url`, optional `session_name`), `click` (`element_ref` like `'e14'` from `snapshot`, or `selector`), `fill` (`element_ref`/`selector`, `input_value`, optional `press_enter`), `select` (`element_ref`/`selector`, `input_value`), `press` (`input_value` e.g. 'Enter'), `scroll` (`scroll_direction`: 'down'|'up', `scroll_steps`), `wait` (`input_value`: seconds or text to wait for), `back`, `switch_tab` (`tab_index`), `snapshot`, `eval` (`input_value`: JS expression), `run_code` (`input_value`: `async (page) => { ... }` hot-session Playwright code directly on the live page for multi-step same-page forms/iframes in 1 turn!), `close`. Batch 2-5 predictable micro-steps together using `browser_actions` (list of `{browser_op, element_ref, input_value, press_enter, url, tab_index}`) — NEVER append a redundant `snapshot` at the end of a batch because every action already returns the latest snapshot. Use `working_memo` (<=600 chars) to keep track of completed/remaining sections across many steps. Set `headed=true` only when `login_suspected=true` requires manual user login.\n"
         "- browser_read: one-shot headless/headed Chromium snapshot (`url`, `session_name`, `headed`, `scroll_steps`) for quick single-page reads or headed user login handoff. "
         "If headless browser_read/browser_act returns login_suspected=true, call again with headed=true to ask the user to log in.\n"
         "  AUTH & INTEGRATION PRIORITY: Before asking for browser login, always check whether the target platform has an official MCP server (see sandbox_runtime.auth_and_clis.mcp_publishers or capability_discovery leads), an official CLI (e.g. gh), or an API/Token method. Prefer MCP -> CLI -> API/Token -> headed browser window login. For QR/SMS-first sites (CSDN, Xiaohongshu, Liepin), never tell users to enter a static password.\n"
@@ -4088,7 +4089,7 @@ def _run_muse_solve_loop(
                     "tab_index": decision.tab_index,
                 }]
 
-            valid_ops = {"goto", "click", "fill", "select", "press", "scroll", "wait", "back", "switch_tab", "snapshot", "eval", "close"}
+            valid_ops = {"goto", "click", "fill", "select", "press", "scroll", "wait", "back", "switch_tab", "snapshot", "eval", "run_code", "close"}
             batch_notes: list[str] = []
             last_res: dict[str, Any] = {}
             last_op = ""
@@ -4132,8 +4133,8 @@ def _run_muse_solve_loop(
                     last_res = {"status": "closed", "op": "close", "session_name": closed_name or (sess_arg or "default")}
                     batch_notes.append("已关闭会话")
                     break
-                if item_op == "eval" and autonomous_restricted:
-                    pre_blocked = {"blocked": True, "reason": "autonomous_eval_lock", "error": "自主运营安全门禁：无人值守巡航禁止执行 browser eval。"}
+                if item_op in {"eval", "run_code"} and autonomous_restricted:
+                    pre_blocked = {"blocked": True, "reason": "autonomous_eval_lock", "error": f"自主运营安全门禁：无人值守巡航禁止执行 browser {item_op}。"}
                     break
                 if item_op == "fill" and autonomous_restricted:
                     fill_hits = _scan_egress_secrets(item_val, include_paths=False)
@@ -4170,7 +4171,7 @@ def _run_muse_solve_loop(
                         cmd_payload["element_index"] = item_idx
                     if item_sel:
                         cmd_payload["selector"] = item_sel
-                    if item_val or item_op in {"fill", "select", "press", "eval"}:
+                    if item_val or item_op in {"fill", "select", "press", "eval", "run_code"}:
                         cmd_payload["value"] = item_val
                     if item_press_enter:
                         cmd_payload["press_enter"] = True

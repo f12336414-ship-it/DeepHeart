@@ -3262,6 +3262,63 @@ def test_muse_solve_browser_act_batch_memo_and_autonomous_productive_ok(tmp_path
     assert all("自主运营安全门禁已拦截" not in str(n) for n in pending_notices)
 
 
+def test_playwright_mcp_normalization_pruning_and_run_code_safety(tmp_path, monkeypatch):
+    from deepheart.capabilities.browser.playwright_mcp_session import (
+        _check_run_code_safety,
+        _normalize_eval_function,
+        _normalize_run_code,
+        _prune_aria_snapshot,
+    )
+    from deepheart.workflows import muse as muse_mod
+    from deepheart.workflows.muse import MuseSolveStep
+
+    # 1. eval auto-wrapping
+    assert _normalize_eval_function("document.title") == "() => (document.title)"
+    assert _normalize_eval_function("const a = 1; return a;") == "() => {\nconst a = 1; return a;\n}"
+    assert _normalize_eval_function("() => 1 + 1") == "() => 1 + 1"
+
+    # 2. run_code safety & wrapping
+    assert _check_run_code_safety("await page.click('#go'); return await page.title();") is None
+    assert _check_run_code_safety("const fs = require('fs');") is not None
+    assert _check_run_code_safety("process.exit(1)") is not None
+    assert _normalize_run_code("await page.click('#go');").startswith("async (page) => {")
+    assert _normalize_run_code("async (page) => { return 1; }") == "async (page) => { return 1; }"
+
+    # 3. ARIA pruning strips verbose empty generic wrappers while keeping buttons/headings
+    noisy = "\n".join(
+        [f"- generic [ref=e{i}]:" for i in range(130)]
+        + ['- heading "Final Exam" [level=2] [ref=e900]', '- button "Submit" [ref=e901]']
+    )
+    pruned = _prune_aria_snapshot(noisy, max_chars=2000)
+    assert 'heading "Final Exam"' in pruned
+    assert 'button "Submit" [ref=e901]' in pruned
+    assert "[ref=e1]:" not in pruned
+
+    # 4. autonomous_restricted blocks run_code cleanly
+    channels, _store, _binding = _bind_qq(tmp_path)
+    monkeypatch.setattr(ControllerModels, "structured", lambda self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs: (
+        MuseSolveStep(action="browser_act", browser_op="run_code", input_value="await page.click('#x')")
+        if json.loads(prompt).get("steps_completed", 0) == 0
+        else MuseSolveStep(action="finish", answer="blocked ok")
+    ))
+    channels.queue.submit({"kind": "connection", "bot_id": "analyst", "request": "auto run_code lock"}, task_id="muse-runcode-lock", pool="light")
+    lease = channels.queue.claim("w-rc", pool="light")
+    assert lease is not None
+    res = muse_mod._run_muse_solve(
+        tmp_path,
+        RelayEngine(tmp_path)._stores,
+        channels.queue,
+        lease,
+        muse_mod.MuseSolveArgs(goal="auto run_code lock"),
+        Event(),
+        autonomous_restricted=True,
+    )
+    assert res.status == "completed"
+    assert res.result["steps"][0]["observation"]["blocked"] is True
+    assert res.result["steps"][0]["observation"]["reason"] == "autonomous_eval_lock"
+
+
+
 
 
 

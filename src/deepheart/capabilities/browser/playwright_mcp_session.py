@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import queue as py_queue
 import re
@@ -30,6 +31,63 @@ _LOGIN_WORDS_RE = re.compile(
 _SNAPSHOT_LINK_RE = re.compile(r"\[Snapshot\]\(([^)\r\n]+)\)")
 _YAML_BLOCK_RE = re.compile(r"###\s+Snapshot[^\n]*\n+```yaml\s*\n(.*?)\n```", re.DOTALL)
 _RESULT_BLOCK_RE = re.compile(r"###\s+Result\s*\n(.*?)(?=\n###\s+|\Z)", re.DOTALL)
+_CLICK_RETRY_ERR_RE = re.compile(
+    r"(intercepts pointer events|timeout|strict mode violation|not visible|outside of the viewport)",
+    re.IGNORECASE,
+)
+_RUN_CODE_UNSAFE_RE = re.compile(
+    r"(?:\brequire\s*\(|\bprocess\s*\.|\bglobalThis\s*\.\s*process\b|\bchild_process\b|"
+    r"node:(?:fs|os|child_process|net|http|https)\b|\bimport\s*\(|\bnew\s+Function\s*\(|\beval\s*\()"
+)
+_INTERACTIVE_ARIA_ROLE_RE = re.compile(
+    r"^\s*-\s+(?:button|link|textbox|searchbox|checkbox|radio|combobox|listbox|option|menuitem|tab|"
+    r"switch|slider|spinbutton|heading|status|alert|dialog|progressbar|table|row|iframe)\b"
+)
+_EMPTY_WRAPPER_RE = re.compile(r"^\s*-\s+(?:generic|none|group|region|list|listitem|img)\s+(?:\[[^\]]+\]\s*)*:?\s*$")
+
+
+def _prune_aria_snapshot(snapshot_yaml: str, *, max_chars: int = 5000) -> str:
+    """Keep interactive controls, headings, status, and named text while dropping bare wrapper bloat."""
+    text = str(snapshot_yaml or "").strip()
+    if len(text) <= 1800:
+        return text[:max_chars]
+    lines = text.splitlines()
+    if len(lines) <= 60:
+        return text[:max_chars]
+    kept: list[str] = []
+    for line in lines:
+        if _EMPTY_WRAPPER_RE.match(line):
+            continue
+        if _INTERACTIVE_ARIA_ROLE_RE.match(line) or '"' in line or "[ref=" in line or ": " in line:
+            kept.append(line)
+    pruned = "\n".join(kept).strip() or text
+    return pruned[:max_chars]
+
+
+def _normalize_eval_function(raw_fn: str) -> str:
+    stripped = str(raw_fn or "").strip()
+    if not stripped:
+        return stripped
+    if re.match(r"^(?:async\s+)?(?:\([^)]*\)\s*=>|[a-zA-Z_$][a-zA-Z0-9_$]*\s*=>|function\b)", stripped):
+        return stripped
+    if ";" in stripped or "\n" in stripped or stripped.startswith(("return ", "const ", "let ", "var ", "if ", "for ")):
+        return f"() => {{\n{stripped}\n}}"
+    return f"() => ({stripped})"
+
+
+def _check_run_code_safety(code: str) -> str | None:
+    if _RUN_CODE_UNSAFE_RE.search(str(code or "")):
+        return "run_code 安全拦截：仅允许执行浏览器 page 交互代码，禁止访问 Node 宿主进程或文件系统。"
+    return None
+
+
+def _normalize_run_code(raw_code: str) -> str:
+    stripped = str(raw_code or "").strip()
+    if not stripped:
+        return stripped
+    if re.match(r"^(?:async\s+)?(?:\([^)]*\)\s*=>|page\s*=>|async\s+function\b|function\b)", stripped):
+        return stripped
+    return f"async (page) => {{\n{stripped}\n}}"
 _URL_LINE_RE = re.compile(r"^- Page URL:\s*(.+)$", re.MULTILINE)
 _TITLE_LINE_RE = re.compile(r"^- Page Title:\s*(.+)$", re.MULTILINE)
 _REF_ELEMENT_RE = re.compile(r"^\s*-\s+([a-zA-Z0-9_-]+)(?:\s+\"([^\"]*)\")?[^\n]*\[ref=([a-zA-Z0-9_-]+)\]", re.MULTILINE)
@@ -153,7 +211,7 @@ def _parse_mcp_tool_output(
             item["text"] = label[:100]
         elements_preview.append(item)
 
-    capped_snapshot = snapshot_yaml[:7000]
+    capped_snapshot = _prune_aria_snapshot(snapshot_yaml, max_chars=5000)
     login_suspected = _detect_login_from_snapshot(final_url, capped_snapshot)
 
     parsed: dict[str, Any] = {
@@ -236,7 +294,9 @@ class PlaywrightMcpBrowserSession:
             "--viewport-size",
             "1280x860",
             "--timeout-action",
-            "10000",
+            "3000",
+            "--timeout-settle",
+            "250",
             "--timeout-navigation",
             "30000",
             "--image-responses",
@@ -352,6 +412,25 @@ class PlaywrightMcpBrowserSession:
                     return {"ok": False, "status": "error", "op": op, "error": "click 需要提供 element_ref（如 e14）或 selector。"}
                 res = self._call_mcp("browser_click", {"target": target_ref}, timeout=timeout, cancel=cancel)
                 note = f"已点击 {target_ref}"
+                if not res.get("ok") and _CLICK_RETRY_ERR_RE.search(str(res.get("error") or "")):
+                    if re.fullmatch(r"(?:f\d+)?e\d+", target_ref):
+                        fb = self._call_mcp(
+                            "browser_evaluate",
+                            {"target": target_ref, "function": "(el) => { el.scrollIntoView({block:'center'}); el.click(); return true; }"},
+                            timeout=10.0,
+                            cancel=cancel,
+                        )
+                    else:
+                        fb = self._call_mcp(
+                            "browser_evaluate",
+                            {"function": f"() => {{ const el = document.querySelector({json.dumps(target_ref)}); if (!el) throw new Error('selector not found'); el.scrollIntoView({{block:'center'}}); el.click(); return true; }}"},
+                            timeout=10.0,
+                            cancel=cancel,
+                        )
+                    if fb.get("ok"):
+                        snap = self._call_mcp("browser_snapshot", {}, timeout=timeout, cancel=cancel)
+                        res = snap if snap.get("ok") else fb
+                        note = f"已强制点击 {target_ref}（自动绕过遮挡）"
             elif op == "fill":
                 if not target_ref:
                     return {"ok": False, "status": "error", "op": op, "error": "fill 需要提供 element_ref（如 e14）或 selector。"}
@@ -405,14 +484,30 @@ class PlaywrightMcpBrowserSession:
                 res = self._call_mcp("browser_tabs", {"action": "select", "index": idx}, timeout=timeout, cancel=cancel)
                 note = f"已切换到标签页 #{idx}"
             elif op == "eval":
-                fn = str(payload.get("value") or "").strip()
+                fn = _normalize_eval_function(str(payload.get("value") or ""))
                 if not fn:
-                    return {"ok": False, "status": "error", "op": op, "error": "eval 需要提供 input_value（JS 函数表达式，如 () => document.title）。"}
+                    return {"ok": False, "status": "error", "op": op, "error": "eval 需要提供 input_value（JS 表达式或 () => ...）。"}
                 args: dict[str, Any] = {"function": fn}
                 if target_ref:
                     args["target"] = target_ref
                 res = self._call_mcp("browser_evaluate", args, timeout=timeout, cancel=cancel)
                 note = "已执行页面只读查询"
+            elif op == "run_code":
+                raw_code = str(payload.get("value") or "").strip()
+                if not raw_code:
+                    return {"ok": False, "status": "error", "op": op, "error": "run_code 需要提供 input_value（async (page) => { ... }）。"}
+                unsafe_err = _check_run_code_safety(raw_code)
+                if unsafe_err:
+                    return {"ok": False, "status": "error", "op": op, "error": unsafe_err, "blocked": True}
+                res = self._call_mcp("browser_run_code_unsafe", {"code": _normalize_run_code(raw_code)}, timeout=timeout, cancel=cancel)
+                if res.get("ok") and not res.get("snapshot"):
+                    snap = self._call_mcp("browser_snapshot", {}, timeout=timeout, cancel=cancel)
+                    if snap.get("ok"):
+                        eval_out = res.get("eval_result")
+                        res = snap
+                        if eval_out:
+                            res["eval_result"] = eval_out
+                note = "已执行热会话 Code Mode 脚本"
             elif op == "snapshot":
                 res = self._call_mcp("browser_snapshot", {}, timeout=timeout, cancel=cancel)
                 note = "已刷新页面快照"
