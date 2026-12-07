@@ -526,6 +526,11 @@ class WebControlService:
             update_default=req.update_default,
             known_agent_ids=known_ids,
         )
+        try:
+            from deepheart.workflows.bot_health import resolve_acp_recovered_incidents
+            resolve_acp_recovered_incidents(self.state_dir)
+        except Exception:  # noqa: BLE001
+            pass
         return self.acp_status()
 
     def discover_acp_providers(self) -> dict[str, Any]:
@@ -626,6 +631,13 @@ class WebControlService:
                     "auth_required": True,
                     "auth_methods": serialized_methods,
                 }
+            is_authed = bool(readiness["authenticated"])
+            if is_authed:
+                try:
+                    from deepheart.workflows.bot_health import resolve_acp_recovered_incidents
+                    resolve_acp_recovered_incidents(self.state_dir)
+                except Exception:  # noqa: BLE001
+                    pass
             return {
                 "agent_id": profile.agent_id,
                 "ok": True,
@@ -636,7 +648,7 @@ class WebControlService:
                 "detail": None,
                 "reason_code": "ok",
                 "missing_env_var": None,
-                "authenticated": bool(readiness["authenticated"]),
+                "authenticated": is_authed,
                 "auth_required": False,
                 "auth_methods": serialized_methods,
             }

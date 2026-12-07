@@ -225,6 +225,12 @@ class AcpAuthSessionManager:
                 known_agent_ids=known_ids,
             )
 
+        try:
+            from deepheart.workflows.bot_health import resolve_acp_recovered_incidents
+            resolve_acp_recovered_incidents(self.state_dir)
+        except Exception:  # noqa: BLE001
+            pass
+
         return grant
 
     def start_session(

@@ -9,6 +9,8 @@ import shutil
 import sqlite3
 import threading
 import time
+from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -322,6 +324,9 @@ _PLATFORM_COOKIE_RULES: dict[str, tuple[tuple[str, ...], frozenset[str], bool]] 
 _QUOTA_ERROR_RE = re.compile(
     r"(?i)(?:AcpQuotaError|quota_exhausted|individual\s+quota\s+reached|quota\s+(?:exceeded|reached|exhausted|limit)|insufficient_quota|usage\s+limit|rate\s+limit\s+exceeded)|模型额度已用尽|配额已用尽|额度已用尽|余额不足"
 )
+_ACP_MODEL_ERROR_RE = re.compile(
+    r"(?i)(?:AcpQuotaError|AcpError|AcpTurnTimeout|AcpExecutionError|AcpBlockedError|ACP\s+output|BudgetLimit|ModelUnavailable|quota_exhausted|individual\s+quota\s+reached|quota\s+(?:exceeded|reached|exhausted|limit)|insufficient_quota|usage\s+limit|rate\s+limit\s+exceeded)|模型额度已用尽|模型回复超时|模型本次未能生成有效|配额已用尽|额度已用尽|余额不足"
+)
 
 
 def _is_auth_failure(text: str | None) -> bool:
@@ -335,6 +340,84 @@ def _is_quota_failure(text: str | None) -> bool:
     if not text:
         return False
     return bool(_QUOTA_ERROR_RE.search(text))
+
+
+def _is_acp_or_model_failure(text: str | None) -> bool:
+    if not text:
+        return False
+    return bool(_ACP_MODEL_ERROR_RE.search(text))
+
+
+def _parse_iso_timestamp(raw: Any) -> float | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _latest_acp_verified_at(state_dir: Path) -> float | None:
+    cfg_path = state_dir / "acp_config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    latest: float | None = None
+    for agent in data.get("agents") or ():
+        if not isinstance(agent, dict):
+            continue
+        auth = agent.get("authorization")
+        if not isinstance(auth, dict) or auth.get("status") != "authorized":
+            continue
+        for key in ("verified_at", "authorized_at"):
+            ts = _parse_iso_timestamp(auth.get(key))
+            if ts is not None and (latest is None or ts > latest):
+                latest = ts
+    return latest
+
+
+def resolve_acp_recovered_incidents(
+    state_dir: Path,
+    *,
+    bot_ids: Sequence[str] | None = None,
+    now: float | None = None,
+) -> int:
+    """Resolve open ACP/model/quota incidents after ACP authorization or probe succeeds."""
+    if not (state_dir / "muse.sqlite").is_file():
+        return 0
+    ts = time.time() if now is None else float(now)
+    allowed = {b.strip() for b in bot_ids if b and b.strip()} if bot_ids is not None else None
+    muse_store = MuseStore(state_dir)
+    resolved_count = 0
+    for inc in muse_store.list_health_incidents(include_resolved=False, limit=200):
+        if allowed is not None and str(inc.get("bot_id") or "") not in allowed:
+            continue
+        err_code = str(inc.get("error_code") or "")
+        src_kind = str(inc.get("source_kind") or "")
+        summary = str(inc.get("summary") or "")
+        is_acp_inc = (
+            err_code == "quota_exhausted"
+            or (
+                src_kind in {"heartbeat", "recent_task"}
+                and (_is_quota_failure(summary) or _is_acp_or_model_failure(summary))
+            )
+        )
+        if not is_acp_inc:
+            continue
+        if muse_store.resolve_health_incident(str(inc["incident_key"]), now=ts) is not None:
+            resolved_count += 1
+    return resolved_count
 
 
 def _safe_summary(text: Any, limit: int = 240) -> str:
@@ -1186,12 +1269,12 @@ def _sweep_probe_health(
     return (healed, resolved)
 
 
-def _latest_bot_terminal_task(queue_db: Any, target_bot_id: str) -> tuple[str | None, str | None]:
-    """Return (status, error_text) of the most recent terminal task for bot_id, if any."""
+def _latest_bot_terminal_task(queue_db: Any, target_bot_id: str) -> tuple[str | None, str | None, float | None]:
+    """Return (status, error_text, finished_ts) of the most recent terminal task for bot_id, if any."""
     with queue_db.connect() as conn:
         rows = conn.execute(
             """
-            SELECT status, error
+            SELECT task_id, status, error
             FROM tasks
             WHERE status IN ('completed', 'failed')
               AND coalesce(json_extract(payload, '$.bot_id'), '') = ?
@@ -1200,9 +1283,15 @@ def _latest_bot_terminal_task(queue_db: Any, target_bot_id: str) -> tuple[str | 
             """,
             (target_bot_id,),
         ).fetchall()
-    if not rows:
-        return (None, None)
-    return (str(rows[0]["status"]), _safe_summary(rows[0]["error"]))
+        if not rows:
+            return (None, None, None)
+        row = rows[0]
+        ev_row = conn.execute(
+            "SELECT MAX(recorded_at) FROM task_events WHERE task_id = ?",
+            (row["task_id"],),
+        ).fetchone()
+    finished_ts = _parse_iso_timestamp(ev_row[0]) if ev_row else None
+    return (str(row["status"]), _safe_summary(row["error"]), finished_ts)
 
 
 def _sweep_bot_runtime_health(
@@ -1236,6 +1325,7 @@ def _sweep_bot_runtime_health(
             heartbeats_by_bot[bid] = hb
 
     open_by_bot = muse_store.open_incidents_by_bot()
+    acp_verified_at = _latest_acp_verified_at(state_dir)
 
     for bid, name in bot_names.items():
         if bot_id and bid != bot_id:
@@ -1286,7 +1376,7 @@ def _sweep_bot_runtime_health(
 
         hb = heartbeats_by_bot.get(bid)
         hb_key = f"hb:{bid}"
-        latest_status, latest_err = _latest_bot_terminal_task(queue._db, bid)  # noqa: SLF001
+        latest_status, latest_err, latest_task_ts = _latest_bot_terminal_task(queue._db, bid)  # noqa: SLF001
         raw_recent_acts = muse_store.recent_activities(bid, limit=12)
         meaningful_acts = [
             act
@@ -1314,94 +1404,114 @@ def _sweep_bot_runtime_health(
                 summary = _safe_summary(hb.get("last_summary")) or f"{name} 巡航执行异常（{hb_status}）"
                 quota_err = _is_quota_failure(summary)
                 auth_err = (not quota_err) and _is_auth_failure(summary)
-                if quota_err:
-                    hb_err_code = "quota_exhausted"
-                    hb_hint = "当前模型额度已用尽，请等待额度重置或在控制台切换其他模型/账号。"
-                elif auth_err:
-                    hb_err_code = "auth_expired"
-                    hb_hint = "请检查该渠道登录状态或前往办公室操作台查看报错详情。"
-                else:
-                    hb_err_code = f"hb_{hb_status}"
-                    hb_hint = "后台已触发自修一次，若仍失败请协助处理。"
-                incident = muse_store.record_health_failure(
-                    hb_key,
-                    bot_id=bid,
-                    source_kind="heartbeat",
-                    source_id=str(hb["id"]),
-                    error_code=hb_err_code,
-                    summary=summary,
-                    recovery_hint=hb_hint,
-                    max_heal_attempts=0 if (auth_err or quota_err) else 1,
-                    now=now,
+                hb_is_acp = quota_err or _is_acp_or_model_failure(summary)
+                hb_acp_recovered = bool(
+                    hb_is_acp
+                    and acp_verified_at is not None
+                    and hb_last_run is not None
+                    and acp_verified_at > hb_last_run
                 )
-                if not auth_err and not quota_err and incident["status"] == "healing" and not is_busy and int(incident["heal_attempts"]) < int(incident["max_heal_attempts"]):
-                    is_script_err = hb_status == "script_error"
-                    diag_snippet = ""
-                    failed_goal = ""
-                    if is_script_err:
-                        err_act = next(
-                            (act for act in meaningful_acts if act.get("status") == "script_error"),
-                            None,
-                        )
-                        if err_act is not None:
-                            failed_goal = str(err_act.get("goal") or "")
-                            raw_metrics = err_act.get("metrics_json")
-                            if raw_metrics:
-                                try:
-                                    parsed_m = json.loads(str(raw_metrics))
-                                    if isinstance(parsed_m, dict):
-                                        diag_snippet = str(parsed_m.get("script_error") or "")
-                                except ValueError:
-                                    diag_snippet = ""
-                    try:
-                        submit_bot_event(
-                            state_dir,
-                            "bot_health",
-                            f"heal-{bid}-{int(now)}",
-                            bot_id=bid,
-                            channel="health",
-                            event_kind="script_self_heal" if is_script_err else "health_self_heal",
-                            title="后台自动脚本自修" if is_script_err else "后台自动健康自修",
-                            summary=(
-                                summary
-                                if is_script_err
-                                else f"系统检测到上次异常（{summary[:120]}），请先自检渠道账号/脚本并尝试恢复；若需老板扫码或重登请直说。"
-                            ),
-                            data={
-                                "incident_key": hb_key,
-                                "heartbeat_id": str(hb["id"]),
-                                **({"script_error": diag_snippet, "failed_goal": failed_goal} if is_script_err else {}),
-                            },
-                            overlap="queue_one",
-                            priority=2,
-                            stores=stores,
-                        )
-                    except (TaskConflict, ValueError):
-                        pass
-                    updated = muse_store.mark_health_heal_attempted(
+                existing_hb_inc = muse_store.get_health_incident(hb_key)
+                already_resolved_same_hb = bool(
+                    existing_hb_inc is not None
+                    and existing_hb_inc["status"] == "resolved"
+                    and (
+                        existing_hb_inc.get("summary") == summary
+                        or (hb_last_run is not None and float(existing_hb_inc.get("resolved_at") or 0.0) >= hb_last_run)
+                    )
+                )
+                if hb_acp_recovered:
+                    if muse_store.resolve_health_incident(hb_key, now=now) is not None:
+                        resolved += 1
+                elif not already_resolved_same_hb:
+                    if quota_err:
+                        hb_err_code = "quota_exhausted"
+                        hb_hint = "当前模型额度已用尽，请等待额度重置或在控制台切换其他模型/账号。"
+                    elif auth_err:
+                        hb_err_code = "auth_expired"
+                        hb_hint = "请检查该渠道登录状态或前往办公室操作台查看报错详情。"
+                    else:
+                        hb_err_code = f"hb_{hb_status}"
+                        hb_hint = "后台已触发自修一次，若仍失败请协助处理。"
+                    incident = muse_store.record_health_failure(
                         hb_key,
-                        status="healing",
-                        summary=f"已自动唤醒 {name} {'进入脚本维修' if is_script_err else '进行诊断恢复'}：{summary}",
+                        bot_id=bid,
+                        source_kind="heartbeat",
+                        source_id=str(hb["id"]),
+                        error_code=hb_err_code,
+                        summary=summary,
+                        recovery_hint=hb_hint,
+                        max_heal_attempts=0 if (auth_err or quota_err) else 1,
                         now=now,
                     )
-                    if updated is not None:
-                        incident = updated
-                    healed += 1
-                    muse_store.log_activity(
-                        bid,
-                        heartbeat_id=None,
-                        action_type="health_heal",
-                        goal="自动脚本自修" if is_script_err else "自动故障自修",
-                        status="healing",
-                        summary=f"后台已触发自修唤醒：{summary}",
-                        now=now,
-                    )
-                elif incident["status"] == "needs_boss" or int(incident["heal_attempts"]) >= int(incident["max_heal_attempts"]):
-                    if incident["status"] != "needs_boss":
-                        updated = muse_store.mark_health_heal_attempted(hb_key, status="needs_boss", now=now)
+                    if not auth_err and not quota_err and incident["status"] == "healing" and not is_busy and int(incident["heal_attempts"]) < int(incident["max_heal_attempts"]):
+                        is_script_err = hb_status == "script_error"
+                        diag_snippet = ""
+                        failed_goal = ""
+                        if is_script_err:
+                            err_act = next(
+                                (act for act in meaningful_acts if act.get("status") == "script_error"),
+                                None,
+                            )
+                            if err_act is not None:
+                                failed_goal = str(err_act.get("goal") or "")
+                                raw_metrics = err_act.get("metrics_json")
+                                if raw_metrics:
+                                    try:
+                                        parsed_m = json.loads(str(raw_metrics))
+                                        if isinstance(parsed_m, dict):
+                                            diag_snippet = str(parsed_m.get("script_error") or "")
+                                    except ValueError:
+                                        diag_snippet = ""
+                        try:
+                            submit_bot_event(
+                                state_dir,
+                                "bot_health",
+                                f"heal-{bid}-{int(now)}",
+                                bot_id=bid,
+                                channel="health",
+                                event_kind="script_self_heal" if is_script_err else "health_self_heal",
+                                title="后台自动脚本自修" if is_script_err else "后台自动健康自修",
+                                summary=(
+                                    summary
+                                    if is_script_err
+                                    else f"系统检测到上次异常（{summary[:120]}），请先自检渠道账号/脚本并尝试恢复；若需老板扫码或重登请直说。"
+                                ),
+                                data={
+                                    "incident_key": hb_key,
+                                    "heartbeat_id": str(hb["id"]),
+                                    **({"script_error": diag_snippet, "failed_goal": failed_goal} if is_script_err else {}),
+                                },
+                                overlap="queue_one",
+                                priority=2,
+                                stores=stores,
+                            )
+                        except (TaskConflict, ValueError):
+                            pass
+                        updated = muse_store.mark_health_heal_attempted(
+                            hb_key,
+                            status="healing",
+                            summary=f"已自动唤醒 {name} {'进入脚本维修' if is_script_err else '进行诊断恢复'}：{summary}",
+                            now=now,
+                        )
                         if updated is not None:
                             incident = updated
-                    pending_alerts.append(incident)
+                        healed += 1
+                        muse_store.log_activity(
+                            bid,
+                            heartbeat_id=None,
+                            action_type="health_heal",
+                            goal="自动脚本自修" if is_script_err else "自动故障自修",
+                            status="healing",
+                            summary=f"后台已触发自修唤醒：{summary}",
+                            now=now,
+                        )
+                    elif incident["status"] == "needs_boss" or int(incident["heal_attempts"]) >= int(incident["max_heal_attempts"]):
+                        if incident["status"] != "needs_boss":
+                            updated = muse_store.mark_health_heal_attempted(hb_key, status="needs_boss", now=now)
+                            if updated is not None:
+                                incident = updated
+                        pending_alerts.append(incident)
             elif hb_status == "ok" or hb_recovered_by_act:
                 prev = muse_store.resolve_health_incident(hb_key, summary=f"{name} 巡航执行已恢复正常", now=now)
                 if prev is not None:
@@ -1433,14 +1543,27 @@ def _sweep_bot_runtime_health(
         elif latest_status == "failed" and latest_err:
             quota_err = _is_quota_failure(latest_err)
             auth_err = (not quota_err) and _is_auth_failure(latest_err)
+            task_is_acp = quota_err or _is_acp_or_model_failure(latest_err)
+            task_acp_recovered = bool(
+                task_is_acp
+                and acp_verified_at is not None
+                and latest_task_ts is not None
+                and acp_verified_at > latest_task_ts
+            )
             existing_task_inc = muse_store.get_health_incident(task_key)
             expected_summary = f"最近任务失败：{latest_err}"
-            already_resolved_same = (
+            already_resolved_same = bool(
                 existing_task_inc is not None
                 and existing_task_inc["status"] == "resolved"
-                and existing_task_inc.get("summary") == expected_summary
+                and (
+                    existing_task_inc.get("summary") == expected_summary
+                    or (latest_task_ts is not None and float(existing_task_inc.get("resolved_at") or 0.0) >= latest_task_ts)
+                )
             )
-            if not already_resolved_same:
+            if task_acp_recovered:
+                if muse_store.resolve_health_incident(task_key, now=now) is not None:
+                    resolved += 1
+            elif not already_resolved_same:
                 if quota_err:
                     task_err_code = "quota_exhausted"
                     task_hint = "当前模型额度已用尽，请等待额度重置或在控制台切换其他模型/账号。"

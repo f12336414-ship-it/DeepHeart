@@ -942,5 +942,73 @@ def test_quota_exhausted_health_classification_and_run_muse_public_errors(tmp_pa
     assert "sk-secretkey1234567890" not in failed2.result["public_error"]
 
 
+def test_acp_pass_clears_stale_model_and_quota_incidents_and_prevents_reopen(tmp_path):
+    from datetime import datetime, timezone
+    from deepheart.scheduling.muse_store import MuseStore
+    from deepheart.scheduling.scheduler import queue_for
+    from deepheart.workflows.bot_health import resolve_acp_recovered_incidents, sweep_bot_health
+    from deepheart.workflows.runtime_stores import SQLiteRuntimeStores
+
+    tmp_path.chmod(0o700)
+    _seed_bots(tmp_path, ("dafeiyu",))
+    stores = SQLiteRuntimeStores(tmp_path)
+    queue = queue_for(tmp_path, stores=stores)
+    muse = MuseStore(tmp_path)
+
+    past_ts = time.time() - 600.0
+    hb = muse.upsert_heartbeat("dafeiyu", "自主调研", 60, mode="autonomous", now=past_ts)
+    muse.record_run(hb["id"], status="failed", summary="ValueError: ACP output did not contain a valid JSON object", now=past_ts)
+
+    queue.submit({"kind": "connection", "bot_id": "dafeiyu", "request": "q"}, task_id="acp-fail-task-1", pool="light")
+    lease = queue.claim("w-acp-1", pool="light", lease_seconds=30)
+    assert lease is not None
+    queue.fail(lease, "AcpQuotaError: 模型额度已用尽", public_summary="⚠️ 模型额度已用尽")
+
+    # 1) Initial sweep opens both hb:dafeiyu and task:dafeiyu
+    r1 = sweep_bot_health(tmp_path, stores=stores, bot_id="dafeiyu", now=time.time() - 60.0)
+    assert r1["open_incidents"] == 2
+
+    # 2) Passing ACP resolves stale model/quota incidents and subsequent sweep does NOT re-open them
+    cleared = resolve_acp_recovered_incidents(tmp_path)
+    assert cleared == 2
+    assert muse.list_health_incidents(bot_id="dafeiyu", include_resolved=False) == []
+    r2 = sweep_bot_health(tmp_path, stores=stores, bot_id="dafeiyu", now=time.time())
+    assert r2["sick_count"] == 0
+    assert r2["open_incidents"] == 0
+
+    # 3) Timestamp guard: open ACP failure older than acp_config.json verified_at auto-resolves on sweep
+    muse.record_health_failure(
+        "hb:dafeiyu",
+        bot_id="dafeiyu",
+        source_kind="heartbeat",
+        source_id=str(hb["id"]),
+        error_code="hb_failed",
+        summary="ValueError: ACP output did not contain a valid JSON object",
+        max_heal_attempts=1,
+        now=past_ts,
+    )
+    verified_iso = datetime.fromtimestamp(time.time() + 10.0, tz=timezone.utc).isoformat()
+    (tmp_path / "acp_config.json").write_text(
+        json.dumps({
+            "agents": [{
+                "agent_id": "agy",
+                "command": ["agy", "acp"],
+                "authorization": {
+                    "credential_id": "acpcred_test",
+                    "auth_method_id": "terminal-login",
+                    "auth_method_name": "terminal",
+                    "authorized_at": verified_iso,
+                    "verified_at": verified_iso,
+                    "status": "authorized",
+                },
+            }],
+        }),
+        encoding="utf-8",
+    )
+    r3 = sweep_bot_health(tmp_path, stores=stores, bot_id="dafeiyu", now=time.time())
+    assert r3["sick_count"] == 0
+    assert r3["open_incidents"] == 0
+
+
 
 
