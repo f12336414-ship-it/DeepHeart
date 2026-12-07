@@ -23,6 +23,7 @@ from deepheart.workflows.runtime_stores import RuntimeStoreProvider
 
 _MAX_FEED_BYTES = 512 * 1024
 _MAX_EMIT_PER_POLL = 3
+_MAX_BATCH_DIGEST_ITEMS = 6
 _TAG_RE = re.compile(r"<[^>]+>")
 
 
@@ -64,6 +65,37 @@ def _parse_keywords(raw: Any) -> list[str]:
     else:
         items = []
     return items[:20]
+
+
+def _filter_probe_events(events: list[ProbeEvent], config: dict[str, Any]) -> list[ProbeEvent]:
+    """Apply zero-token include/exclude keyword and score threshold filters before emitting LLM wakes."""
+    keywords = _parse_keywords(config.get("keywords"))
+    exclude_keywords = _parse_keywords(config.get("exclude_keywords"))
+    try:
+        min_score = max(0, int(config.get("min_score") or 0))
+    except (TypeError, ValueError):
+        min_score = 0
+    require_score = bool(config.get("require_score", False))
+
+    filtered: list[ProbeEvent] = []
+    for ev in events:
+        haystack = f"{ev.title} {ev.summary}".lower()
+        if keywords and not any(kw in haystack for kw in keywords):
+            continue
+        if exclude_keywords and any(kw in haystack for kw in exclude_keywords):
+            continue
+        if min_score > 0 and isinstance(ev.data, dict):
+            raw_score = ev.data.get("score") if ev.data.get("score") is not None else ev.data.get("points")
+            if raw_score is not None:
+                try:
+                    if float(raw_score) < min_score:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            elif require_score:
+                continue
+        filtered.append(ev)
+    return filtered
 
 
 def _extract_dotted(obj: Any, path: str) -> Any:
@@ -222,13 +254,7 @@ def _poll_http_feed(
     else:
         events = _parse_xml_feed(text, config)
 
-    keywords = _parse_keywords(config.get("keywords"))
-    if keywords:
-        events = [
-            ev
-            for ev in events
-            if any(kw in f"{ev.title} {ev.summary}".lower() for kw in keywords)
-        ]
+    events = _filter_probe_events(events, config)
 
     max_items = max(1, min(15, int(config.get("max_items", 5) or 5)))
     return events[:max_items]
@@ -286,6 +312,7 @@ def _coerce_script_events(stdout_text: str, config: dict[str, Any]) -> list[Prob
                 data=extra_data,
             )
         )
+    events = _filter_probe_events(events, config)
     max_items = max(1, min(15, int(config.get("max_items", 5) or 5)))
     return events[:max_items]
 
@@ -385,6 +412,56 @@ def run_probe_once(
             summary = f"检测到 {len(unseen)} 条新信号，但已达本小时唤醒上限（{max_wakes}/h），已节流保护。"
             muse_store.record_probe_check(probe_id, status="throttled", summary=summary, had_event=False, now=ts)
             return {"probe_id": probe_id, "status": "throttled", "emitted": 0, "pending_signals": len(unseen), "summary": summary}
+
+        batch_digest = bool(config.get("batch_digest", False))
+        if batch_digest and len(unseen) > 1:
+            batch = unseen[:_MAX_BATCH_DIGEST_ITEMS]
+            digest_title = f"[{probe.get('name', probe_id)}] {len(batch)} 条新信号汇总"
+            digest_lines: list[str] = []
+            for idx, ev in enumerate(batch, start=1):
+                line = f"{idx}. {ev.title[:120]}"
+                if ev.url:
+                    line += f" ({ev.url})"
+                if ev.summary and ev.summary != ev.title:
+                    line += f" — {ev.summary[:140]}"
+                digest_lines.append(line)
+            digest_summary = "\n".join(digest_lines)[:1800]
+            digest_id = _normalize_event_id("", fallback_parts=("digest", probe_id, *(ev.event_id for ev in batch)))
+            receipt = submit_bot_event(
+                state_dir,
+                f"probe:{probe_id}",
+                digest_id,
+                bot_id=str(probe["target_bot_id"]),
+                channel=str(probe["channel"]),
+                event_kind="signal_digest",
+                title=digest_title,
+                summary=digest_summary,
+                url=batch[0].url,
+                data={
+                    "probe_name": probe.get("name", probe_id),
+                    "digest_count": len(batch),
+                    "items": [{"title": ev.title, "url": ev.url, "summary": ev.summary[:200]} for ev in batch],
+                },
+                probe_id=probe_id,
+                coordinator_bot_id=probe.get("coordinator_bot_id"),
+                overlap="queue_one",
+                priority=2,
+                stores=stores,
+            )
+            muse_store.mark_probe_seen(probe_id, batch[0].event_id, emitted=True, now=ts)
+            for ev in unseen[1:]:
+                muse_store.mark_probe_seen(probe_id, ev.event_id, emitted=False, now=ts)
+            emitted_tasks = [receipt.task_id] if receipt.task_id else []
+            summary = f"合并 {len(batch)} 条新信号为 1 次摘要唤醒 @{probe['target_bot_id']}：{batch[0].title[:60]}"
+            muse_store.record_probe_check(probe_id, status="event_queued", summary=summary, had_event=True, now=ts)
+            return {
+                "probe_id": probe_id,
+                "status": "event_queued",
+                "emitted": 1,
+                "bundled": len(batch),
+                "task_ids": emitted_tasks,
+                "summary": summary,
+            }
 
         to_emit = unseen[: min(remaining, _MAX_EMIT_PER_POLL)]
         emitted_tasks: list[str] = []

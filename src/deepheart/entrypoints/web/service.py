@@ -1492,6 +1492,16 @@ class WebControlService:
             "delegations": office_delegations,
             "recent_feed": recent_feed,
             "pause_policy": pause_ttl_policy(),
+            "token_usage_24h": muse_store.summarize_llm_usage(hours=24.0, now=ts) if muse_store is not None else None,
+        }
+
+    def office_usage(self) -> dict[str, Any]:
+        ts = time.time()
+        muse_store = MuseStore(self.state_dir)
+        return {
+            "generated_at": ts,
+            "last_24h": muse_store.summarize_llm_usage(hours=24.0, now=ts),
+            "last_7d": muse_store.summarize_llm_usage(hours=168.0, now=ts),
         }
 
     @staticmethod

@@ -1,6 +1,7 @@
 import json
 import sys
 import time
+from contextlib import contextmanager
 from threading import Event
 
 import httpx
@@ -3655,6 +3656,197 @@ def test_muse_solve_cross_bot_shared_lessons_extraction_redaction_and_injection(
     assert bot_b_prompts and "shared_lessons" in bot_b_prompts[0]
     injected_scopes = [item["scope"] for item in bot_b_prompts[0]["shared_lessons"]]
     assert "learningzone.eurocontrol.int" in injected_scopes
+
+
+def test_sandbox_snapshot_focus_slimming_and_autonomous_step_cap(tmp_path, monkeypatch):
+    from deepheart.workflows import muse as muse_mod
+    from deepheart.workflows.muse import MuseSolveStep, _snapshot_project_files
+
+    # 1. _snapshot_project_files prioritizes focus hints, caps at _MAX_SNAPSHOT_FILES (5) and 28k chars
+    proj = tmp_path / "muse-projects" / "big-proj"
+    proj.mkdir(parents=True)
+    for i in range(8):
+        (proj / f"helper_{i}.py").write_text(f"# file {i}\n" + ("x = 1\n" * 1500), encoding="utf-8")
+    (proj / "target_worker.py").write_text("def run(): return 'ok'\n", encoding="utf-8")
+
+    snap = _snapshot_project_files(proj, focus_hints="fix bug in target_worker.py")
+    assert "target_worker.py" in snap
+    assert len(snap) <= muse_mod._MAX_SNAPSHOT_FILES
+    assert sum(len(v) for v in snap.values()) <= muse_mod._MAX_TOTAL_CONTEXT_CHARS
+
+    # 2. autonomous_restricted respects _AUTONOMOUS_SOLVE_MAX_STEPS (e.g., 4) without hanging to 80
+    channels, _store, _binding = _bind_qq(tmp_path)
+    monkeypatch.setattr(muse_mod, "_AUTONOMOUS_SOLVE_MAX_STEPS", 4)
+    monkeypatch.setattr(muse_mod, "_web_search", lambda query, limit=5: {
+        "query": query,
+        "items": [{"title": query, "url": f"https://example.com/{query}", "snippet": "ok"}],
+    })
+    monkeypatch.setattr(
+        ControllerModels,
+        "structured",
+        lambda self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs: MuseSolveStep(
+            action="web_search",
+            query=f"step-{json.loads(prompt).get('steps_completed', 0)}",
+        ),
+    )
+    channels.queue.submit({"kind": "connection", "bot_id": "analyst", "request": "自主步数封顶"}, task_id="muse-auto-4", pool="light")
+    lease = channels.queue.claim("w-auto4", pool="light")
+    assert lease is not None
+    res = muse_mod._run_muse_solve(
+        tmp_path,
+        RelayEngine(tmp_path)._stores,
+        channels.queue,
+        lease,
+        muse_mod.MuseSolveArgs(goal="自主步数封顶"),
+        Event(),
+        autonomous_restricted=True,
+    )
+    assert res.status == "completed"
+    assert len(res.result["steps"]) == 4
+
+
+def test_muse_solve_dynamic_prompt_pruning_and_delta_continuation_and_usage_log(tmp_path, monkeypatch):
+    from deepheart.entrypoints.web.app import create_app
+    from deepheart.workflows import muse as muse_mod
+    from deepheart.workflows.muse import MuseSolveStep, _build_browser_act_obs
+    from starlette.testclient import TestClient
+
+    # 1. _build_browser_act_obs drops redundant text when ARIA snapshot (>=80 chars) is present & caps snapshot at 4500
+    long_snap = "- button \"Continue\" [ref=e1]\n" + ("- link \"Item\"\n" * 600)
+    obs_with_snap = _build_browser_act_obs(
+        {"status": "completed", "snapshot": long_snap, "text": "redundant plain text", "eval_result": "e" * 3000},
+        op="snapshot",
+        session_name="s1",
+        autonomous_restricted=False,
+    )
+    assert len(obs_with_snap["snapshot"]) == 4500
+    assert len(obs_with_snap["eval_result"]) == 1800
+    assert "text" not in obs_with_snap
+
+    # 2. Interactive non-playbook goal skips playbook + skips sandbox_runtime on browser continuation turns + uses delta prompt when session active
+    channels, _store, _binding = _bind_qq(tmp_path)
+    muse = MuseStore(tmp_path)
+    muse.update_playbook("analyst", "X 平台全英文老程序员人设赚钱攻略", reason="test", source="self")
+    (tmp_path / "muse-projects" / "demo-proj").mkdir(parents=True)
+    (tmp_path / "muse-projects" / "demo-proj" / "main.py").write_text("print(1)\n", encoding="utf-8")
+
+    monkeypatch.setattr(muse_mod, "_validate_public_url", lambda url: url)
+
+    class FakeMcpSess:
+        backend = "playwright_mcp"
+
+        def __init__(self, state_dir, session_name: str, *, expected_auth_cookies=None):
+            self.session_name = session_name
+            self.last_url = "https://portal.example.com"
+            self.last_title = "Portal"
+
+        def start(self, *, timeout: float = 30.0, cancel=None) -> None:
+            pass
+
+        def command(self, payload, *, timeout: float = 35.0, cancel=None):
+            return {
+                "ok": True,
+                "status": "completed",
+                "backend": "playwright_mcp",
+                "op": payload.get("op"),
+                "final_url": self.last_url,
+                "title": self.last_title,
+                "snapshot": f"- generic [ref=e1]: step {payload.get('op')}",
+            }
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        muse_mod,
+        "_create_muse_browser_session",
+        lambda state_dir, session_name, expected_auth_cookies=None: FakeMcpSess(state_dir, session_name, expected_auth_cookies=expected_auth_cookies),
+    )
+
+    prompts_seen: list[dict[str, object]] = []
+    systems_seen: list[str] = []
+
+    class FakePinnedAdapter:
+        agent_id = "fake-acp"
+
+        def __init__(self):
+            self.last_turn_meta = {}
+
+        class _FakePinned:
+            def __init__(self):
+                self.has_active_session = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                pass
+
+            def reset(self):
+                self.has_active_session = False
+
+        @contextmanager
+        def open_structured_session(self, *, model=None, max_turns=12):
+            yield self._FakePinned()
+
+        def select_tool(self, system, prompt, *, model=None, cancel_event=None, timeout_seconds=None, pinned_session=None, fallback_full_prompt=None):
+            systems_seen.append(system)
+            p = json.loads(prompt)
+            prompts_seen.append(p)
+            n = int(p.get("steps_completed", 0))
+            if pinned_session is not None:
+                if n >= 1:
+                    assert fallback_full_prompt is not None
+                    pinned_session.has_active_session = True
+                else:
+                    pinned_session.has_active_session = True
+            self.last_turn_meta = {
+                "usage": {"input_tokens": 120 if n == 0 else 40, "output_tokens": 25, "total_tokens": 145 if n == 0 else 65},
+                "session_reused": n >= 1,
+                "response_chars": 80,
+                "model": "fake-flash",
+            }
+            if n == 0:
+                return MuseSolveStep(action="browser_act", browser_op="goto", url="https://portal.example.com").model_dump()
+            if n == 1:
+                return MuseSolveStep(action="browser_act", browser_op="click", element_ref="e1").model_dump()
+            return MuseSolveStep(action="finish", answer="完成精简上下文测试").model_dump()
+
+    monkeypatch.setattr(muse_mod, "resolve_assistant_acp_adapter", lambda state_dir, bot_id: FakePinnedAdapter())
+
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "帮我在网站 https://portal.example.com 提交表单",
+        "tool_call": {"tool": "muse.solve", "arguments": {"goal": "帮我在网站 https://portal.example.com 提交表单"}},
+    }, task_id="muse-dyn-prune", pool="light")
+    res = CodingWorker(tmp_path, "w-prune", lambda: None, pool="light", sweep_background=False).run_once()
+    assert res is not None and res.status == "completed"
+
+    # Turn 1 omitted autonomous playbook & manage_experiment docs for interactive web form goal
+    assert "current_playbook" not in prompts_seen[0]
+    assert "manage_experiment" not in systems_seen[0]
+    # Turn 2 received delta continuation prompt without resending full goal/sandbox_runtime
+    assert prompts_seen[1].get("delta_continuation") is True
+    assert "sandbox_runtime" not in prompts_seen[1]
+    assert "latest_step" in prompts_seen[1]
+
+    # 3. Telemetry persisted in llm_usage_log and exposed via /api/v1/office/usage & /api/v1/office/live
+    usage_summary = muse.summarize_llm_usage(hours=24.0)
+    assert usage_summary["totals"]["calls"] == 3
+    assert usage_summary["totals"]["reused_calls"] == 2
+    assert usage_summary["totals"]["input_tokens"] == 200
+    assert usage_summary["by_bot"][0]["bot_id"] == "analyst"
+
+    app = create_app(tmp_path, stores=RelayEngine(tmp_path)._stores)
+    with TestClient(app, base_url="http://127.0.0.1:8765", client=("127.0.0.1", 5000)) as web:
+        u_resp = web.get("/api/v1/office/usage")
+        assert u_resp.status_code == 200
+        assert u_resp.json()["last_24h"]["totals"]["calls"] == 3
+        l_resp = web.get("/api/v1/office/live")
+        assert l_resp.status_code == 200
+        assert l_resp.json()["token_usage_24h"]["totals"]["reused_calls"] == 2
+
 
 
 

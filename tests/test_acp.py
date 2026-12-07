@@ -1481,3 +1481,134 @@ asyncio.run(run_agent(QuotaSwitchingAgent()))
     finally:
         close_acp_process_pool()
 
+
+def test_pinned_acp_session_reuses_single_session_and_resets_on_error(tmp_path, monkeypatch):
+    from deepheart.capabilities.assistant.acp_adapter import AcpAssistantAdapter
+    from deepheart.runtime.acp import AcpError, close_acp_process_pool
+
+    sessions_file = tmp_path / "sessions.log"
+    agent_script = tmp_path / "pinned_agent.py"
+    agent_script.write_text(
+        f"""
+import asyncio, json, os
+from pathlib import Path
+from acp import Agent, PROTOCOL_VERSION, run_agent
+from acp.schema import (
+    AgentCapabilities,
+    AgentMessageChunk,
+    Implementation,
+    InitializeResponse,
+    NewSessionResponse,
+    PromptResponse,
+    TextContentBlock,
+    Usage,
+)
+
+SESS_LOG = Path({str(sessions_file)!r})
+
+class StatefulSessionAgent(Agent):
+    def __init__(self):
+        self.sess_counter = 0
+        self.history = {{}}
+
+    async def initialize(self, protocol_version, **kwargs):
+        return InitializeResponse(
+            protocol_version=min(protocol_version, PROTOCOL_VERSION),
+            agent_capabilities=AgentCapabilities(load_session=True),
+            agent_info=Implementation(name="pinned-acp", version="1.0"),
+        )
+
+    async def new_session(self, cwd, **kwargs):
+        self.sess_counter += 1
+        sid = f"pid-{{os.getpid()}}-sess-{{self.sess_counter}}"
+        self.history[sid] = []
+        with SESS_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(sid + "\\n")
+        return NewSessionResponse(session_id=sid)
+
+    async def prompt(self, prompt, session_id, **kwargs):
+        text_in = "\\n".join(getattr(b, "text", "") for b in prompt)
+        self.history[session_id].append(text_in)
+        if "[TRIGGER_MALFORMED_THEN_RECOVER]" in text_in and len(self.history[session_id]) == 1:
+            reply = "not valid json"
+        elif "[FAIL_TURN]" in text_in:
+            reply = json.dumps({{"ok": False}})
+            await self._conn.session_update(
+                session_id=session_id,
+                update=AgentMessageChunk(session_update="agent_message_chunk", content=TextContentBlock(type="text", text=reply)),
+            )
+            return PromptResponse(stop_reason="refusal")
+        else:
+            reply = json.dumps({{
+                "session_id": session_id,
+                "turns_in_session": len(self.history[session_id]),
+                "saw_controller_rules": "Controller rules for this turn:" in text_in,
+            }})
+        await self._conn.session_update(
+            session_id=session_id,
+            update=AgentMessageChunk(session_update="agent_message_chunk", content=TextContentBlock(type="text", text=reply)),
+        )
+        return PromptResponse(
+            stop_reason="end_turn",
+            usage=Usage(input_tokens=42, output_tokens=11, total_tokens=53),
+        )
+
+    def on_connect(self, conn):
+        self._conn = conn
+
+asyncio.run(run_agent(StatefulSessionAgent()))
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("DEEPHEART_ACP_POOL", "1")
+    close_acp_process_pool()
+    try:
+        profile = AcpAgentProfile(
+            agent_id="pinned-agent",
+            name="Pinned Agent",
+            command=(sys.executable, str(agent_script)),
+            permission_policy="allow_all",
+            timeout_seconds=10.0,
+        )
+        client = SdkAcpClient(profile)
+        adapter = AcpAssistantAdapter(client)
+
+        with adapter.open_structured_session(max_turns=5) as pinned:
+            assert pinned is not None and not pinned.has_active_session
+            r1 = adapter.structured_reply("SYS_RULES", "turn 1 full", pinned_session=pinned)
+            sid1 = r1["session_id"]
+            assert r1["turns_in_session"] == 1
+            assert r1["saw_controller_rules"] is True
+            assert adapter.last_turn_meta["session_reused"] is False
+            assert adapter.last_turn_meta["usage"]["total_tokens"] == 53
+            assert pinned.has_active_session is True
+
+            # Turn 2 reuses same session without creating new session or resending system_context
+            r2 = adapter.structured_reply("SYS_RULES", "turn 2 delta", pinned_session=pinned)
+            assert r2["session_id"] == sid1
+            assert r2["turns_in_session"] == 2
+            assert r2["saw_controller_rules"] is False
+            assert adapter.last_turn_meta["session_reused"] is True
+
+            # Non-end_turn resets session cleanly
+            try:
+                adapter.structured_reply("SYS_RULES", "[FAIL_TURN]", pinned_session=pinned)
+                assert False, "expected AcpError"
+            except AcpError:
+                pass
+            assert pinned.has_active_session is False
+
+            # Next call after error cleanly opens a new session
+            r3 = adapter.structured_reply("SYS_RULES", "turn 3 recovered", pinned_session=pinned)
+            assert r3["session_id"] != sid1
+            assert r3["turns_in_session"] == 1
+            assert r3["saw_controller_rules"] is True
+
+        sess_lines = sessions_file.read_text(encoding="utf-8").splitlines()
+        assert len(sess_lines) == 2
+        assert sess_lines[0] == sid1 and sess_lines[1] == r3["session_id"]
+    finally:
+        close_acp_process_pool()
+
+

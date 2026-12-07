@@ -368,3 +368,57 @@ def test_web_office_probes_and_delegations_api_security(tmp_path):
     with TestClient(app, base_url="http://example.com", client=("127.0.0.1", 5000)) as remote_client:
         res = remote_client.get("/api/v1/office/probes")
         assert res.status_code == 403
+
+
+def test_probe_exclude_keywords_min_score_and_batch_digest(tmp_path):
+    from deepheart.scheduling.scheduler import TaskQueue
+
+    stores = _register_bots(tmp_path)
+    store = MuseStore(tmp_path)
+    probe = store.upsert_probe(
+        "probe-digest",
+        name="Bounty Digest",
+        channel="github",
+        kind="http_feed",
+        target_bot_id="dafeiyu",
+        max_wakes_per_hour=2,
+        config={
+            "url": "https://example.com/bounties.json",
+            "format": "json",
+            "keywords": ["bounty", "grant"],
+            "exclude_keywords": ["spam", "closed"],
+            "min_score": 50,
+            "seed_on_first_run": False,
+            "batch_digest": True,
+        },
+        now=1000.0,
+    )
+
+    feed_payload = {
+        "items": [
+            {"id": "1", "title": "Spam bounty offer", "summary": "spam", "url": "https://example.com/1", "score": 90},
+            {"id": "2", "title": "Low score bounty", "summary": "bounty tiny", "url": "https://example.com/2", "score": 10},
+            {"id": "3", "title": "Real Rust Bounty #1", "summary": "Open bounty 300 USD", "url": "https://example.com/3", "score": 120},
+            {"id": "4", "title": "Real Python Grant #2", "summary": "Active grant 500 USD", "url": "https://example.com/4", "score": 80},
+            {"id": "5", "title": "Real TS Bounty #3", "summary": "Open bounty 200 USD", "url": "https://example.com/5"},
+        ]
+    }
+    client = httpx.Client(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200, json=feed_payload))
+    )
+    res = run_probe_once(tmp_path, probe, stores=stores, now=1000.0, http_client=client)
+    assert res["status"] == "event_queued"
+    assert res["emitted"] == 1
+    assert res["bundled"] == 3
+    assert len(res["task_ids"]) == 1
+
+    queued_task = TaskQueue(tmp_path / "queue.sqlite").get(res["task_ids"][0])
+    assert queued_task is not None
+    assert queued_task.payload["event_kind"] == "signal_digest"
+    assert queued_task.payload["data"]["digest_count"] == 3
+    assert "Real Rust Bounty #1" in queued_task.payload["summary"]
+    assert "Real TS Bounty #3" in queued_task.payload["summary"]
+    assert "Spam bounty" not in queued_task.payload["summary"]
+    assert "Low score" not in queued_task.payload["summary"]
+    assert store.count_probe_wakes_since("probe-digest", 0.0) == 1
+

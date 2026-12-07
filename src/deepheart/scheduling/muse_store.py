@@ -19,6 +19,8 @@ _MAX_CUSTOM_TOOLS_PER_BOT = 30
 _MAX_CHANNEL_PROBES = 50
 _MAX_PROBE_SEEN_PER_PROBE = 500
 _MAX_GLOBAL_LESSONS = 200
+_MAX_LLM_USAGE_ROWS = 10000
+_LLM_USAGE_RETENTION_SECONDS = 14 * 86400.0
 _SAFE_TOOL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,48}$")
 _VALID_LESSON_CATEGORIES = frozenset({"browser", "script", "auth", "workflow", "general"})
 _SAFE_LESSON_SCOPE_RE = re.compile(r"^[a-z0-9._:-]{1,120}$")
@@ -228,6 +230,23 @@ CREATE TABLE IF NOT EXISTS global_lessons (
     last_used_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_global_lessons_scope_status ON global_lessons (status, scope, hit_count DESC, updated_at DESC);
+CREATE TABLE IF NOT EXISTS llm_usage_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    task_id TEXT NOT NULL DEFAULT '',
+    stage TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    session_reused INTEGER NOT NULL DEFAULT 0,
+    prompt_chars INTEGER NOT NULL DEFAULT 0,
+    response_chars INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    total_tokens INTEGER,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'ok',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_time_bot ON llm_usage_log (created_at DESC, bot_id, stage);
 """
 
 
@@ -2090,6 +2109,174 @@ class MuseStore:
                 return None
             row = conn.execute("SELECT * FROM global_lessons WHERE id = ?", (clean_id,)).fetchone()
         return _row_dict(row) if row is not None else None
+
+    def record_llm_usage(
+        self,
+        *,
+        bot_id: str,
+        task_id: str = "",
+        stage: str,
+        model: str = "",
+        session_reused: bool = False,
+        prompt_chars: int = 0,
+        response_chars: int = 0,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        total_tokens: int | None = None,
+        duration_ms: int = 0,
+        status: str = "ok",
+        now: float | None = None,
+    ) -> None:
+        """Persist one structured LLM invocation usage telemetry sample with bounded retention."""
+        clean_bot = str(bot_id or "").strip()[:64] or "unknown"
+        clean_task = str(task_id or "").strip()[:96]
+        clean_stage = str(stage or "").strip()[:64] or "unknown"
+        clean_model = str(model or "").strip()[:120]
+        clean_status = str(status or "").strip()[:24] or "ok"
+        p_chars = max(0, int(prompt_chars))
+        r_chars = max(0, int(response_chars))
+        in_tok = max(0, int(input_tokens)) if input_tokens is not None else None
+        out_tok = max(0, int(output_tokens)) if output_tokens is not None else None
+        tot_tok = max(0, int(total_tokens)) if total_tokens is not None else (
+            (in_tok + out_tok) if (in_tok is not None and out_tok is not None) else None
+        )
+        dur_ms = max(0, int(duration_ms))
+        ts = time.time() if now is None else float(now)
+        with self._db.write() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO llm_usage_log (
+                    bot_id, task_id, stage, model, session_reused,
+                    prompt_chars, response_chars, input_tokens, output_tokens, total_tokens,
+                    duration_ms, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    clean_bot,
+                    clean_task,
+                    clean_stage,
+                    clean_model,
+                    1 if session_reused else 0,
+                    p_chars,
+                    r_chars,
+                    in_tok,
+                    out_tok,
+                    tot_tok,
+                    dur_ms,
+                    clean_status,
+                    ts,
+                ),
+            )
+            rowid = int(cur.lastrowid or 0)
+            if rowid > 0 and rowid % 100 == 0:
+                conn.execute(
+                    "DELETE FROM llm_usage_log WHERE created_at < ?",
+                    (ts - _LLM_USAGE_RETENTION_SECONDS,),
+                )
+                conn.execute(
+                    """
+                    DELETE FROM llm_usage_log WHERE id NOT IN (
+                        SELECT id FROM llm_usage_log ORDER BY id DESC LIMIT ?
+                    )
+                    """,
+                    (_MAX_LLM_USAGE_ROWS,),
+                )
+
+    def summarize_llm_usage(self, *, hours: float = 24.0, now: float | None = None) -> dict[str, Any]:
+        """Summarize LLM invocation counts, session reuse rate, and estimated/actual token volume."""
+        window_hours = max(0.1, float(hours))
+        ts = time.time() if now is None else float(now)
+        since = ts - window_hours * 3600.0
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM llm_usage_log WHERE created_at >= ?",
+                (since,),
+            ).fetchall()
+
+        def _empty_bucket() -> dict[str, Any]:
+            return {
+                "calls": 0,
+                "reused_calls": 0,
+                "error_calls": 0,
+                "prompt_chars": 0,
+                "response_chars": 0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "est_input_tokens": 0,
+                "est_output_tokens": 0,
+                "duration_ms_sum": 0,
+            }
+
+        totals = _empty_bucket()
+        by_bot_map: dict[str, dict[str, Any]] = {}
+        by_stage_map: dict[str, dict[str, Any]] = {}
+
+        def _accum(bucket: dict[str, Any], row: Any) -> None:
+            p_chars = int(row["prompt_chars"] or 0)
+            r_chars = int(row["response_chars"] or 0)
+            in_tok = row["input_tokens"]
+            out_tok = row["output_tokens"]
+            tot_tok = row["total_tokens"]
+            est_in = int(in_tok) if in_tok is not None else p_chars // 3
+            est_out = int(out_tok) if out_tok is not None else r_chars // 3
+            bucket["calls"] += 1
+            if int(row["session_reused"] or 0):
+                bucket["reused_calls"] += 1
+            if str(row["status"] or "ok") != "ok":
+                bucket["error_calls"] += 1
+            bucket["prompt_chars"] += p_chars
+            bucket["response_chars"] += r_chars
+            bucket["input_tokens"] += int(in_tok or 0)
+            bucket["output_tokens"] += int(out_tok or 0)
+            bucket["total_tokens"] += int(tot_tok) if tot_tok is not None else (int(in_tok or 0) + int(out_tok or 0))
+            bucket["est_input_tokens"] += est_in
+            bucket["est_output_tokens"] += est_out
+            bucket["duration_ms_sum"] += int(row["duration_ms"] or 0)
+
+        for row in rows:
+            _accum(totals, row)
+            b_key = str(row["bot_id"] or "unknown")
+            s_key = str(row["stage"] or "unknown")
+            _accum(by_bot_map.setdefault(b_key, _empty_bucket()), row)
+            _accum(by_stage_map.setdefault(s_key, _empty_bucket()), row)
+
+        def _finalize(bucket: dict[str, Any], extra: dict[str, Any] | None = None) -> dict[str, Any]:
+            calls = bucket["calls"]
+            out = {
+                **(extra or {}),
+                "calls": calls,
+                "reused_calls": bucket["reused_calls"],
+                "reuse_rate": round(bucket["reused_calls"] / calls, 3) if calls > 0 else 0.0,
+                "error_calls": bucket["error_calls"],
+                "prompt_chars": bucket["prompt_chars"],
+                "response_chars": bucket["response_chars"],
+                "input_tokens": bucket["input_tokens"],
+                "output_tokens": bucket["output_tokens"],
+                "total_tokens": bucket["total_tokens"],
+                "est_input_tokens": bucket["est_input_tokens"],
+                "est_output_tokens": bucket["est_output_tokens"],
+                "avg_duration_ms": round(bucket["duration_ms_sum"] / calls) if calls > 0 else 0,
+            }
+            return out
+
+        by_bot = sorted(
+            (_finalize(b, {"bot_id": k}) for k, b in by_bot_map.items()),
+            key=lambda x: (x["est_input_tokens"] + x["est_output_tokens"], x["calls"]),
+            reverse=True,
+        )[:15]
+        by_stage = sorted(
+            (_finalize(b, {"stage": k}) for k, b in by_stage_map.items()),
+            key=lambda x: (x["est_input_tokens"] + x["est_output_tokens"], x["calls"]),
+            reverse=True,
+        )[:15]
+
+        return {
+            "window_hours": window_hours,
+            "totals": _finalize(totals),
+            "by_bot": by_bot,
+            "by_stage": by_stage,
+        }
 
     def purge_bot(self, bot_id: str) -> dict[str, int]:
         """Remove scheduled probes, heartbeats, health alerts, tools, playbooks, and logs for a deleted bot."""

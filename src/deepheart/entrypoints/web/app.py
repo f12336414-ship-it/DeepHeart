@@ -615,6 +615,7 @@ def create_app(
         Route("/api/v1/community/install", local_endpoint(service.install_community_bot, CommunityInstallRequest, with_binding=False), methods=["POST"]),
         Route("/api/v1/health", _handle(api_health), methods=["GET"]),
         Route("/api/v1/office/live", local_endpoint(service.office_live, with_binding=False), methods=["GET"]),
+        Route("/api/v1/office/usage", local_endpoint(service.office_usage, with_binding=False), methods=["GET"]),
         Route(
             "/api/v1/office/tasks/{office_task_id}/approve",
             local_endpoint(service.office_approve_task, ApproveTaskRequest, with_binding=False),

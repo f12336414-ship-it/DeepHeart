@@ -788,6 +788,27 @@ class SdkAcpClient:
 
         return _run_sync_in_thread(runner)
 
+    def open_pinned_session(
+        self,
+        *,
+        model: str | None = None,
+        reasoning_effort: str | None = "low",
+        permission_handler: AcpPermissionHandler | None = None,
+        max_turns: int = 12,
+    ) -> PinnedAcpSession | None:
+        """Open a multi-turn reusable ACP session pinned to one pooled subprocess."""
+        env = os.environ if self._environ is None else self._environ
+        enabled = str(env.get("DEEPHEART_ACP_SESSION_REUSE", "1")).strip().lower() not in {"0", "false", "no", "off"}
+        if not enabled or self._stream_opener is not None:
+            return None
+        return PinnedAcpSession(
+            client=self,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            permission_handler=permission_handler or StaticPermissionPolicy("deny_all"),
+            max_turns=max_turns,
+        )
+
     def _should_pool(self, request: AcpSessionRequest) -> bool:
         env = os.environ if self._environ is None else self._environ
         enabled = str(env.get("DEEPHEART_ACP_POOL", "")).strip().lower() in {"1", "true", "yes", "on"}
@@ -1034,17 +1055,7 @@ class SdkAcpClient:
         if bridge.overflow_error:
             raise AcpExecutionError(bridge.overflow_error)
 
-        usage = dict(bridge.usage) if bridge.usage is not None else None
-        if prompt_res.usage is not None:
-            turn_usage = {
-                "input_tokens": prompt_res.usage.input_tokens,
-                "output_tokens": prompt_res.usage.output_tokens,
-                "total_tokens": prompt_res.usage.total_tokens,
-            }
-            if usage is None:
-                usage = turn_usage
-            else:
-                usage.update(turn_usage)
+        usage = _merge_turn_usage(bridge, prompt_res)
 
         agent_info = init_res.agent_info
         return AcpTurnResult(
@@ -1117,6 +1128,39 @@ class SdkAcpClientFactory:
 _POOL_IDLE_TTL_SECONDS = 600.0
 _MAX_IDLE_PER_KEY = 2
 _PoolKey = tuple[str, str, tuple[str, ...], tuple[tuple[str, str], ...], str, str]
+
+
+def _merge_turn_usage(bridge: _SdkClientBridge, prompt_res: Any) -> dict[str, Any] | None:
+    usage = dict(bridge.usage) if bridge.usage is not None else None
+    raw_usage = getattr(prompt_res, "usage", None)
+    if raw_usage is not None:
+        turn_usage = {
+            "input_tokens": raw_usage.input_tokens,
+            "output_tokens": raw_usage.output_tokens,
+            "total_tokens": raw_usage.total_tokens,
+        }
+        if usage is None:
+            usage = turn_usage
+        else:
+            usage.update(turn_usage)
+    return usage
+
+
+def _pool_key_for_client(client: SdkAcpClient, executable: str, resolved_env: dict[str, str]) -> _PoolKey:
+    auth = client._profile.authorization
+    auth_stamp = (
+        f"{auth.credential_id}|{auth.authorized_at}|{auth.verified_at}"
+        if auth is not None
+        else ""
+    )
+    return (
+        client._profile.agent_id,
+        executable,
+        tuple(client._profile.command[1:]),
+        tuple(sorted(resolved_env.items())),
+        client._profile.auth_method or "",
+        auth_stamp,
+    )
 
 
 @dataclass
@@ -1361,20 +1405,7 @@ class _PersistentAcpPool:
         cancel_event: threading.Event | None,
     ) -> AcpTurnResult:
         await self._evict_expired()
-        auth = client._profile.authorization
-        auth_stamp = (
-            f"{auth.credential_id}|{auth.authorized_at}|{auth.verified_at}"
-            if auth is not None
-            else ""
-        )
-        key: _PoolKey = (
-            client._profile.agent_id,
-            executable,
-            tuple(client._profile.command[1:]),
-            tuple(sorted(resolved_env.items())),
-            client._profile.auth_method or "",
-            auth_stamp,
-        )
+        key = _pool_key_for_client(client, executable, resolved_env)
         await self._evict_superseded_for_agent(client._profile.agent_id, key)
         timeout = request.timeout_seconds if request.timeout_seconds is not None else client._profile.timeout_seconds
         deadline = time.monotonic() + timeout
@@ -1483,6 +1514,317 @@ class _PersistentAcpPool:
 
 
 _ACP_POOL = _PersistentAcpPool()
+
+
+class PinnedAcpSession:
+    """Keep a single ACP subprocess + session_id alive across multiple turns of one task."""
+
+    def __init__(
+        self,
+        *,
+        client: SdkAcpClient,
+        model: str | None = None,
+        reasoning_effort: str | None = "low",
+        permission_handler: AcpPermissionHandler | None = None,
+        max_turns: int = 12,
+    ) -> None:
+        self._client = client
+        self._model = model
+        self._reasoning_effort = reasoning_effort
+        self._permission_handler = permission_handler or StaticPermissionPolicy("deny_all")
+        self._max_turns = max(1, min(32, int(max_turns)))
+        self._entry: _PooledAcpEntry | None = None
+        self._key: _PoolKey | None = None
+        self._session_id: str | None = None
+        self._active_model: str | None = None
+        self._turns = 0
+        self._closed = False
+
+    def __enter__(self) -> PinnedAcpSession:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    @property
+    def has_active_session(self) -> bool:
+        return (
+            not self._closed
+            and self._entry is not None
+            and self._session_id is not None
+            and self._turns < self._max_turns
+            and self._entry.process.returncode is None
+        )
+
+    async def _release_current_async(self, *, reusable: bool) -> None:
+        entry = self._entry
+        self._entry = None
+        self._session_id = None
+        self._active_model = None
+        self._turns = 0
+        if entry is None:
+            return
+        env = os.environ if self._client._environ is None else self._client._environ
+        pool_enabled = str(env.get("DEEPHEART_ACP_POOL", "")).strip().lower() in {"1", "true", "yes", "on"}
+        await _ACP_POOL._release_entry(entry, reusable=bool(reusable and pool_enabled))
+
+    async def _acquire_and_open_session(
+        self,
+        *,
+        key: _PoolKey,
+        executable: str,
+        resolved_env: dict[str, str],
+        secrets: tuple[str, ...],
+        effective_model: str | None,
+        deadline: float,
+        from_pool_only: bool = False,
+    ) -> tuple[_PooledAcpEntry, str, bool]:
+        await _ACP_POOL._evict_expired()
+        await _ACP_POOL._evict_superseded_for_agent(self._client._profile.agent_id, key)
+        entry = _ACP_POOL._pop_idle(key) if not from_pool_only else None
+        reused_proc = entry is not None
+        if entry is None:
+            entry = await _ACP_POOL._spawn_entry(
+                key=key,
+                client=self._client,
+                executable=executable,
+                resolved_env=resolved_env,
+                secrets=secrets,
+                permission_handler=self._permission_handler,
+                event_handler=None,
+                timeout=max(0.01, deadline - time.monotonic()),
+            )
+        else:
+            entry.bridge.reset_turn(permission_handler=self._permission_handler, event_handler=None)
+            entry.stderr_buffer.clear()
+
+        try:
+            wire_cwd = _acp_wire_path(Path(entry.pool_dir.name), executable)
+            new_sess = await asyncio.wait_for(
+                entry.conn.new_session(cwd=wire_cwd, mcp_servers=[]),
+                timeout=max(0.01, deadline - time.monotonic()),
+            )
+            config_options = getattr(new_sess, "config_options", None) or []
+            try:
+                sid = validate_acp_session_id(new_sess.session_id)
+            except ValueError as exc:
+                raise AcpExecutionError(str(exc)) from exc
+            effective_mode = self._client._profile.mode
+            if effective_mode:
+                await asyncio.wait_for(
+                    entry.conn.set_session_mode(session_id=sid, mode_id=effective_mode),
+                    timeout=max(0.01, deadline - time.monotonic()),
+                )
+            if effective_model:
+                selected = await asyncio.wait_for(
+                    entry.conn.set_config_option(config_id="model", session_id=sid, value=effective_model),
+                    timeout=max(0.01, deadline - time.monotonic()),
+                )
+                config_options = getattr(selected, "config_options", None) or []
+            if self._reasoning_effort:
+                for option in config_options:
+                    if getattr(option, "category", None) != "thought_level" or option.current_value == self._reasoning_effort:
+                        continue
+                    values = (
+                        item.value
+                        for group in getattr(option, "options", ())
+                        for item in getattr(group, "options", (group,))
+                    )
+                    if self._reasoning_effort in values:
+                        await asyncio.wait_for(
+                            entry.conn.set_config_option(
+                                config_id=option.id,
+                                session_id=sid,
+                                value=self._reasoning_effort,
+                            ),
+                            timeout=max(0.01, deadline - time.monotonic()),
+                        )
+                        break
+            return entry, sid, reused_proc
+        except BaseException:
+            await _ACP_POOL._release_entry(entry, reusable=False)
+            raise
+
+    async def _run_turn_async(
+        self,
+        prompt: str,
+        *,
+        system_context: str | None,
+        model: str | None,
+        timeout_seconds: float | None,
+        cancel_event: threading.Event | None,
+    ) -> tuple[AcpTurnResult, bool]:
+        if self._closed:
+            raise AcpExecutionError("Pinned ACP session is closed")
+        self._client.preflight()
+        resolved_env = self._client._profile.resolved_env(self._client._environ)
+        secrets = self._client._profile.secret_values(self._client._environ)
+        executable = AcpAgentRegistry.resolve_executable(self._client._profile, self._client._environ)
+        key = _pool_key_for_client(self._client, executable, resolved_env)
+        effective_model = model or self._model or self._client._profile.model
+        timeout = timeout_seconds if timeout_seconds is not None else self._client._profile.timeout_seconds
+        deadline = time.monotonic() + timeout
+
+        can_continue = (
+            self.has_active_session
+            and self._key == key
+            and effective_model == self._active_model
+        )
+        if not can_continue:
+            await self._release_current_async(reusable=True)
+
+        session_reused = can_continue
+        from_pooled_idle = False
+        if can_continue:
+            assert self._entry is not None and self._session_id is not None
+            entry = self._entry
+            sid = self._session_id
+            entry.bridge.reset_turn(permission_handler=self._permission_handler, event_handler=None)
+            entry.stderr_buffer.clear()
+        else:
+            entry, sid, from_pooled_idle = await self._acquire_and_open_session(
+                key=key,
+                executable=executable,
+                resolved_env=resolved_env,
+                secrets=secrets,
+                effective_model=effective_model,
+                deadline=deadline,
+            )
+            self._entry = entry
+            self._key = key
+            self._session_id = sid
+            self._active_model = effective_model
+            self._turns = 0
+
+        full_prompt = prompt
+        if not can_continue and system_context and system_context.strip():
+            full_prompt = (
+                f"Controller rules for this turn:\n{system_context.strip()}\n\n"
+                f"Task instructions:\n{prompt}"
+            )
+
+        async def _send_prompt(target_entry: _PooledAcpEntry, target_sid: str, payload: str) -> AcpTurnResult:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise AcpTurnTimeout("ACP session setup exhausted the turn deadline")
+            target_entry.bridge.prompt_started = True
+            prompt_res = await self._client._await_prompt_with_cancel(
+                conn=target_entry.conn,
+                session_id=target_sid,
+                prompt=payload,
+                timeout=remaining,
+                cancel_event=cancel_event,
+            )
+            if target_entry.bridge.overflow_error:
+                raise AcpExecutionError(target_entry.bridge.overflow_error)
+            usage = _merge_turn_usage(target_entry.bridge, prompt_res)
+            agent_info = target_entry.init_res.agent_info
+            return AcpTurnResult(
+                session_id=target_sid,
+                text=target_entry.bridge.text,
+                final_message=target_entry.bridge.final_message,
+                stop_reason=prompt_res.stop_reason,
+                agent_name=agent_info.name if agent_info is not None else None,
+                agent_version=agent_info.version if agent_info is not None else None,
+                updates=tuple(target_entry.bridge.updates),
+                usage=usage,
+            )
+
+        try:
+            res = await _send_prompt(entry, sid, full_prompt)
+            turn_text = res.final_message if res.final_message is not None else res.text
+            if detect_acp_quota_message(turn_text):
+                await self._release_current_async(reusable=False)
+                if not can_continue and from_pooled_idle and (deadline - time.monotonic()) > 2.0 and not (cancel_event and cancel_event.is_set()):
+                    await _ACP_POOL._evict_key(key)
+                    fresh_entry, fresh_sid, _ = await self._acquire_and_open_session(
+                        key=key,
+                        executable=executable,
+                        resolved_env=resolved_env,
+                        secrets=secrets,
+                        effective_model=effective_model,
+                        deadline=deadline,
+                        from_pool_only=True,
+                    )
+                    self._entry = fresh_entry
+                    self._key = key
+                    self._session_id = fresh_sid
+                    self._active_model = effective_model
+                    self._turns = 0
+                    res = await _send_prompt(fresh_entry, fresh_sid, full_prompt)
+                    turn_text = res.final_message if res.final_message is not None else res.text
+                    if detect_acp_quota_message(turn_text):
+                        await self._release_current_async(reusable=False)
+                        return res, False
+                    if res.stop_reason == "end_turn" and fresh_entry.process.returncode is None:
+                        self._turns = 1
+                    else:
+                        await self._release_current_async(reusable=False)
+                    return res, False
+                return res, session_reused
+            if res.stop_reason != "end_turn" or entry.process.returncode is not None:
+                await self._release_current_async(reusable=False)
+            else:
+                self._turns += 1
+            return res, session_reused
+        except AcpError:
+            await self._release_current_async(reusable=False)
+            raise
+        except (RequestError, OSError, EOFError, ValueError, TimeoutError) as exc:
+            tail = _redact_tail(entry.stderr_buffer, secrets)
+            suffix = f" ({tail})" if tail else ""
+            prompt_started = entry.bridge.prompt_started
+            await self._release_current_async(reusable=False)
+            error_cls = AcpExecutionError if prompt_started else AcpBlockedError
+            raise error_cls(f"ACP agent {self._client._profile.agent_id!r} failed: {exc}{suffix}") from exc
+
+    def run_turn(
+        self,
+        prompt: str,
+        *,
+        system_context: str | None = None,
+        model: str | None = None,
+        timeout_seconds: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[AcpTurnResult, bool]:
+        loop = _ACP_POOL._ensure_loop()
+        return asyncio.run_coroutine_threadsafe(
+            self._run_turn_async(
+                prompt,
+                system_context=system_context,
+                model=model,
+                timeout_seconds=timeout_seconds,
+                cancel_event=cancel_event,
+            ),
+            loop,
+        ).result()
+
+    def reset(self) -> None:
+        if self._entry is None and self._session_id is None:
+            return
+        with _ACP_POOL._lock:
+            loop = _ACP_POOL._loop
+        if loop is None or loop.is_closed():
+            self._entry = None
+            self._session_id = None
+            self._active_model = None
+            self._turns = 0
+            return
+        with contextlib.suppress(Exception):
+            asyncio.run_coroutine_threadsafe(self._release_current_async(reusable=False), loop).result(timeout=3.0)
+
+    def close(self) -> None:
+        self._closed = True
+        if self._entry is None:
+            return
+        with _ACP_POOL._lock:
+            loop = _ACP_POOL._loop
+        if loop is None or loop.is_closed():
+            self._entry = None
+            self._session_id = None
+            return
+        with contextlib.suppress(Exception):
+            asyncio.run_coroutine_threadsafe(self._release_current_async(reusable=True), loop).result(timeout=3.0)
 
 
 def close_acp_process_pool() -> None:

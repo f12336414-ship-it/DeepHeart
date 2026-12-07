@@ -32,7 +32,7 @@ from .protocol import (
 )
 from .registry import AcpAgentRegistry
 from .resolver import ResolvedBotExecution, parse_tool_spec, resolve_bot_execution
-from .sdk_client import SdkAcpClient, SdkAcpClientFactory, close_acp_process_pool, invalidate_acp_process_pool
+from .sdk_client import PinnedAcpSession, SdkAcpClient, SdkAcpClientFactory, close_acp_process_pool, invalidate_acp_process_pool
 from .store import (
     AcpConfigStore,
     AcpStoredConfig,
@@ -76,6 +76,7 @@ __all__ = [
     "BotExecutionBinding",
     "DiscoveredAcpProvider",
     "GlobalAcpBinding",
+    "PinnedAcpSession",
     "ResolvedBotExecution",
     "RoleToolBinding",
     "SdkAcpClient",
