@@ -532,6 +532,75 @@ def _pause_for_approval(queue: TaskQueue, lease: TaskLease, action: dict[str, An
     )
 
 
+def _summarize_last_step_obs(steps: list[dict[str, Any]]) -> str:
+    if not steps:
+        return "暂无步骤输出"
+    obs = steps[-1].get("observation")
+    if isinstance(obs, dict):
+        for key in ("action_note", "summary", "title", "final_url", "file", "error"):
+            val = obs.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:200]
+        if "returncode" in obs:
+            return f"脚本退出码 {obs['returncode']}"
+        return json.dumps(obs, ensure_ascii=False, default=str)[:200]
+    return str(obs)[:200]
+
+
+def _extract_last_browser_hint(steps: list[dict[str, Any]]) -> tuple[str, str]:
+    for entry in reversed(steps):
+        if entry.get("action") in {"browser_act", "browser_read", "browser_login"}:
+            obs = entry.get("observation")
+            if isinstance(obs, dict):
+                u = str(obs.get("final_url") or "").strip()
+                s = str(obs.get("session_name") or "").strip()
+                if u or s:
+                    return u, s
+    return "", ""
+
+
+def _is_unlimited_approved(task: Task) -> bool:
+    detail = task.pause_detail if isinstance(task.pause_detail, dict) else {}
+    action = detail.get("action") if isinstance(detail.get("action"), dict) else {}
+    return action.get("kind") == "continue_unlimited" and _is_approved(task, action)
+
+
+def _pause_for_limit_lift(
+    queue: TaskQueue,
+    lease: TaskLease,
+    *,
+    reason: str,
+    goal: str,
+    steps: list[dict[str, Any]],
+    total_steps_so_far: int,
+) -> Task:
+    last_url, last_session = _extract_last_browser_hint(steps)
+    compact_steps = steps[-12:]
+    action_payload: dict[str, Any] = {
+        "kind": "continue_unlimited",
+        "task": lease.task.task_id,
+        "reason": reason,
+        "goal": goal,
+        "steps": compact_steps,
+        "total_steps_so_far": int(total_steps_so_far),
+        **({"last_url": last_url} if last_url else {}),
+        **({"last_session_name": last_session} if last_session else {}),
+    }
+    latest_text = _summarize_last_step_obs(steps)
+    url_line = f"\n当前页面：{last_url}" if last_url else ""
+    goal_preview = goal.strip().splitlines()[0][:100]
+    if reason == "max_duration":
+        header = f"任务「{goal_preview}」已连续运行达到单轮默认安全时长上限（已完成 {total_steps_so_far} 步），目前仍在推进中。"
+    else:
+        header = f"任务「{goal_preview}」已连续执行 {total_steps_so_far} 步（达到默认安全步数上限），目前仍在推进中。"
+    summary = (
+        f"{header}{url_line}\n"
+        f"最新进展：{latest_text}\n"
+        "是否同意解除步数与时长上限，让我继续执行直到完成？（仍保留连续 10 分钟无新进展自动止损保护）"
+    )
+    return _pause_for_approval(queue, lease, action_payload, summary)
+
+
 def _resolve_no_progress_seconds(requested: float | None = None) -> float:
     """Resolve no-progress stall threshold (seconds), defaulting to 10 minutes."""
     if requested is not None and requested > 0:
@@ -3351,12 +3420,13 @@ def _run_muse_solve(
 ) -> Task:
     steps: list[dict[str, Any]] = []
     no_progress_secs = _resolve_no_progress_seconds(args.no_progress_seconds)
+    unlimited = _is_unlimited_approved(lease.task)
     own_deadline = not isinstance(cancel, _DeadlineCancel)
     deadline_cancel = (
         _DeadlineCancel(
             cancel,
             no_progress_secs,
-            max_total_seconds=max(_MUSE_SOLVE_MAX_SECONDS, no_progress_secs),
+            max_total_seconds=None if unlimited else max(_MUSE_SOLVE_MAX_SECONDS, no_progress_secs),
         )
         if own_deadline
         else cancel
@@ -3377,6 +3447,7 @@ def _run_muse_solve(
                 evolution_mode=evolution_mode,
                 strategy_pivot_mode=strategy_pivot_mode,
                 delegation_depth=delegation_depth,
+                unlimited=unlimited,
             )
         except (AcpError, TimeoutError):
             if deadline_cancel.timed_out and own_deadline:
@@ -3387,6 +3458,22 @@ def _run_muse_solve(
                         completed_refs.append(str(obs["final_url"]))
                 ref_note = f"（已抓取：{'、'.join(completed_refs[:3])}）" if completed_refs else ""
                 reason = getattr(deadline_cancel, "timeout_reason", "") or "no_progress"
+                if (
+                    reason == "max_duration"
+                    and not unlimited
+                    and not autonomous_restricted
+                    and not evolution_mode
+                    and not strategy_pivot_mode
+                    and delegation_depth == 0
+                ):
+                    return _pause_for_limit_lift(
+                        queue,
+                        lease,
+                        reason="max_duration",
+                        goal=args.goal,
+                        steps=steps,
+                        total_steps_so_far=len([s for s in steps if s.get("step", 0) > 0]),
+                    )
                 if reason == "no_progress":
                     stall_secs = float(getattr(deadline_cancel, "no_progress_seconds", no_progress_secs) or no_progress_secs)
                     dur = (
@@ -3430,12 +3517,14 @@ def _run_muse_solve_impl(
     evolution_mode: bool = False,
     strategy_pivot_mode: bool = False,
     delegation_depth: int = 0,
+    unlimited: bool = False,
 ) -> Task:
     task = lease.task
     bot_id = task.payload.get("bot_id", "analyst")
     card = stores.registry().get(bot_id)
     muse_store = MuseStore(state_dir)
     goal = args.goal
+    prior_steps_offset = 0
 
     if task.approval and isinstance(task.pause_detail, dict):
         if (
@@ -3446,7 +3535,7 @@ def _run_muse_solve_impl(
             and task.approval.get("mode") in {"window", "cookies", "credentials"}
         ):
             goal = str(task.pause_detail.get("goal") or goal)
-            steps = list(task.pause_detail.get("steps") or [])
+            steps[:] = list(task.pause_detail.get("steps") or [])
             res = _run_muse_browser(
                 state_dir,
                 url=task.pause_detail["url"],
@@ -3471,9 +3560,28 @@ def _run_muse_solve_impl(
             action = task.pause_detail.get("action") or {}
             if _is_approved(task, action):
                 goal = str(action.get("goal") or goal)
-                steps = list(action.get("steps") or [])
+                steps[:] = list(action.get("steps") or [])
                 kind = action.get("kind")
-                if kind == "browser_login":
+                if kind == "continue_unlimited":
+                    unlimited = True
+                    restored_count = len([s for s in steps if s.get("step", 0) > 0])
+                    total_prior = int(action.get("total_steps_so_far") or restored_count)
+                    prior_steps_offset = max(0, total_prior - restored_count)
+                    last_url = str(action.get("last_url") or "").strip()
+                    last_session = str(action.get("last_session_name") or "").strip()
+                    steps.append({
+                        "step": 0,
+                        "action": "limit_lifted",
+                        "observation": {
+                            "ok": True,
+                            "unlimited": True,
+                            "prior_steps": total_prior,
+                            "note": "用户已确认解除步数与时长上限，请从当前最新进展继续执行直到目标完成。",
+                            **({"resume_url": last_url} if last_url else {}),
+                            **({"session_name": last_session} if last_session else {}),
+                        },
+                    })
+                elif kind == "browser_login":
                     res = _run_muse_browser(
                         state_dir,
                         url=action["url"],
@@ -3559,6 +3667,8 @@ def _run_muse_solve_impl(
             evolution_mode=evolution_mode,
             strategy_pivot_mode=strategy_pivot_mode,
             delegation_depth=delegation_depth,
+            unlimited=unlimited,
+            prior_steps_offset=prior_steps_offset,
         )
     finally:
         browser_pool.close_all()
@@ -3584,6 +3694,8 @@ def _run_muse_solve_loop(
     evolution_mode: bool = False,
     strategy_pivot_mode: bool = False,
     delegation_depth: int = 0,
+    unlimited: bool = False,
+    prior_steps_offset: int = 0,
 ) -> Task:
     task = lease.task
     if discovery_note and not steps:
@@ -3687,7 +3799,7 @@ def _run_muse_solve_loop(
             obs_summary = str(last_obs)[:200]
         now_mono = time.monotonic()
         payload = {
-            "steps_completed": len([s for s in steps if s.get("step", 0) > 0]),
+            "steps_completed": prior_steps_offset + len([s for s in steps if s.get("step", 0) > 0]),
             "last_action": str(last_action or ""),
             "last_thought": str(last_thought or "")[:200],
             "last_observation": obs_summary,
@@ -3701,7 +3813,9 @@ def _run_muse_solve_loop(
 
     _emit_progress(last_action="started", last_thought=goal[:200])
     safety_max_steps = _MUSE_SOLVE_SAFETY_MAX_STEPS
-    for _ in range(safety_max_steps):
+    steps_this_turn = 0
+    while unlimited or steps_this_turn < safety_max_steps:
+        steps_this_turn += 1
         while len(steps) > progress_checked_steps:
             step_entry = steps[progress_checked_steps]
             progress_checked_steps += 1
@@ -3759,10 +3873,11 @@ def _run_muse_solve_loop(
             {
                 "goal": goal,
                 "steps_taken": steps[-8:],
-                "steps_completed": len([s for s in steps if s.get("step", 0) > 0]),
+                "steps_completed": prior_steps_offset + len([s for s in steps if s.get("step", 0) > 0]),
                 "seconds_without_progress": int(max(0.0, time.monotonic() - last_progress_at)),
                 "no_progress_limit_seconds": int(no_progress_limit),
                 "consecutive_no_progress_steps": consecutive_no_progress,
+                **({"unlimited_mode": True} if unlimited else {}),
                 **({"active_browser_sessions": live_sessions} if live_sessions else {}),
                 "existing_projects": projects,
                 **({"existing_project_files": project_files} if project_files else {}),
@@ -4589,13 +4704,30 @@ def _run_muse_solve_loop(
                 return _pause_for_approval(queue, lease, action_payload, prompt_msg)
             steps.append({"step": len(steps) + 1, "action": "request_approval", "observation": {"error": "incomplete approval arguments"}})
 
-    last_obs = steps[-1].get("observation") if steps else {}
+    total_steps_so_far = prior_steps_offset + len([s for s in steps if s.get("step", 0) > 0])
+    if (
+        not unlimited
+        and not autonomous_restricted
+        and not evolution_mode
+        and not strategy_pivot_mode
+        and delegation_depth == 0
+    ):
+        return _pause_for_limit_lift(
+            queue,
+            lease,
+            reason="step_limit",
+            goal=goal,
+            steps=steps,
+            total_steps_so_far=total_steps_so_far,
+        )
+
+    latest_summary = _summarize_last_step_obs(steps)
     return queue.finish(
         lease,
         {
             "tool": "muse.solve",
             "steps": steps,
-            "summary": f"已连续执行 {len(steps)} 步安全上限处理「{goal}」，当前最新进展：{json.dumps(last_obs, ensure_ascii=False)[:800]}",
+            "summary": f"已连续执行 {total_steps_so_far} 步处理「{goal}」，当前最新进展：{latest_summary}",
         },
         steer_version=0,
     )

@@ -65,7 +65,7 @@ def run_discovery(root, stores, queue, lease, stopping: Event):
         approval = task.approval or {}
         action = detail.get("action", {})
         if approval and (
-            action.get("kind") in {"browser_login", "install_deps", "start_service", "enable_heartbeat"}
+            action.get("kind") in {"browser_login", "install_deps", "start_service", "enable_heartbeat", "continue_unlimited"}
             or (detail.get("kind") == "browser_login" and approval.get("kind") == "browser_login")
         ):
             from .muse import run_muse_solve_fallback

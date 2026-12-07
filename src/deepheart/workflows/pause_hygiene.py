@@ -96,6 +96,8 @@ def _superseded_sub_key(pause_kind: str, detail: dict[str, Any], action: dict[st
         ak = str(action.get("kind") or "")
         if ak == "enable_heartbeat":
             return str(action.get("mode") or "chat")
+        if ak == "continue_unlimited":
+            return str(action.get("task") or "")
         if ak in {"enable_capability", "grant_capability"}:
             reg = action.get("registry") if isinstance(action.get("registry"), dict) else {}
             return str(reg.get("id") or action.get("name") or "")

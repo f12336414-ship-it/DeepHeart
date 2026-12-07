@@ -151,7 +151,7 @@ CHAT_APPROVAL_VERBS = {
     "retry_discovery": "重查", "review_record": "资料", "sync_attachment": "同步",
     "write_projects": "写入项目", "check_projects": "核对项目",
     "enable_heartbeat": "开启定时", "install_deps": "安装依赖", "start_service": "启动服务",
-    "browser_login": "打开登录",
+    "browser_login": "打开登录", "continue_unlimited": "继续执行",
 }
 TaskStatus = Literal["queued", "running", "paused", "completed", "failed", "cancelled"]
 

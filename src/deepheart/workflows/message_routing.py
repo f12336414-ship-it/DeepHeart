@@ -118,6 +118,7 @@ CLARIFICATION_ACK = "已收到补充，继续原任务。"
 SHORTHAND_APPROVAL_KINDS = frozenset({
     "create_specialist", "enable_capability", "grant_capability", "review_record",
     "enable_heartbeat", "install_deps", "start_service", "browser_login",
+    "continue_unlimited",
 })
 
 
@@ -650,6 +651,14 @@ def _decision_command(text):
     )
 
 
+def _continuation_approval_match(text):
+    return re.fullmatch(
+        r"(?:@(?P<bot>[A-Za-z0-9_][A-Za-z0-9_-]{0,63})\s+)?"
+        r"(?:确认继续|同意继续|解除上限|继续执行|继续)(?:\s*(?:解除上限|到结束|吧))?[。！!~～]?",
+        text.strip(),
+    )
+
+
 def _decision_reply(receipt, operation=None):
     if receipt.get("answered"):
         return CLARIFICATION_ACK
@@ -780,9 +789,11 @@ def dispatch(root, store, channels, key, stopping):
         store.reply(key, NotificationAccess(root).revoke_from_chat(key, bot))
         return
     command = _decision_command(text)
+    cont_cmd = None if command else _continuation_approval_match(text)
     receipt = channels.queue.chat_decision_receipt(key)
     if receipt:
-        answer = _decision_reply(receipt, command.group("operation") if command else None)
+        op_name = command.group("operation") if command else ("继续执行" if cont_cmd else None)
+        answer = _decision_reply(receipt, op_name)
         store.pin(key, {"question": answer})
         store.reply(key, answer)
         return
@@ -837,6 +848,17 @@ def dispatch(root, store, channels, key, stopping):
             command.group("operation"), command.group("token"),
             label=command.group("label"),
             bot_id=command.group("bot"),
+            quoted=bool(msg.get("quoted")),
+        )
+        if answer is not None:
+            store.pin(key, {"install_command": True})
+            store.reply(key, answer)
+            return
+    elif cont_cmd:
+        answer = _install_reply(
+            store, channels, key, "确认",
+            "继续执行", None,
+            bot_id=cont_cmd.group("bot"),
             quoted=bool(msg.get("quoted")),
         )
         if answer is not None:
@@ -996,7 +1018,7 @@ def collect(store, channels):
                     content += f"\n确认{verb} {token}\n拒绝{verb} {token}"
                     if task.pause_detail["action"].get("registry") and verb in {"安装","授权使用"}:
                         content += f"\n仅本次 {token}"
-                    if verb in {"创建", "安装", "授权使用", "开启定时", "安装依赖", "启动服务", "打开登录"}:
+                    if verb in {"创建", "安装", "授权使用", "开启定时", "安装依赖", "启动服务", "打开登录", "继续执行"}:
                         content += "\n若当前只有这一项待确认，也可直接回复「确认」或「拒绝」。"
                     if verb == "资料":
                         content += f"\n也可回复「确认」继续，或回复「补充 {token} 要修改的内容」重新审核。"

@@ -2936,6 +2936,168 @@ def test_muse_solve_browser_act_security_locks_and_closes_on_run_script(tmp_path
     assert closed_before_script["val"] is True
 
 
+def test_muse_solve_step_limit_pauses_and_lifts_limits_after_chat_approval(tmp_path, monkeypatch):
+    from deepheart.workflows import muse as muse_mod
+    from deepheart.workflows.muse import MuseSolveStep
+
+    channels, store, _binding = _bind_qq(tmp_path)
+    monkeypatch.setattr(muse_mod, "_MUSE_SOLVE_SAFETY_MAX_STEPS", 3)
+    monkeypatch.setattr(muse_mod, "_web_search", lambda query, limit=5: {
+        "query": query,
+        "items": [{"title": query, "url": f"https://example.com/{query}", "snippet": "ok"}],
+    })
+
+    seen_prompts = []
+
+    def fake_structured(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "private-intake":
+            return schema.model_validate({
+                "bot": "analyst",
+                "action": "dispatch",
+                "tool": "muse.solve",
+                "arguments": {"goal": "完成多阶段长任务"},
+            })
+        if stage == "muse-solve":
+            p = json.loads(prompt)
+            seen_prompts.append(p)
+            done = int(p.get("steps_completed", 0))
+            if done < 7:
+                return MuseSolveStep(action="web_search", query=f"step-{done + 1}", thought=f"running step {done + 1}")
+            return MuseSolveStep(action="finish", answer=f"已完成全部 {done} 步长任务")
+        raise AssertionError(stage)
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_structured)
+
+    k1 = store.receive("qq-app", "owner", "m-lim-1", "完成多阶段长任务", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k1, Event())
+    paused = CodingWorker(tmp_path, "w-lim-1", lambda: None, pool="light", sweep_background=False).run_once()
+    assert paused is not None and paused.status == "paused"
+    detail = paused.pause_detail
+    assert detail["kind"] == "approval_required"
+    assert detail["action"]["kind"] == "continue_unlimited"
+    assert detail["action"]["reason"] == "step_limit"
+    assert detail["action"]["total_steps_so_far"] == 3
+    assert "3 步" in detail["summary"] and "是否同意解除步数与时长上限" in detail["summary"]
+
+    message_routing.collect(store, channels)
+    rid = identity("reply", k1, f"pause-{paused.pause_version}")
+    notice = Notifications(tmp_path).get(rid) if hasattr(Notifications(tmp_path), "get") else None
+    if notice is not None:
+        assert "继续执行" in notice.body
+        assert "确认" in notice.body
+    _mark_reply_delivered(tmp_path, k1, f"pause-{paused.pause_version}")
+
+    # User naturally replies "继续" to lift the cap and resume
+    k_cont = store.receive("qq-app", "owner", "m-lim-2", "继续", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k_cont, Event())
+    assert channels.status(paused.task_id).status == "queued"
+
+    resumed = CodingWorker(tmp_path, "w-lim-2", lambda: None, pool="light", sweep_background=False).run_once()
+    assert resumed is not None and resumed.status == "completed"
+    assert "已完成全部 7 步长任务" in resumed.result["summary"]
+    assert any(p.get("unlimited_mode") is True for p in seen_prompts[3:])
+    assert seen_prompts[3]["steps_completed"] == 3
+
+
+def test_muse_solve_limit_lift_rejection_max_duration_and_autonomous_cap(tmp_path, monkeypatch):
+    from deepheart.workflows import muse as muse_mod
+    from deepheart.workflows.muse import MuseSolveStep
+
+    channels, store, _binding = _bind_qq(tmp_path)
+    monkeypatch.setattr(muse_mod, "_MUSE_SOLVE_SAFETY_MAX_STEPS", 2)
+    monkeypatch.setattr(muse_mod, "_web_search", lambda query, limit=5: {
+        "query": query,
+        "items": [{"title": query, "url": f"https://example.com/{query}", "snippet": "ok"}],
+    })
+
+    # 1. Rejection cancels the paused task cleanly
+    def fake_reject(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "private-intake":
+            return schema.model_validate({
+                "bot": "analyst",
+                "action": "dispatch",
+                "tool": "muse.solve",
+                "arguments": {"goal": "可取消长任务"},
+            })
+        if stage == "muse-solve":
+            p = json.loads(prompt)
+            return MuseSolveStep(action="web_search", query=f"r-{p.get('steps_completed', 0)}")
+        raise AssertionError(stage)
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_reject)
+    k_rej = store.receive("qq-app", "owner", "m-rej-1", "可取消长任务", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k_rej, Event())
+    paused_rej = CodingWorker(tmp_path, "w-rej", lambda: None, pool="light", sweep_background=False).run_once()
+    assert paused_rej is not None and paused_rej.status == "paused"
+    message_routing.collect(store, channels)
+    _mark_reply_delivered(tmp_path, k_rej, f"pause-{paused_rej.pause_version}")
+
+    k_no = store.receive("qq-app", "owner", "m-rej-2", "拒绝", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k_no, Event())
+    assert channels.status(paused_rej.task_id).status == "cancelled"
+
+    # 2. max_duration pauses interactively, then runs with max_total_seconds=None once approved
+    monkeypatch.setattr(muse_mod, "_MUSE_SOLVE_SAFETY_MAX_STEPS", 20)
+
+    def fake_duration(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        p = json.loads(prompt)
+        done = int(p.get("steps_completed", 0))
+        if not p.get("unlimited_mode"):
+            assert stopping.max_total_seconds is not None
+            if done == 0:
+                return MuseSolveStep(action="web_search", query="dur-0")
+            stopping._on_total_timeout()
+            return MuseSolveStep(action="web_search", query="dur-1")
+        assert stopping.max_total_seconds is None
+        if done < 3:
+            return MuseSolveStep(action="web_search", query=f"dur-{done}")
+        return MuseSolveStep(action="finish", answer="时长上限解除后顺利完成")
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_duration)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "时长上限测试",
+        "tool_call": {"tool": "muse.solve", "arguments": {"goal": "时长上限测试"}},
+    }, task_id="muse-max-dur-pause", pool="light")
+    paused_dur = CodingWorker(tmp_path, "w-dur-1", lambda: None, pool="light", sweep_background=False).run_once()
+    assert paused_dur is not None and paused_dur.status == "paused"
+    assert paused_dur.pause_detail["action"]["kind"] == "continue_unlimited"
+    assert paused_dur.pause_detail["action"]["reason"] == "max_duration"
+
+    channels.queue.resume(
+        paused_dur.task_id,
+        {
+            "kind": "action_approval",
+            "pause_version": paused_dur.pause_version,
+            "action_sha256": paused_dur.pause_detail["action_sha256"],
+        },
+        pause_version=paused_dur.pause_version,
+    )
+    done_dur = CodingWorker(tmp_path, "w-dur-2", lambda: None, pool="light", sweep_background=False).run_once()
+    assert done_dur is not None and done_dur.status == "completed"
+    assert "时长上限解除后顺利完成" in done_dur.result["summary"]
+
+    # 3. autonomous_restricted finishes cleanly at step cap without pausing unattended
+    monkeypatch.setattr(muse_mod, "_MUSE_SOLVE_SAFETY_MAX_STEPS", 2)
+    monkeypatch.setattr(muse_mod, "_MUSE_SOLVE_MAX_SECONDS", 60.0)
+    monkeypatch.setattr(ControllerModels, "structured", lambda self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs: MuseSolveStep(action="web_search", query=f"auto-{json.loads(prompt).get('steps_completed', 0)}"))
+    channels.queue.submit({"kind": "connection", "bot_id": "analyst", "request": "自主上限"}, task_id="muse-auto-cap", pool="light")
+    lease_auto = channels.queue.claim("w-auto-cap", pool="light")
+    assert lease_auto is not None
+    res_auto = muse_mod._run_muse_solve(
+        tmp_path,
+        RelayEngine(tmp_path)._stores,
+        channels.queue,
+        lease_auto,
+        muse_mod.MuseSolveArgs(goal="自主上限"),
+        Event(),
+        autonomous_restricted=True,
+    )
+    assert res_auto.status == "completed"
+
+
+
 
 
 
