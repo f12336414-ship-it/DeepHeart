@@ -2466,6 +2466,125 @@ exports.chromium = {
     assert out2["status"] == "completed" and out2["login_suspected"] is False
 
 
+def test_step_made_progress_and_deadline_cancel_stall_detection():
+    from threading import Event
+    from deepheart.workflows.muse import _DeadlineCancel, _step_made_progress
+
+    seen: set[str] = set()
+    # Unique browser_read pages count as progress; exact repeat or cycle does not
+    assert _step_made_progress(
+        "browser_read",
+        {"status": "completed", "final_url": "https://example.com/a", "title": "A", "text": "hello a"},
+        seen,
+    ) is True
+    assert _step_made_progress(
+        "browser_read",
+        {"status": "completed", "final_url": "https://example.com/b", "title": "B", "text": "hello b"},
+        seen,
+    ) is True
+    assert _step_made_progress(
+        "browser_read",
+        {"status": "completed", "final_url": "https://example.com/a", "title": "A", "text": "hello a"},
+        seen,
+    ) is False
+    # Blocked / error / failed / login_suspected never count as progress
+    assert _step_made_progress("browser_read", {"final_url": "https://example.com/c", "login_suspected": True}, seen) is False
+    assert _step_made_progress("run_script", {"returncode": 1, "output": "boom"}, seen) is False
+    assert _step_made_progress("web_search", {"error": "timeout"}, seen) is False
+    assert _step_made_progress("manage_backlog", {"blocked": True}, seen) is False
+    # Productive tool outputs count as progress once
+    assert _step_made_progress("draft_article", {"ok": True, "file": "drafts/ch1.md", "chars": 3200}, seen) is True
+    assert _step_made_progress("manage_backlog", {"ok": True, "action": "update", "item": {"id": 1, "status": "done", "external_ref": "u1"}}, seen) is True
+    assert _step_made_progress("run_script", {"returncode": 0, "project": "p", "command": "node a.cjs", "output": "ok 1"}, seen) is True
+
+    # Resettable stall timer stays alive past initial window when touch_progress() is called
+    parent = Event()
+    with _DeadlineCancel(parent, 0.12, max_total_seconds=1.5) as dc:
+        time.sleep(0.06)
+        dc.touch_progress()
+        time.sleep(0.08)
+        assert dc.timed_out is False
+        assert dc.is_set() is False
+        # Waiting without further progress trips no_progress
+        assert dc.wait(timeout=0.5) is True
+        assert dc.timed_out is True
+        assert dc.timeout_reason == "no_progress"
+
+    # Absolute ceiling trips max_duration even if progress keeps ticking
+    with _DeadlineCancel(parent, 0.5, max_total_seconds=0.10) as dc2:
+        assert dc2.wait(timeout=0.5) is True
+        assert dc2.timed_out is True
+        assert dc2.timeout_reason == "max_duration"
+
+
+def test_muse_solve_continues_past_legacy_step_cap_and_stops_on_no_progress(tmp_path, monkeypatch):
+    from deepheart.workflows import muse as muse_mod
+    from deepheart.workflows.muse import MuseSolveStep
+
+    channels = LocalChannels(tmp_path)
+    RelayEngine(tmp_path).require_readonly_bot("analyst")
+
+    prompts_seen: list[dict[str, object]] = []
+    search_counter = {"n": 0}
+
+    def fake_search_progress(query: str, limit: int = 5):
+        search_counter["n"] += 1
+        return {
+            "query": query,
+            "items": [{"title": f"Item {search_counter['n']}", "url": f"https://example.com/{search_counter['n']}", "snippet": "ok"}],
+        }
+
+    monkeypatch.setattr(muse_mod, "_web_search", fake_search_progress)
+
+    def structured_ten_steps(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "muse-solve":
+            payload = json.loads(prompt)
+            prompts_seen.append(payload)
+            done_steps = int(payload.get("steps_completed", 0))
+            if done_steps < 10:
+                return MuseSolveStep(action="web_search", query=f"q-{done_steps}")
+            return MuseSolveStep(action="finish", answer="完成了10步推进任务")
+        raise AssertionError(f"unexpected stage {stage}")
+
+    monkeypatch.setattr(ControllerModels, "structured", structured_ten_steps)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "执行十步探索任务",
+        "tool_call": {"tool": "muse.solve", "arguments": {"goal": "执行十步探索任务", "max_steps": 6}},
+    }, task_id="muse-10-steps", pool="light")
+    res = CodingWorker(tmp_path, "w-10", lambda: None, pool="light").run_once()
+    assert res is not None and res.status == "completed"
+    assert len(res.result["steps"]) == 10
+    assert "完成了10步推进任务" in res.result["summary"]
+    assert "remaining_steps" not in prompts_seen[0]
+    assert "no_progress_limit_seconds" in prompts_seen[0]
+    assert "seconds_without_progress" in prompts_seen[0]
+
+    # Now verify stall detection stops when repeated no-progress exceeds _MUSE_NO_PROGRESS_SECONDS
+    monkeypatch.setattr(muse_mod, "_MUSE_NO_PROGRESS_SECONDS", 0.08)
+    monkeypatch.setattr(muse_mod, "_web_search", lambda query, limit=5: {"query": query, "items": [{"title": "Same", "url": "https://example.com/same", "snippet": "same"}]})
+
+    def structured_stall(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "muse-solve":
+            time.sleep(0.03)
+            return MuseSolveStep(action="web_search", query="same-query")
+        raise AssertionError(f"unexpected stage {stage}")
+
+    monkeypatch.setattr(ControllerModels, "structured", structured_stall)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "死循环停滞测试",
+        "tool_call": {"tool": "muse.solve", "arguments": {"goal": "死循环停滞测试"}},
+    }, task_id="muse-stall-stop", pool="light")
+    stalled = CodingWorker(tmp_path, "w-stall", lambda: None, pool="light").run_once()
+    assert stalled is not None and stalled.status == "completed"
+    assert stalled.result.get("timed_out") is True
+    assert stalled.result.get("timeout_reason") == "no_progress"
+    assert "无新进展" in stalled.result.get("summary", "")
+
+
 
 
 

@@ -93,7 +93,8 @@ def test_choose_coerces_malformed_muse_solve_and_discover_args(tmp_path, monkeyp
                 "arguments": {
                     "prompt": "分析 Gitee DeepHeart 项目并拆分多章 LangChain 教程",
                     "url": "https://gitee.com/xiaozhengzhong/DeepHeart",
-                    "max_steps": 16,
+                    "max_steps": 200,
+                    "no_progress_seconds": 99999,
                 },
                 "thought": "ignore me",
             }
@@ -106,7 +107,8 @@ def test_choose_coerces_malformed_muse_solve_and_discover_args(tmp_path, monkeyp
     assert route["direct"] is True
     assert route["call"]["tool"] == "muse.solve"
     assert route["call"]["arguments"]["goal"] == "分析 Gitee DeepHeart 项目并拆分多章 LangChain 教程"
-    assert route["call"]["arguments"]["max_steps"] == 8
+    assert route["call"]["arguments"]["max_steps"] == 80
+    assert route["call"]["arguments"]["no_progress_seconds"] == 3600
 
     # Also test capability.discover slug + requires coercion
     def adapter_discover(_root, _who):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import ipaddress
 import json
 import os
@@ -44,8 +45,11 @@ from .model_calls import ControllerModels
 
 _RESERVED_BOT_IDS = frozenset({"analyst", "coder", "reviewer"})
 _SANDBOX_CODE_TIMEOUT_SECONDS = 180.0
-_MUSE_SOLVE_MAX_SECONDS = 360.0
+_MUSE_NO_PROGRESS_SECONDS = 600.0
+_MUSE_SOLVE_MAX_SECONDS = 3600.0
+_MUSE_SOLVE_SAFETY_MAX_STEPS = 80
 _AUTONOMOUS_WAKE_MAX_SECONDS = 240.0
+_AUTONOMOUS_WAKE_TOTAL_MAX_SECONDS = 1200.0
 _ARXIV_QUERY_RE = re.compile(r"(?i)\b(?:paper|papers|arxiv|llm|llms|agent|agents|model|models|benchmark|transformer|reasoning|eval|rag)\b|论文|研究|综述")
 _SEARCH_STOPWORDS = frozenset({"the", "a", "an", "for", "and", "or", "with", "in", "on", "of", "to", "how", "best", "top", "good"})
 _BUGFIX_EVOLVE_RE = re.compile(
@@ -233,7 +237,18 @@ class MusePlanArgs(BaseModel):
 class MuseSolveArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     goal: str = Field(min_length=1, max_length=2000)
-    max_steps: int = Field(default=6, ge=1, le=8)
+    max_steps: int | None = Field(
+        default=None,
+        ge=1,
+        le=_MUSE_SOLVE_SAFETY_MAX_STEPS,
+        description="Optional legacy hint; execution is governed by no_progress_seconds rather than a fixed small step cap.",
+    )
+    no_progress_seconds: int | None = Field(
+        default=None,
+        ge=30,
+        le=3600,
+        description="Stop when no meaningful progress is made for this many seconds (default 600 = 10 minutes).",
+    )
 
 
 class MuseRunCustomToolArgs(BaseModel):
@@ -516,22 +531,96 @@ def _pause_for_approval(queue: TaskQueue, lease: TaskLease, action: dict[str, An
     )
 
 
-class _DeadlineCancel:
-    """Wrap a parent cancel Event with a bounded wall-clock timer."""
+def _resolve_no_progress_seconds(requested: float | None = None) -> float:
+    """Resolve no-progress stall threshold (seconds), defaulting to 10 minutes."""
+    if requested is not None and requested > 0:
+        return float(requested)
+    raw = os.environ.get("DEEPHEART_MUSE_NO_PROGRESS_SECONDS", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if 10.0 <= val <= 3600.0:
+                return val
+        except ValueError:
+            pass
+    return float(_MUSE_NO_PROGRESS_SECONDS)
 
-    def __init__(self, parent: Any, timeout_seconds: float) -> None:
+
+class _DeadlineCancel:
+    """Wrap a parent cancel Event with a progress-resettable stall timer and optional total ceiling."""
+
+    def __init__(
+        self,
+        parent: Any,
+        timeout_seconds: float,
+        *,
+        max_total_seconds: float | None = None,
+    ) -> None:
         self._parent = parent
         self._local = threading.Event()
+        self._lock = threading.Lock()
+        self._closed = False
         self.timed_out = False
-        self._timer: threading.Timer | None = None
-        if timeout_seconds > 0:
-            self._timer = threading.Timer(timeout_seconds, self._on_timeout)
-            self._timer.daemon = True
-            self._timer.start()
+        self.timeout_reason = ""
+        self.no_progress_seconds = float(timeout_seconds)
+        self.max_total_seconds = float(max_total_seconds) if max_total_seconds is not None else None
+        self.started_at = time.monotonic()
+        self.last_progress_at = self.started_at
+        self._stall_gen = 0
+        self._stall_timer: threading.Timer | None = None
+        self._total_timer: threading.Timer | None = None
+        if self.no_progress_seconds > 0:
+            self._arm_stall_timer_locked()
+        if self.max_total_seconds is not None and self.max_total_seconds > 0:
+            self._total_timer = threading.Timer(self.max_total_seconds, self._on_total_timeout)
+            self._total_timer.daemon = True
+            self._total_timer.start()
 
-    def _on_timeout(self) -> None:
-        self.timed_out = True
+    def _arm_stall_timer_locked(self) -> None:
+        if self._stall_timer is not None:
+            self._stall_timer.cancel()
+        self._stall_gen += 1
+        gen = self._stall_gen
+        timer = threading.Timer(self.no_progress_seconds, self._on_stall_timeout, args=(gen,))
+        timer.daemon = True
+        timer.start()
+        self._stall_timer = timer
+
+    def _on_stall_timeout(self, gen: int) -> None:
+        with self._lock:
+            if self._closed or self.timed_out or gen != self._stall_gen:
+                return
+            self.timed_out = True
+            self.timeout_reason = "no_progress"
+            if self._total_timer is not None:
+                self._total_timer.cancel()
         self._local.set()
+
+    def _on_total_timeout(self) -> None:
+        with self._lock:
+            if self._closed or self.timed_out:
+                return
+            self.timed_out = True
+            self.timeout_reason = "max_duration"
+            if self._stall_timer is not None:
+                self._stall_timer.cancel()
+        self._local.set()
+
+    def touch_progress(self) -> None:
+        """Reset the no-progress stall countdown when meaningful progress is observed."""
+        with self._lock:
+            if self._closed or self.timed_out:
+                return
+            self.last_progress_at = time.monotonic()
+            if self.no_progress_seconds > 0:
+                self._arm_stall_timer_locked()
+
+    def seconds_since_progress(self) -> float:
+        with self._lock:
+            return max(0.0, time.monotonic() - self.last_progress_at)
+
+    def elapsed_seconds(self) -> float:
+        return max(0.0, time.monotonic() - self.started_at)
 
     def is_set(self) -> bool:
         return bool((self._parent is not None and self._parent.is_set()) or self._local.is_set())
@@ -545,14 +634,128 @@ class _DeadlineCancel:
         return self._local.wait(timeout)
 
     def close(self) -> None:
-        if self._timer is not None:
-            self._timer.cancel()
+        with self._lock:
+            self._closed = True
+            if self._stall_timer is not None:
+                self._stall_timer.cancel()
+            if self._total_timer is not None:
+                self._total_timer.cancel()
 
     def __enter__(self) -> _DeadlineCancel:
         return self
 
     def __exit__(self, *args: object) -> None:
         self.close()
+
+
+def _step_made_progress(action: str, observation: Any, seen_signatures: set[str]) -> bool:
+    """Return True if a step produced genuinely new non-error progress, and record its signature."""
+    if not isinstance(observation, dict):
+        return False
+    if observation.get("blocked") is True:
+        return False
+    if observation.get("error"):
+        return False
+    if observation.get("ok") is False:
+        return False
+    status_val = str(observation.get("status") or "").strip().lower()
+    if status_val in {"failed", "error", "timeout", "blocked"}:
+        return False
+
+    sig = ""
+    if action == "browser_read":
+        if observation.get("login_suspected") is True:
+            return False
+        final_url = str(observation.get("final_url") or "").strip()
+        title = str(observation.get("title") or "").strip()
+        text = str(observation.get("text") or "").strip()
+        if not (final_url or title or text):
+            return False
+        text_digest = hashlib.sha256(text[:1200].encode("utf-8", "ignore")).hexdigest()[:16]
+        sig = f"browser_read:{final_url}|{title[:120]}|{text_digest}"
+    elif action == "web_search":
+        items = observation.get("items")
+        if not isinstance(items, list) or not items:
+            return False
+        refs = [
+            f"{str(it.get('url') or '').strip()}|{str(it.get('title') or '').strip()[:80]}"
+            for it in items[:5]
+            if isinstance(it, dict)
+        ]
+        if not refs:
+            return False
+        sig = f"web_search:{json.dumps(refs, ensure_ascii=False)}"
+    elif action == "run_script":
+        rc = observation.get("returncode")
+        if rc not in (None, 0):
+            return False
+        out_text = str(observation.get("output") or observation.get("stdout") or "").strip()
+        out_digest = hashlib.sha256(out_text[:1200].encode("utf-8", "ignore")).hexdigest()[:16]
+        proj = str(observation.get("project") or "").strip()
+        cmd = str(observation.get("command") or "").strip()
+        sig = f"run_script:{proj}|{cmd[:120]}|{out_digest}"
+    elif action == "sandbox_code":
+        rc = observation.get("returncode")
+        if rc not in (None, 0):
+            return False
+        files = observation.get("files") or []
+        out_text = str(observation.get("output") or "").strip()
+        if not (files or observation.get("ok") or out_text):
+            return False
+        sorted_files = sorted(str(f) for f in files) if isinstance(files, list) else []
+        out_digest = hashlib.sha256(out_text[:1200].encode("utf-8", "ignore")).hexdigest()[:16]
+        sig = f"sandbox_code:{json.dumps(sorted_files, ensure_ascii=False)}|{out_digest}"
+    elif action == "install_deps":
+        if observation.get("returncode") not in (None, 0):
+            return False
+        out_text = str(observation.get("output") or "").strip()
+        out_digest = hashlib.sha256(out_text[:1200].encode("utf-8", "ignore")).hexdigest()[:16]
+        sig = f"install_deps:{str(observation.get('project') or '').strip()}|{out_digest}"
+    elif action == "draft_article":
+        if not (observation.get("ok") is True or observation.get("file")):
+            return False
+        sig = f"draft_article:{str(observation.get('file') or '').strip()}|{observation.get('chars') or 0}"
+    elif action == "evolve_tool":
+        if observation.get("ok") is not True or observation.get("returncode") not in (None, 0):
+            return False
+        out_text = str(observation.get("output") or "").strip()
+        out_digest = hashlib.sha256(out_text[:1200].encode("utf-8", "ignore")).hexdigest()[:16]
+        sig = f"evolve_tool:{str(observation.get('project') or '').strip()}|{out_digest}"
+    elif action == "manage_backlog":
+        if observation.get("ok") is not True:
+            return False
+        item = observation.get("item") if isinstance(observation.get("item"), dict) else {}
+        sig = (
+            f"manage_backlog:{str(observation.get('action') or '')}|"
+            f"{item.get('id') or ''}|{item.get('status') or ''}|{item.get('external_ref') or ''}"
+        )
+    elif action == "manage_experiment":
+        if observation.get("ok") is not True:
+            return False
+        exp = observation.get("experiment") if isinstance(observation.get("experiment"), dict) else {}
+        sig = f"manage_experiment:{str(observation.get('action') or '')}|{exp.get('id') or ''}|{exp.get('status') or ''}"
+    elif action == "update_playbook":
+        if not (observation.get("ok") is True or observation.get("version")):
+            return False
+        sig = f"update_playbook:{observation.get('version') or ''}"
+    elif action == "register_tool":
+        reg = str(observation.get("registered") or "").strip()
+        if not reg:
+            return False
+        sig = f"register_tool:{reg}|{observation.get('kind') or ''}"
+    elif action == "delegate":
+        did = str(observation.get("delegation_id") or observation.get("child_task_id") or "").strip()
+        if not (did or observation.get("ok") is True):
+            return False
+        sig = f"delegate:{did}|{observation.get('target_bot_id') or ''}"
+    else:
+        raw = json.dumps(observation, sort_keys=True, ensure_ascii=False, default=str)
+        sig = f"{action}:{hashlib.sha256(raw[:1200].encode('utf-8', 'ignore')).hexdigest()[:16]}"
+
+    if not sig or sig in seen_signatures:
+        return False
+    seen_signatures.add(sig)
+    return True
 
 
 def _compact_search_keywords(query: str, max_terms: int = 4) -> str:
@@ -2743,8 +2946,17 @@ def _run_muse_solve(
     delegation_depth: int = 0,
 ) -> Task:
     steps: list[dict[str, Any]] = []
+    no_progress_secs = _resolve_no_progress_seconds(args.no_progress_seconds)
     own_deadline = not isinstance(cancel, _DeadlineCancel)
-    deadline_cancel = _DeadlineCancel(cancel, _MUSE_SOLVE_MAX_SECONDS) if own_deadline else cancel
+    deadline_cancel = (
+        _DeadlineCancel(
+            cancel,
+            no_progress_secs,
+            max_total_seconds=max(_MUSE_SOLVE_MAX_SECONDS, no_progress_secs),
+        )
+        if own_deadline
+        else cancel
+    )
     try:
         try:
             return _run_muse_solve_impl(
@@ -2770,13 +2982,26 @@ def _run_muse_solve(
                     if isinstance(obs, dict) and obs.get("final_url"):
                         completed_refs.append(str(obs["final_url"]))
                 ref_note = f"（已抓取：{'、'.join(completed_refs[:3])}）" if completed_refs else ""
+                reason = getattr(deadline_cancel, "timeout_reason", "") or "no_progress"
+                if reason == "no_progress":
+                    stall_secs = float(getattr(deadline_cancel, "no_progress_seconds", no_progress_secs) or no_progress_secs)
+                    dur = (
+                        f"{max(1, round(stall_secs / 60))} 分钟"
+                        if stall_secs >= 60
+                        else f"{int(max(1, round(stall_secs)))} 秒"
+                    )
+                    timeout_summary = f"任务已连续约 {dur} 无新进展，已安全中止（共执行 {len(steps)} 步）{ref_note}。你可以补充线索或换个方式让我继续。"
+                else:
+                    timeout_summary = f"任务已达到单轮最长安全运行时限，已安全中止（共执行 {len(steps)} 步）{ref_note}。如需继续请回复我接着处理。"
                 return queue.finish(
                     lease,
                     {
                         "tool": "muse.solve",
                         "timed_out": True,
+                        "timeout_reason": reason,
+                        "no_progress_seconds": float(getattr(deadline_cancel, "no_progress_seconds", no_progress_secs) or no_progress_secs),
                         "steps": steps,
-                        "summary": f"任务执行达到单轮时限，已安全中止（已完成 {len(steps)} 步）{ref_note}。请重试或缩小任务范围。",
+                        "summary": timeout_summary,
                     },
                     steer_version=0,
                 )
@@ -2925,7 +3150,7 @@ def _run_muse_solve_impl(
     system = (
         f"You are {card.name} (@{card.bot_id}) in Muse autonomous problem-solving mode.\n"
         f"Duty: {card.duty}\nPersona:\n{card.system_prompt}\n"
-        "You can take up to max_steps actions to solve the user's goal yourself, adapting when an approach fails.\n"
+        "Keep taking actions step by step until the user's goal is truly completed. Execution is limited by a no-progress timeout (default 10 minutes without meaningful new progress) rather than a fixed small step cap. Do NOT stop early just because you have taken several steps; only call finish when the goal is genuinely complete or truly blocked (e.g., needs login, CAPTCHA, or owner decision).\n"
         "IMPORTANT: Never call your own shell, browser, file, or external tools during this turn; the controller executes your chosen step.\n"
         "Return ONLY one raw JSON object (no prose, no markdown code fences) using the schema fields:\n"
         "thought, action, url, session_name, headed, scroll_steps, query, limit, project, code_goal, command, "
@@ -2980,12 +3205,43 @@ def _run_muse_solve_impl(
     delegation_calls = 0
     sandbox_code_timeouts = 0
     specialists = _available_specialists(stores, bot_id) if (delegation_depth == 0 and not evolution_mode and not strategy_pivot_mode) else []
-    remaining_budget = max(1, min(8, args.max_steps))
-    for _ in range(remaining_budget):
+    no_progress_limit = (
+        float(getattr(cancel, "no_progress_seconds", 0) or 0)
+        or _resolve_no_progress_seconds(args.no_progress_seconds)
+    )
+    seen_progress_sigs: set[str] = set()
+    last_progress_at = time.monotonic()
+    consecutive_no_progress = 0
+    progress_checked_steps = len(steps)
+    safety_max_steps = _MUSE_SOLVE_SAFETY_MAX_STEPS
+    for _ in range(safety_max_steps):
+        while len(steps) > progress_checked_steps:
+            step_entry = steps[progress_checked_steps]
+            progress_checked_steps += 1
+            if step_entry.get("step", 0) > 0:
+                made_progress = _step_made_progress(
+                    str(step_entry.get("action") or ""),
+                    step_entry.get("observation"),
+                    seen_progress_sigs,
+                )
+                step_entry["progress"] = made_progress
+                if made_progress:
+                    last_progress_at = time.monotonic()
+                    consecutive_no_progress = 0
+                    if hasattr(cancel, "touch_progress"):
+                        cancel.touch_progress()
+                else:
+                    consecutive_no_progress += 1
         if cancel.is_set():
             if getattr(cancel, "timed_out", False):
                 raise AcpError("muse.solve deadline exceeded")
             return queue.fail(lease, "任务已取消。")
+        if no_progress_limit > 0 and (time.monotonic() - last_progress_at) >= no_progress_limit:
+            if hasattr(cancel, "timed_out"):
+                cancel.timed_out = True
+            if hasattr(cancel, "timeout_reason") and not cancel.timeout_reason:
+                cancel.timeout_reason = "no_progress"
+            raise AcpError("muse.solve no-progress deadline exceeded")
         projects = sorted(p.name for p in proj_root.iterdir() if p.is_dir()) if proj_root.is_dir() else []
         project_files = {
             name: [
@@ -3009,8 +3265,11 @@ def _run_muse_solve_impl(
         prompt = json.dumps(
             {
                 "goal": goal,
-                "steps_taken": steps[-6:],
-                "remaining_steps": remaining_budget - len([s for s in steps if s.get("step", 0) > 0]),
+                "steps_taken": steps[-8:],
+                "steps_completed": len([s for s in steps if s.get("step", 0) > 0]),
+                "seconds_without_progress": int(max(0.0, time.monotonic() - last_progress_at)),
+                "no_progress_limit_seconds": int(no_progress_limit),
+                "consecutive_no_progress_steps": consecutive_no_progress,
                 "existing_projects": projects,
                 **({"existing_project_files": project_files} if project_files else {}),
                 "custom_tools": custom_tools,
@@ -3711,7 +3970,7 @@ def _run_muse_solve_impl(
         {
             "tool": "muse.solve",
             "steps": steps,
-            "summary": f"已尝试 {len(steps)} 步处理「{goal}」，当前最新进展：{json.dumps(last_obs, ensure_ascii=False)[:800]}",
+            "summary": f"已连续执行 {len(steps)} 步安全上限处理「{goal}」，当前最新进展：{json.dumps(last_obs, ensure_ascii=False)[:800]}",
         },
         steer_version=0,
     )
@@ -4376,7 +4635,12 @@ def _run_autonomous_wake(
         ensure_ascii=False,
     )
     timeout_retry_mins = max(5, min(10, base_interval))
-    with _DeadlineCancel(cancel, _AUTONOMOUS_WAKE_MAX_SECONDS) as wake_cancel:
+    wake_total_cap = (
+        max(_AUTONOMOUS_WAKE_TOTAL_MAX_SECONDS, _AUTONOMOUS_WAKE_MAX_SECONDS)
+        if _AUTONOMOUS_WAKE_MAX_SECONDS >= 10
+        else _AUTONOMOUS_WAKE_MAX_SECONDS
+    )
+    with _DeadlineCancel(cancel, _AUTONOMOUS_WAKE_MAX_SECONDS, max_total_seconds=wake_total_cap) as wake_cancel:
         try:
             decision = models.structured(
                 _AutonomousWakeDecision, system, prompt, wake_cancel, adapter, stage="muse-autonomous-wake"
@@ -4563,7 +4827,7 @@ def _run_autonomous_wake(
                 stores,
                 queue,
                 lease,
-                MuseSolveArgs(goal=augmented_goal[:2000], max_steps=6),
+                MuseSolveArgs(goal=augmented_goal[:2000]),
                 wake_cancel,
                 autonomous_restricted=True,
                 evolution_mode=is_evolve,
@@ -4573,7 +4837,8 @@ def _run_autonomous_wake(
             if wake_cancel.timed_out:
                 retry_ts = _compute_human_next_wake(time.time(), timeout_retry_mins, active_start_hour=start_h, active_end_hour=end_h)
                 muse_store.reschedule_next_run(hb_id, retry_ts)
-                summary = f"本轮 {action_type} 执行超时（>{int(_AUTONOMOUS_WAKE_MAX_SECONDS)}s），已安全中止，约 {timeout_retry_mins} 分钟后重试。"
+                reason_label = "无新进展超时" if getattr(wake_cancel, "timeout_reason", "") == "no_progress" else "执行超时"
+                summary = f"本轮 {action_type} {reason_label}（>{int(_AUTONOMOUS_WAKE_MAX_SECONDS)}s），已安全中止，约 {timeout_retry_mins} 分钟后重试。"
                 muse_store.log_activity(card.bot_id, heartbeat_id=hb_id, action_type=action_type, goal=task_goal_text, status="timeout", summary=summary, now=time.time())
                 muse_store.record_run(hb_id, status="timeout", summary=summary, now=time.time())
                 return queue.finish(lease, {"tool": "muse.heartbeat", "mode": "autonomous", "heartbeat_id": hb_id, "action": action_type, "status": "timeout", "summary": summary}, steer_version=0)
@@ -4857,15 +5122,19 @@ def run_bot_event_task(state_dir: Path, stores: Any, queue: TaskQueue, lease: Ta
         action_type = "event"
 
     is_script_heal = event_kind == "script_self_heal"
-    solve_max_steps = 2 if event_kind == "mail_arrival" else (4 if is_script_heal else 6)
-    with _DeadlineCancel(cancel, _AUTONOMOUS_WAKE_MAX_SECONDS) as wake_cancel:
+    wake_total_cap = (
+        max(_AUTONOMOUS_WAKE_TOTAL_MAX_SECONDS, _AUTONOMOUS_WAKE_MAX_SECONDS)
+        if _AUTONOMOUS_WAKE_MAX_SECONDS >= 10
+        else _AUTONOMOUS_WAKE_MAX_SECONDS
+    )
+    with _DeadlineCancel(cancel, _AUTONOMOUS_WAKE_MAX_SECONDS, max_total_seconds=wake_total_cap) as wake_cancel:
         try:
             solve_task = _run_muse_solve(
                 state_dir,
                 stores,
                 queue,
                 lease,
-                MuseSolveArgs(goal=goal[:2000], max_steps=solve_max_steps),
+                MuseSolveArgs(goal=goal[:2000]),
                 wake_cancel,
                 autonomous_restricted=True,
                 evolution_mode=is_script_heal,
@@ -4873,8 +5142,9 @@ def run_bot_event_task(state_dir: Path, stores: Any, queue: TaskQueue, lease: Ta
             )
         except (AcpError, TimeoutError, BudgetLimit, ModelUnavailable, ValidationError) as exc:
             is_timeout = wake_cancel.timed_out or isinstance(exc, (AcpTurnTimeout, TimeoutError))
+            reason_label = "无新进展超时" if getattr(wake_cancel, "timeout_reason", "") == "no_progress" else "处理超时"
             err_msg = (
-                f"事件处理超时（>{int(_AUTONOMOUS_WAKE_MAX_SECONDS)}s），已安全中止。"
+                f"事件{reason_label}（>{int(_AUTONOMOUS_WAKE_MAX_SECONDS)}s），已安全中止。"
                 if wake_cancel.timed_out
                 else f"事件处理失败: {type(exc).__name__}: {exc}"
             )

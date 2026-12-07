@@ -180,7 +180,12 @@ def coerce_router_tool_call(
             out_solve: dict[str, Any] = {"goal": goal_text} if goal_text else {}
             if "max_steps" in raw_args and raw_args["max_steps"] is not None:
                 try:
-                    out_solve["max_steps"] = max(1, min(8, int(raw_args["max_steps"])))
+                    out_solve["max_steps"] = max(1, min(80, int(raw_args["max_steps"])))
+                except (TypeError, ValueError):
+                    pass
+            if "no_progress_seconds" in raw_args and raw_args["no_progress_seconds"] is not None:
+                try:
+                    out_solve["no_progress_seconds"] = max(30, min(3600, int(raw_args["no_progress_seconds"])))
                 except (TypeError, ValueError):
                     pass
             return clean_tool, out_solve
