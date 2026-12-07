@@ -178,3 +178,28 @@ test('validateDryRun validates profile, drafts, and publish_draft modes', () => 
   assert.equal(okPubDraft.ok, true);
   assert.equal(okPubDraft.article_id, '171934175');
 });
+
+test('validateDryRun enforces optional --min-chars tutorial depth threshold', () => {
+  const shallow = poster.validateDryRun(
+    poster.parseArgs([
+      '--mode', 'publish',
+      '--title', '从 0 到 1 实战深度教程',
+      '--content', '这是一段只有几十个字的简单大纲正文，不足以让读者看懂原理与跑通代码。',
+      '--min-chars', '200',
+      '--dry-run',
+    ])
+  );
+  assert.equal(shallow.ok, false);
+  assert.match(shallow.error, /draft_article/);
+
+  const deep = poster.validateDryRun(
+    poster.parseArgs([
+      '--mode', 'publish',
+      '--title', '从 0 到 1 实战深度教程',
+      '--content', '详细教程正文。'.repeat(40),
+      '--min-chars', '200',
+      '--dry-run',
+    ])
+  );
+  assert.equal(deep.ok, true);
+});

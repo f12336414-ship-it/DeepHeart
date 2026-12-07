@@ -22,6 +22,7 @@ function parseArgs(argv) {
     articleId: '',
     comment: '',
     limit: 10,
+    minChars: 0,
     dryRun: false,
     force: false,
   };
@@ -37,6 +38,7 @@ function parseArgs(argv) {
     else if (a === '--article-id' && argv[i + 1]) args.articleId = String(argv[++i]);
     else if (a === '--comment' && argv[i + 1] !== undefined) args.comment = String(argv[++i]);
     else if (a === '--limit' && argv[i + 1]) args.limit = Math.max(1, Math.min(30, Number(argv[++i]) || 10));
+    else if (a === '--min-chars' && argv[i + 1]) args.minChars = Math.max(0, Number(argv[++i]) || 0);
     else if (a === '--dry-run') args.dryRun = true;
     else if (a === '--force') args.force = true;
   }
@@ -207,6 +209,12 @@ function validateDryRun(args) {
     }
     if (content.length < 20) {
       return { ok: false, error: '正文内容过短（至少 20 字符）。' };
+    }
+    if (args.minChars > 0 && content.length < args.minChars) {
+      return {
+        ok: false,
+        error: `教程正文过短（当前 ${content.length} 字符，要求至少 ${args.minChars} 字符），请先用 draft_article 生成结构完整、带主线讲解与可运行代码的长文教程后再发布。`,
+      };
     }
     return {
       ok: true,
@@ -649,29 +657,39 @@ async function runPublishOrDraft(ctx, page, args, paths) {
   while (Date.now() < pubDeadline) {
     if (saveResponsePayload && saveResponsePayload.code && saveResponsePayload.code !== 200) {
       const msg = String(saveResponsePayload.msg || '');
-      const dailyLimitReached = saveResponsePayload.code === 400300011 || /限制|上限|quota/i.test(msg);
+      const dailyLimitReached =
+        saveResponsePayload.code === 400300011 ||
+        saveResponsePayload.code === 400300012 ||
+        /限制|上限|quota/i.test(msg);
       return {
         ok: false,
-        mode: 'publish',
+        mode: args.mode,
         ...(dailyLimitReached ? { daily_limit_reached: true } : {}),
         error: msg || `CSDN 发布返回错误码 ${saveResponsePayload.code}`,
         api_response: saveResponsePayload,
       };
     }
-    const foundLink = await page
+    const navState = await page
       .evaluate(() => {
         const u = location.href;
-        if (/\/article\/details\/\d+/.test(u)) return u.split('?')[0];
-        const a = document.querySelector('a[href*="/article/details/"]');
-        return a ? a.href.split('?')[0] : '';
+        const offEditor = !/editor\.csdn\.net/i.test(u);
+        if (/\/article\/details\/\d+/.test(u)) return { offEditor, url: u.split('?')[0] };
+        const a = document.querySelector(
+          '.modal__inner-2 a[href*="/article/details/"], .publish-success a[href*="/article/details/"], .success-box a[href*="/article/details/"]'
+        );
+        if (offEditor && !a) {
+          const anyLink = document.querySelector('a[href*="/article/details/"]');
+          return { offEditor, url: anyLink ? anyLink.href.split('?')[0] : '' };
+        }
+        return { offEditor, url: a ? a.href.split('?')[0] : '' };
       })
-      .catch(() => '');
-    if (saveResponsePayload && saveResponsePayload.code === 200 && (foundLink || (saveResponsePayload.data && saveResponsePayload.data.url))) {
-      publishedLink = foundLink || String(saveResponsePayload.data.url || '');
-      break;
+      .catch(() => ({ offEditor: false, url: '' }));
+    if (saveResponsePayload && saveResponsePayload.code === 200) {
+      publishedLink = navState.url || String((saveResponsePayload.data && saveResponsePayload.data.url) || '');
+      if (publishedLink || (saveResponsePayload.data && saveResponsePayload.data.id)) break;
     }
-    if (foundLink && /blog\.csdn\.net\/.+\/article\/details\/\d+/.test(foundLink)) {
-      publishedLink = foundLink;
+    if (navState.offEditor && navState.url && /blog\.csdn\.net\/.+\/article\/details\/\d+/.test(navState.url)) {
+      publishedLink = navState.url;
       break;
     }
     await delay(500);

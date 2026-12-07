@@ -2028,6 +2028,7 @@ class MuseSolveStep(BaseModel):
         "web_search",
         "browser_read",
         "sandbox_code",
+        "draft_article",
         "run_script",
         "install_deps",
         "update_playbook",
@@ -2086,7 +2087,17 @@ class MuseSolveStep(BaseModel):
     backlog_priority: int = Field(default=10, ge=1, le=100)
     backlog_external_ref: str = Field(default="", max_length=512)
     backlog_result_note: str = Field(default="", max_length=400)
+    article_filename: str = Field(default="", max_length=80)
+    article_brief: str = Field(default="", max_length=2000)
     answer: str = Field(default="", max_length=3000)
+
+
+class _DraftArticleOutput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    title: str = Field(min_length=5, max_length=100)
+    summary: str = Field(min_length=20, max_length=256)
+    tags: list[str] = Field(min_length=1, max_length=3)
+    markdown: str = Field(min_length=1200, max_length=25000)
 
 
 _OWNER_DIRECTIVE_RE = re.compile(
@@ -2921,7 +2932,8 @@ def _run_muse_solve_impl(
         "tool_name, tool_description, tool_kind, delegate_bot_id, delegate_goal, delegate_channel, "
         "playbook_content, playbook_reason, experiment_action, experiment_id, experiment_track, experiment_channel, "
         "experiment_hypothesis, experiment_criteria, experiment_status, experiment_verdict, stop_loss_hours, stop_loss_posts, "
-        "backlog_action, backlog_item_id, backlog_series_key, backlog_title, backlog_details, backlog_status, backlog_priority, backlog_external_ref, backlog_result_note, answer.\n"
+        "backlog_action, backlog_item_id, backlog_series_key, backlog_title, backlog_details, backlog_status, backlog_priority, backlog_external_ref, backlog_result_note, "
+        "article_filename, article_brief, answer.\n"
         "Available step actions:\n"
         "- web_search: search public web & GitHub (query, limit).\n"
         "- browser_read: open a website with persistent Chromium profile (url, session_name, headed=false first, scroll_steps). "
@@ -2929,6 +2941,7 @@ def _run_muse_solve_impl(
         "  AUTH & INTEGRATION PRIORITY: Before asking for browser login, always check whether the target platform has an official MCP server (see sandbox_runtime.auth_and_clis.mcp_publishers or capability_discovery leads), an official CLI (e.g. gh), or an API/Token method. Prefer MCP -> CLI -> API/Token -> headed browser window login. For QR/SMS-first sites (CSDN, Xiaohongshu, Liepin), never tell users to enter a static password.\n"
         "- sandbox_code: write & test Python/Node scripts inside muse-projects/<project> (project, code_goal, command as optional test argv).\n"
         "  When automating logged-in websites (such as X) via a script, check sandbox_runtime.browser_automation and prefer Node.js (.cjs) with the preinstalled playwright-core, Chromium, and DEEPHEART_BROWSER_PROFILES_DIR/<session> (zero install needed).\n"
+        "- draft_article: compose a cohesive, deep, tutorial-grade Markdown article (2,500–5,000 chars) using the long-form writer model and save it to `muse-projects/<project>/drafts/<name>.md` (`project`, `article_filename`, `article_brief`). NEVER stuff a long blog article inline into `run_script --content` — call `draft_article` first, then pass `--content-file <returned file>` to `run_script`.\n"
         "- run_script: run a command inside muse-projects/<project> (project, command).\n"
         "- install_deps: install Python/Node dependencies directly inside muse-projects/<project>'s isolated .venv/sandbox (project, command, e.g. [\"pip\", \"install\", \"beautifulsoup4\"]). Runs autonomously without user approval; NEVER ask the user to manually install pip or sandbox packages.\n"
         "- manage_experiment: record strategic experiment state in SQLite (`experiment_action='start'` with `experiment_track`, `experiment_channel`, `experiment_hypothesis`, `experiment_criteria`, `stop_loss_hours`, `stop_loss_posts` — automatically marks any prior active track as `pivoted`; or `experiment_action='conclude'` with `experiment_id`, `experiment_status`, `experiment_verdict`).\n"
@@ -3292,6 +3305,89 @@ def _run_muse_solve_impl(
                     steps.append({"step": len(steps) + 1, "action": "manage_experiment", "observation": {"error": "experiment_action ('start' or 'conclude') is required"}})
             except ValueError as exc:
                 steps.append({"step": len(steps) + 1, "action": "manage_experiment", "observation": {"error": str(exc)}})
+            continue
+
+        if decision.action == "draft_article":
+            if evolution_mode or strategy_pivot_mode:
+                steps.append({
+                    "step": len(steps) + 1,
+                    "action": "draft_article",
+                    "observation": {"blocked": True, "reason": "evolution_airgap", "error": "内部自进化/换赛道隔离轮次禁止撰写外部文章。"},
+                })
+                continue
+            proj = decision.project.strip() or (projects[0] if projects else "")
+            if not proj:
+                steps.append({"step": len(steps) + 1, "action": "draft_article", "observation": {"error": "project is required"}})
+                continue
+            try:
+                project_dir = _safe_project_dir(state_dir, proj)
+                raw_rel = (decision.article_filename or "").strip().replace("\\", "/") or f"drafts/article_{int(time.time())}.md"
+                if not raw_rel.startswith("drafts/"):
+                    raw_rel = f"drafts/{raw_rel.lstrip('/')}"
+                if not raw_rel.endswith(".md"):
+                    raw_rel = f"{raw_rel}.md"
+                target_file = _safe_rel_path(project_dir, raw_rel)
+                writer_system = (
+                    f"You are {card.name} (@{card.bot_id}), a senior software engineer writing a clear, step-by-step technical tutorial in Chinese.\n"
+                    f"Persona:\n{card.system_prompt}\n"
+                    "Return ONLY one raw JSON object with keys: title (5-100 chars), summary (20-256 chars), tags (1-3 short tags), markdown (2500-6000 Chinese chars).\n"
+                    "Strict pedagogical & narrative requirements for `markdown`:\n"
+                    "1. 单一连贯主线：开头先接续上一章，明确本章要解决的一个具体工程痛点，以及读者学完能跑通什么结果；禁止拼凑互不相关的知识点。\n"
+                    "2. 先架构后代码：用 ASCII 数据流图或清晰步骤讲透“为什么这样设计 / 数据怎么流转”，再展开源码实现。\n"
+                    "3. 手把手递进代码：按“目录与前置 -> 核心模块 -> 入口串联 -> 运行命令与预期输出”顺序写完整、可运行、有上下文联系的代码块，每个代码块前后都要有原理串讲，严禁东一块西一块地贴碎片。\n"
+                    "4. 真实踩坑排查：专门写一个小节讲清楚工程落地时的 2-3 个典型报错、根因与修法。\n"
+                    "5. 收尾与承接：总结本章核心闭环，并自然预告下一章要解决的问题。\n"
+                    "6. 格式干净：标准 Markdown（`##` / `###`、表格、列表、带语言标注的围栏代码块），正文中不要重复输出主标题 `#`。"
+                )
+                writer_prompt = json.dumps(
+                    {
+                        "overall_goal": goal,
+                        "article_brief": decision.article_brief or decision.thought or goal,
+                        "active_backlog": active_backlog,
+                        "prior_observations": steps[-4:],
+                        "current_playbook": playbook["content"][:1800] if playbook else "",
+                    },
+                    ensure_ascii=False,
+                )
+                drafted = models.structured(
+                    _DraftArticleOutput,
+                    writer_system,
+                    writer_prompt,
+                    cancel,
+                    adapter,
+                    stage="muse-draft-article",
+                    long_form=True,
+                    timeout_seconds=150.0,
+                )
+                clean_title = _redact_egress_text(drafted.title.strip())[:100]
+                clean_summary = _redact_egress_text(drafted.summary.strip())[:256]
+                clean_tags = [_redact_egress_text(str(t).strip())[:32] for t in drafted.tags if str(t).strip()][:3]
+                clean_md = _redact_egress_text(drafted.markdown.replace("\r\n", "\n").strip())
+                hits = _scan_egress_secrets(clean_md + "\n" + clean_title, include_paths=False)
+                if hits:
+                    steps.append({
+                        "step": len(steps) + 1,
+                        "action": "draft_article",
+                        "observation": {"blocked": True, "reason": "egress_dlp", "error": f"出口脱敏拦截：{', '.join(hits)}"},
+                    })
+                    continue
+                target_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                target_file.write_text(clean_md + "\n", encoding="utf-8")
+                steps.append({
+                    "step": len(steps) + 1,
+                    "action": "draft_article",
+                    "observation": {
+                        "ok": True,
+                        "project": proj,
+                        "file": raw_rel,
+                        "title": clean_title,
+                        "summary": clean_summary,
+                        "tags": clean_tags,
+                        "chars": len(clean_md),
+                    },
+                })
+            except (ValueError, ValidationError, OSError, AcpError, TimeoutError) as exc:
+                steps.append({"step": len(steps) + 1, "action": "draft_article", "observation": {"error": f"{type(exc).__name__}: {exc}"}})
             continue
 
         if decision.action == "manage_backlog":

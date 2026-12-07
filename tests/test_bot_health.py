@@ -825,5 +825,34 @@ def test_maybe_capture_owner_directive_persists_series_and_skips_simple_query(tm
     assert len(store.list_backlog_items("auto-csdn")) == 1
 
 
+def test_draft_article_schema_and_solve_step_contract():
+    from pydantic import ValidationError
+    from deepheart.workflows.muse import MuseSolveStep, _DraftArticleOutput
+
+    step = MuseSolveStep(
+        action="draft_article",
+        project="csdn-poster",
+        article_filename="drafts/ch3.md",
+        article_brief="紧接第2章，手把手写结构化输出与工具调度",
+    )
+    assert step.action == "draft_article"
+    assert step.article_filename == "drafts/ch3.md"
+
+    try:
+        _DraftArticleOutput(title="太短的文章标题测试", summary="这是一个大于二十个字符的摘要描述文本", tags=["LangChain"], markdown="过短的正文")
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("Expected ValidationError for shallow markdown")
+
+    ok = _DraftArticleOutput(
+        title="从 0 到 1 掌握 DeepHeart 与 LangChain（第 3 章）",
+        summary="紧接第 2 章持久化浏览器会话，手把手实现结构化输出约束、工具选择防超时与端到端校验闭环。",
+        tags=["LangChain", "DeepHeart"],
+        markdown="详细工程实战教程内容。\n" * 120,
+    )
+    assert len(ok.markdown) >= 1200
+
+
 
 
