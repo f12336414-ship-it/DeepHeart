@@ -240,3 +240,111 @@ def test_cold_start_ambiguous_handoff_prompts_bot_selection(tmp_path, monkeypatc
     assert "CSDN助手（@auto-csdn）" in row[0]
     assert "派大星（@dafeiyu）" in row[0]
 
+
+def test_clarify_with_numbered_candidates_does_not_duplicate_list(tmp_path, monkeypatch):
+    channels, store, _binding = _seed_qq_chat(tmp_path)
+
+    def fake_clarify(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "private-intake":
+            return schema.model_validate(
+                {
+                    "bot": "analyst",
+                    "action": "clarify",
+                    "question": "请问你想让哪个助手处理？\n1. 「派大星」(@dafeiyu)\n2. 「CSDN助手」(@auto-csdn)",
+                }
+            )
+        raise AssertionError(stage)
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_clarify)
+    k1 = store.receive("qq-app", "owner", "dup-1", "帮我看看", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k1, Event())
+    with sqlite3.connect(tmp_path / "notifications.sqlite") as con:
+        row = con.execute("SELECT content FROM chat_replies WHERE inbound=?", (k1,)).fetchone()
+    assert row is not None
+    assert "直接回复编号（如 1）或助手名称即可继续。" in row[0]
+    assert row[0].count("@dafeiyu") == 1
+    assert row[0].count("@auto-csdn") == 1
+
+
+def test_repeated_numeric_choice_does_not_loop_into_bot_confirm_for_one(tmp_path, monkeypatch):
+    channels, store, _binding = _seed_qq_chat(tmp_path)
+
+    monkeypatch.setattr(
+        ControllerModels,
+        "structured",
+        lambda self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs: schema.model_validate(
+            {
+                "bot": "analyst",
+                "action": "dispatch",
+                "tool": "muse.solve",
+                "arguments": {"goal": json.loads(prompt)["request"]},
+            }
+        ),
+    )
+
+    # 1. Trigger bot_confirm on message 1
+    k1 = store.receive("qq-app", "owner", "loop-1", "帮我处理这个任务", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k1, Event())
+
+    # 2. User replies "1" -> resolves and dispatches task
+    k2 = store.receive("qq-app", "owner", "loop-2", "1", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k2, Event())
+    assert channels.status(k2).payload["request"] == "帮我处理这个任务"
+
+    # 3. User replies "1" again (double-tap) -> acks in-flight choice instead of prompting "你想让谁来处理「1」"
+    k3 = store.receive("qq-app", "owner", "loop-3", "1", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k3, Event())
+    with sqlite3.connect(tmp_path / "notifications.sqlite") as con:
+        r3 = con.execute("SELECT content FROM chat_replies WHERE inbound=?", (k3,)).fetchone()
+    assert r3 is not None
+    assert "你想让谁来处理「1」" not in r3[0]
+    assert "刚才的选择" in r3[0]
+
+    # 4. Standalone bare numeric reply far away from any confirm does not create a confirm loop
+    standalone_dir = tmp_path / "standalone"
+    standalone_dir.mkdir(parents=True, exist_ok=True)
+    channels2, store2, _ = _seed_qq_chat(standalone_dir)
+    k_alone = store2.receive("qq-app", "owner", "alone-1", "2", channel="qq")
+    message_routing.dispatch(standalone_dir, store2, channels2, k_alone, Event())
+    with sqlite3.connect(standalone_dir / "notifications.sqlite") as con:
+        r_alone = con.execute("SELECT content FROM chat_replies WHERE inbound=?", (k_alone,)).fetchone()
+    assert r_alone is not None
+    assert "当前没有待确认的助手选择" in r_alone[0]
+
+
+def test_short_followup_after_url_bot_confirm_preserves_url(tmp_path, monkeypatch):
+    channels, store, _binding = _seed_qq_chat(tmp_path)
+
+    monkeypatch.setattr(
+        ControllerModels,
+        "structured",
+        lambda self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs: schema.model_validate(
+            {
+                "bot": "analyst",
+                "action": "dispatch",
+                "tool": "muse.solve",
+                "arguments": {"goal": json.loads(prompt)["request"]},
+            }
+        ),
+    )
+
+    k1 = store.receive("qq-app", "owner", "url-1", "https://x.com/example/status/12345", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k1, Event())
+
+    # User sends "这个帖子" instead of "1" -> URL from k1 is preserved
+    k2 = store.receive("qq-app", "owner", "url-2", "这个帖子", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k2, Event())
+    with sqlite3.connect(tmp_path / "notifications.sqlite") as con:
+        raw_route = con.execute("SELECT route FROM chat_inbox WHERE id=?", (k2,)).fetchone()[0]
+    confirm = json.loads(raw_route).get("bot_confirm")
+    assert confirm is not None
+    assert "https://x.com/example/status/12345" in confirm["request"]
+    assert "这个帖子" in confirm["request"]
+
+    k3 = store.receive("qq-app", "owner", "url-3", "1", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k3, Event())
+    task = channels.status(k3)
+    assert "https://x.com/example/status/12345" in task.payload["request"]
+    assert "这个帖子" in task.payload["request"]
+
+

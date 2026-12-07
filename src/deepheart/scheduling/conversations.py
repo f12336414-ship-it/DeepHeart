@@ -636,6 +636,33 @@ class Conversations:
                 return confirm
             return None
 
+    def latest_confirmed_bot_route(self, key: str, max_age: float = 120.0) -> dict | None:
+        """Return the most recent prior message within max_age that already resolved a bot_confirm choice."""
+        with self.db.connect() as con:
+            cur = con.execute("SELECT binding, created FROM chat_inbox WHERE id=?", (key,)).fetchone()
+            if not cur:
+                return None
+            rows = con.execute(
+                """SELECT id, route FROM chat_inbox
+                   WHERE binding=? AND id!=? AND created<=? AND created>=?
+                   ORDER BY created DESC, rowid DESC LIMIT 3""",
+                (cur["binding"], key, cur["created"], cur["created"] - max_age),
+            ).fetchall()
+        for row in rows:
+            if not row["route"]:
+                continue
+            try:
+                data = json.loads(row["route"])
+            except ValueError:
+                continue
+            if isinstance(data, dict) and data.get("confirmed_request") and data.get("bot"):
+                return {
+                    "inbound_id": str(row["id"]),
+                    "bot": str(data["bot"]),
+                    "confirmed_request": str(data["confirmed_request"]),
+                }
+        return None
+
     def pending_web_form_for_bot(self, key: str, bot_id: str) -> dict | None:
         """Return the latest active authorization form token sent by ``bot_id`` in the same chat."""
         now = time.time()

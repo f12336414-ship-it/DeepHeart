@@ -440,11 +440,15 @@ def choose(root, channels, message, history, stopping):
                 matched_candidates = _match_clarify_candidates(question, cards) if not explicit else []
                 if len(matched_candidates) >= 2:
                     if "直接回复编号" not in question:
-                        listing = "\n".join(
-                            f"{idx}. {c['name']}（@{c['id']}）"
-                            for idx, c in enumerate(matched_candidates, 1)
-                        )
-                        question = f"{question.rstrip()}\n{listing}\n直接回复编号（如 1）或助手名称即可继续。"
+                        has_numbered_list = bool(re.search(r"(?m)^\s*1[\.、]\s+", question))
+                        if has_numbered_list:
+                            question = f"{question.rstrip()}\n直接回复编号（如 1）或助手名称即可继续。"
+                        else:
+                            listing = "\n".join(
+                                f"{idx}. {c['name']}（@{c['id']}）"
+                                for idx, c in enumerate(matched_candidates, 1)
+                            )
+                            question = f"{question.rstrip()}\n{listing}\n直接回复编号（如 1）或助手名称即可继续。"
                     return {
                         "entry_bot": acting,
                         "question": question,
@@ -745,6 +749,11 @@ def _install_reply(store, channels, key, decision, operation, token, *, label=No
     return _decision_reply(receipt, operation)
 
 
+def _is_bare_bot_choice_reply(text: str) -> bool:
+    cleaned = re.sub(r"[。！!.\s]+$", "", str(text or "").strip())
+    return bool(cleaned and re.fullmatch(r"(?:选|用|第)?\d{1,2}(?:个|号)?", cleaned))
+
+
 def _resolve_bot_confirm_choice(text: str, candidates: list[dict[str, str]]) -> str | None:
     cleaned = re.sub(r"[。！!.\s]+$", "", text.strip())
     if not cleaned:
@@ -865,6 +874,7 @@ def dispatch(root, store, channels, key, stopping):
             store.pin(key, {"install_command": True})
             store.reply(key, answer)
             return
+    dispatch_msg = msg
     if msg["route"]:
         route = json.loads(msg["route"])
     else:
@@ -882,6 +892,41 @@ def dispatch(root, store, channels, key, stopping):
                 "confirmed_request": pending_bot["request"],
             })
         else:
+            if not command and not msg.get("quoted") and _is_bare_bot_choice_reply(msg["text"]):
+                recent_confirmed = store.latest_confirmed_bot_route(key, max_age=120.0)
+                if recent_confirmed:
+                    bot_id = recent_confirmed["bot"]
+                    try:
+                        bot_name = channels.stores.registry().get(bot_id).name
+                    except KeyError:
+                        bot_name = bot_id
+                    try:
+                        prev_task = channels.status(recent_confirmed["inbound_id"])
+                    except KeyError:
+                        prev_task = None
+                    short_req = recent_confirmed["confirmed_request"].replace("\n", " ")[:60]
+                    if prev_task is not None and prev_task.status in {"queued", "running"}:
+                        ack = f"刚才的选择已收到，正在由「{bot_name}」（@{bot_id}）处理「{short_req}」，请稍等片刻～"
+                    else:
+                        ack = f"刚才的选择已由「{bot_name}」（@{bot_id}）接手处理「{short_req}」；如需新任务请直接发送具体内容。"
+                    store.pin(key, {"question": ack})
+                    store.reply(key, ack)
+                    return
+                try:
+                    answer = _pending_reply(root, store, channels, msg, stopping)
+                except (BudgetLimit, ModelUnavailable):
+                    answer = "当前模型预算或配置无法处理这条回复，请在控制台检查模型配置。"
+                except (ValueError, KeyError, TaskConflict, AcpError, TimeoutError):
+                    answer = None
+                if answer:
+                    store.pin(key, {"question": answer})
+                    store.reply(key, answer)
+                    return
+                ack = "当前没有待确认的助手选择，请直接发送你想处理的任务内容（或用 @助手名 + 任务）。"
+                store.pin(key, {"question": ack})
+                store.reply(key, ack)
+                return
+
             if not command and msg["text"].strip() and not msg["text"].lstrip().startswith(("@", "/")):
                 try:
                     answer = _pending_reply(root, store, channels, msg, stopping)
@@ -893,14 +938,24 @@ def dispatch(root, store, channels, key, stopping):
                     store.pin(key, {"question": answer})
                     store.reply(key, answer)
                     return
-            history = store.context(msg)
-            msg["dialogue"] = store.turns_for(key)
-            msg["proactive_messages"] = store.recent_proactive_messages(key)
-            if msg.get("channel") == "weixin":
-                msg["materials"] = store.current_materials(key)
+            if (
+                pending_bot
+                and confirmed_bot is None
+                and len(msg["text"].strip()) <= 40
+                and not msg["text"].lstrip().startswith(("@", "/"))
+                and not re.search(r"https?://", msg["text"])
+            ):
+                prior_req = str(pending_bot.get("request") or "").strip()
+                if re.search(r"https?://\S+", prior_req) and prior_req not in msg["text"]:
+                    dispatch_msg = {**msg, "text": f"{prior_req} {msg['text'].strip()}"}
+            history = store.context(dispatch_msg)
+            dispatch_msg["dialogue"] = store.turns_for(key)
+            dispatch_msg["proactive_messages"] = store.recent_proactive_messages(key)
+            if dispatch_msg.get("channel") == "weixin":
+                dispatch_msg["materials"] = store.current_materials(key)
             error = None
             try:
-                proposed = choose(root, channels, msg, history, stopping)
+                proposed = choose(root, channels, dispatch_msg, history, stopping)
             except Exception as exc:
                 if stopping.is_set():
                     return
@@ -931,7 +986,7 @@ def dispatch(root, store, channels, key, stopping):
     eff_req = re.sub(
         r"^@[A-Za-z0-9_][A-Za-z0-9_-]{0,63}\s*",
         "",
-        (route.get("confirmed_request") or msg["text"]).strip(),
+        (route.get("confirmed_request") or dispatch_msg["text"]).strip(),
     ).strip()
     if len(eff_req) <= 32 and re.search(r"(?:链接|授权页|登录页|登录卡片)", eff_req):
         pending_form = store.pending_web_form_for_bot(key, route["bot"])
@@ -959,7 +1014,7 @@ def dispatch(root, store, channels, key, stopping):
                 return
     try:
         submitted_text = route.get("confirmed_request") or (
-            msg["text"].lstrip().split(maxsplit=1)[1] if route.get("direct") else msg["text"]
+            dispatch_msg["text"].lstrip().split(maxsplit=1)[1] if route.get("direct") else dispatch_msg["text"]
         )
         selected_tool = (route.get("call") or {}).get("tool")
         submit_kwargs: dict[str, Any] = {}
