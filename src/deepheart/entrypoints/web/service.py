@@ -175,6 +175,7 @@ _TASK_PRIORITY = {"paused": 3, "running": 2, "queued": 1}
 _PROGRESS_ACTION_LABELS: dict[str, str] = {
     "started": "已启动",
     "web_search": "联网搜索",
+    "browser_act": "交互操作网页",
     "browser_read": "浏览网页",
     "sandbox_code": "编写脚本",
     "draft_article": "撰写长文",

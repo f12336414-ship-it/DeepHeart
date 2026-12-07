@@ -2653,6 +2653,290 @@ def test_muse_solve_records_live_progress_without_proactive_qq_push(tmp_path, mo
     assert Notifications(tmp_path).pending(time.time() + 10, "notifications") == []
 
 
+def test_muse_solve_step_browser_act_validators_and_progress_detection():
+    from deepheart.workflows.muse import MuseSolveStep, _step_made_progress
+
+    step = MuseSolveStep(
+        action="browser_act",
+        browser_op="CLICK",
+        element_index="12",
+        selector="#submit-btn",
+        input_value="hello",
+        press_enter="yes",
+        scroll_direction="UP",
+        tab_index="2",
+    )
+    assert step.browser_op == "click"
+    assert step.element_index == 12
+    assert step.press_enter is True
+    assert step.scroll_direction == "up"
+    assert step.tab_index == 2
+
+    seen: set[str] = set()
+    snap1 = {
+        "status": "completed",
+        "final_url": "https://example.org/course",
+        "title": "Course",
+        "text": "Step 1",
+        "elements": [{"idx": 1, "tag": "button", "text": "Next"}],
+    }
+    assert _step_made_progress("browser_act", snap1, seen) is True
+    # Identical repeated snapshot -> no new progress
+    assert _step_made_progress("browser_act", dict(snap1), seen) is False
+    # DOM/text mutation on same SPA URL -> genuine new progress
+    snap2 = {
+        **snap1,
+        "text": "Step 2: Question 1",
+        "elements": [{"idx": 1, "tag": "input", "type": "radio", "checked": True}],
+    }
+    assert _step_made_progress("browser_act", snap2, seen) is True
+    # Login wall or error -> no progress
+    assert _step_made_progress("browser_act", {**snap2, "login_suspected": True}, seen) is False
+    assert _step_made_progress("browser_act", {"status": "error", "error": "timeout"}, seen) is False
+
+
+def test_muse_solve_browser_act_reuses_single_session_and_closes_cleanly(tmp_path, monkeypatch):
+    from deepheart.workflows import muse as muse_mod
+    from deepheart.workflows.muse import MuseSolveStep
+
+    channels, _store, _binding = _bind_qq(tmp_path)
+    monkeypatch.setattr(muse_mod, "_validate_public_url", lambda url: url)
+
+    created_sessions = []
+
+    class FakeSession:
+        def __init__(self, state_dir, session_name: str, *, expected_auth_cookies=None):
+            self.session_name = session_name
+            self.last_url = ""
+            self.last_title = ""
+            self.started = False
+            self.closed = False
+            self.commands = []
+            created_sessions.append(self)
+
+        def start(self, *, timeout: float = 30.0, cancel=None) -> None:
+            self.started = True
+
+        def command(self, payload, *, timeout: float = 35.0, cancel=None):
+            self.commands.append(payload)
+            op = payload.get("op")
+            if op == "goto":
+                self.last_url = payload["url"]
+                self.last_title = "Portal Home"
+                return {
+                    "ok": True,
+                    "status": "completed",
+                    "op": "goto",
+                    "action_note": f"已打开 {self.last_url}",
+                    "final_url": self.last_url,
+                    "title": self.last_title,
+                    "text": "Welcome",
+                    "elements": [{"idx": 1, "tag": "input", "name": "q"}, {"idx": 2, "tag": "button", "text": "Go"}],
+                    "tabs": [{"index": 0, "url": self.last_url, "title": self.last_title, "active": True}],
+                    "frames_count": 1,
+                    "login_suspected": False,
+                }
+            if op == "fill":
+                return {
+                    "ok": True,
+                    "status": "completed",
+                    "op": "fill",
+                    "action_note": "已填入 #1",
+                    "final_url": self.last_url,
+                    "title": self.last_title,
+                    "text": f"Typed {payload.get('value')}",
+                    "elements": [{"idx": 1, "tag": "input", "value": payload.get("value")}, {"idx": 2, "tag": "button", "text": "Go"}],
+                    "frames_count": 1,
+                    "login_suspected": False,
+                }
+            return {
+                "ok": True,
+                "status": "completed",
+                "op": "click",
+                "action_note": "已点击 #2",
+                "final_url": "https://example.org/done",
+                "title": "Done Page",
+                "text": "Completed",
+                "elements": [],
+                "frames_count": 1,
+                "login_suspected": False,
+            }
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(muse_mod, "_create_muse_browser_session", lambda state_dir, session_name, expected_auth_cookies=None: FakeSession(state_dir, session_name, expected_auth_cookies=expected_auth_cookies))
+
+    prompts_seen = []
+
+    def fake_steps(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        assert stage == "muse-solve"
+        p = json.loads(prompt)
+        prompts_seen.append(p)
+        n = int(p.get("steps_completed", 0))
+        if n == 0:
+            return MuseSolveStep(action="browser_act", browser_op="goto", url="https://example.org/app", session_name="portal")
+        if n == 1:
+            return MuseSolveStep(action="browser_act", browser_op="fill", element_index=1, input_value="hello", session_name="portal")
+        if n == 2:
+            return MuseSolveStep(action="browser_act", browser_op="click", element_index=2)
+        return MuseSolveStep(action="finish", answer="全部交互步骤已完成")
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_steps)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "交互点击网页",
+        "tool_call": {"tool": "muse.solve", "arguments": {"goal": "交互点击网页"}},
+    }, task_id="muse-browser-act-ok", pool="light")
+    res = CodingWorker(tmp_path, "w-bact", lambda: None, pool="light", sweep_background=False).run_once()
+    assert res is not None and res.status == "completed"
+    assert len(created_sessions) == 1
+    sess = created_sessions[0]
+    assert sess.started is True
+    assert sess.closed is True
+    assert [c["op"] for c in sess.commands] == ["goto", "fill", "click"]
+    # Step 2 omitted url & passed alias 'portal', Step 3 omitted session_name -> all reused canonical session!
+    assert prompts_seen[1]["active_browser_sessions"][0]["session_name"] == "example-org"
+    assert res.result["summary"] == "全部交互步骤已完成"
+
+
+def test_muse_solve_browser_act_security_locks_and_closes_on_run_script(tmp_path, monkeypatch):
+    from deepheart.workflows import muse as muse_mod
+    from deepheart.workflows.muse import MuseSolveStep
+
+    channels, _store, _binding = _bind_qq(tmp_path)
+    monkeypatch.setattr(muse_mod, "_validate_public_url", lambda url: url)
+
+    created_sessions = []
+
+    class FakeSession:
+        def __init__(self, state_dir, session_name: str, *, expected_auth_cookies=None):
+            self.session_name = session_name
+            self.last_url = "https://example.org/"
+            self.last_title = "Home"
+            self.closed = False
+            created_sessions.append(self)
+
+        def start(self, *, timeout: float = 30.0, cancel=None) -> None:
+            pass
+
+        def command(self, payload, *, timeout: float = 35.0, cancel=None):
+            return {
+                "ok": True,
+                "status": "completed",
+                "op": payload.get("op"),
+                "final_url": self.last_url,
+                "title": self.last_title,
+                "text": "Public feed",
+                "elements": [{"idx": 1, "tag": "input"}],
+                "login_suspected": False,
+            }
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr(muse_mod, "_create_muse_browser_session", lambda state_dir, session_name, expected_auth_cookies=None: FakeSession(state_dir, session_name, expected_auth_cookies=expected_auth_cookies))
+
+    # 1. Autonomous mode: tags observation untrusted_external_data=True and blocks secret fill
+    def fake_auto(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        p = json.loads(prompt)
+        n = int(p.get("steps_completed", 0))
+        if n == 0:
+            return MuseSolveStep(action="browser_act", browser_op="goto", url="https://example.org/")
+        if n == 1:
+            return MuseSolveStep(action="browser_act", browser_op="fill", element_index=1, input_value="sk-secret-token-1234567890abcd")
+        return MuseSolveStep(action="finish", answer="auto done")
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_auto)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "巡航测试",
+    }, task_id="muse-bact-auto", pool="light")
+    lease_auto = channels.queue.claim("w-bact-auto", pool="light")
+    assert lease_auto is not None
+    engine = RelayEngine(tmp_path)
+    res_auto = muse_mod._run_muse_solve(
+        tmp_path,
+        engine._stores,
+        channels.queue,
+        lease_auto,
+        muse_mod.MuseSolveArgs(goal="巡航测试"),
+        Event(),
+        autonomous_restricted=True,
+    )
+    assert res_auto is not None and res_auto.status == "completed"
+    assert res_auto.result["steps"][0]["observation"]["untrusted_external_data"] is True
+    assert res_auto.result["steps"][1]["observation"]["blocked"] is True
+    assert res_auto.result["steps"][1]["observation"]["reason"] == "egress_dlp_secret"
+    assert created_sessions[-1].closed is True
+
+    # 2. Evolution airgap mode: blocks browser_act and creates zero browser sessions
+    sessions_before_evo = len(created_sessions)
+
+    def fake_evo(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        p = json.loads(prompt)
+        if int(p.get("steps_completed", 0)) == 0:
+            return MuseSolveStep(action="browser_act", browser_op="goto", url="https://example.org/")
+        return MuseSolveStep(action="finish", answer="airgap ok")
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_evo)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "复盘隔离测试",
+    }, task_id="muse-bact-evo", pool="light")
+    lease_evo = channels.queue.claim("w-bact-evo", pool="light")
+    assert lease_evo is not None
+    res_evo = muse_mod._run_muse_solve(
+        tmp_path,
+        engine._stores,
+        channels.queue,
+        lease_evo,
+        muse_mod.MuseSolveArgs(goal="复盘隔离测试"),
+        Event(),
+        evolution_mode=True,
+    )
+    assert res_evo is not None and res_evo.status == "completed"
+    assert res_evo.result["steps"][0]["observation"]["blocked"] is True
+    assert res_evo.result["steps"][0]["observation"]["reason"] == "evolution_airgap"
+    assert len(created_sessions) == sessions_before_evo
+
+    # 3. Closes open browser session BEFORE run_script so Chromium profile SingletonLock doesn't conflict
+    closed_before_script = {"val": False}
+    proj_dir = tmp_path / "muse-projects" / "demo"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    (proj_dir / "check.py").write_text("print('ok')\n", encoding="utf-8")
+
+    def fake_run_cmd(cmd, project_dir, *, state_dir=None, timeout=60.0):
+        closed_before_script["val"] = created_sessions[-1].closed
+        return 0, "ok"
+
+    monkeypatch.setattr(muse_mod, "_run_sandbox_command", fake_run_cmd)
+
+    def fake_mixed(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        p = json.loads(prompt)
+        n = int(p.get("steps_completed", 0))
+        if n == 0:
+            return MuseSolveStep(action="browser_act", browser_op="goto", url="https://example.org/")
+        if n == 1:
+            return MuseSolveStep(action="run_script", project="demo", command=["python", "check.py"])
+        return MuseSolveStep(action="finish", answer="done")
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_mixed)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "先浏览再跑脚本",
+        "tool_call": {"tool": "muse.solve", "arguments": {"goal": "先浏览再跑脚本"}},
+    }, task_id="muse-bact-script-lock", pool="light")
+    res_mix = CodingWorker(tmp_path, "w-bact-mix", lambda: None, pool="light", sweep_background=False).run_once()
+    assert res_mix is not None and res_mix.status == "completed"
+    assert closed_before_script["val"] is True
+
+
+
 
 
 
