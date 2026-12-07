@@ -3318,6 +3318,346 @@ def test_playwright_mcp_normalization_pruning_and_run_code_safety(tmp_path, monk
     assert res.result["steps"][0]["observation"]["reason"] == "autonomous_eval_lock"
 
 
+def test_muse_store_global_lessons_upsert_dedup_ranking_and_retire(tmp_path):
+    muse = MuseStore(tmp_path)
+
+    # 1. Insert domain-specific lesson, global lesson, and unrelated domain lesson
+    domain_l = muse.upsert_global_lesson(
+        scope="https://www.learningzone.eurocontrol.int/course/view.php",
+        category="browser",
+        symptom="自定义复选框被 label 遮罩拦截导致 click 超时",
+        fix="遇到选项遮罩拦截时直接用 browser_act eval/run_code 触发 DOM 点击。",
+        source_bot_id="analyst",
+        fingerprint="fp-euro-dom-click",
+        now=1000.0,
+    )
+    assert domain_l["scope"] == "learningzone.eurocontrol.int"
+    assert domain_l["hit_count"] == 1
+
+    # Re-upsert same fingerprint increments hit_count without creating duplicates
+    domain_l2 = muse.upsert_global_lesson(
+        scope="learningzone.eurocontrol.int",
+        category="browser",
+        symptom="自定义复选框被 label 遮罩拦截导致 click 超时",
+        fix="遇到选项遮罩拦截时直接用 browser_act eval/run_code 触发 DOM 点击。",
+        source_bot_id="helper_bot",
+        fingerprint="fp-euro-dom-click",
+        now=1010.0,
+    )
+    assert domain_l2["id"] == domain_l["id"]
+    assert domain_l2["hit_count"] == 2
+
+    global_l = muse.upsert_global_lesson(
+        scope="global",
+        category="script",
+        symptom="连续新建多个 inspect 排查脚本",
+        fix="优先用 browser_act eval/run_code 直接检查页面结构。",
+        source_bot_id="analyst",
+        now=1020.0,
+    )
+    other_l = muse.upsert_global_lesson(
+        scope="other.example.org",
+        category="auth",
+        symptom="其他站点 Cookie 过期问题",
+        fix="刷新登录态",
+        source_bot_id="analyst",
+        now=1030.0,
+    )
+
+    # 2. Query for learningzone.eurocontrol.int ranks exact domain first, includes global, excludes unrelated domain
+    matched = muse.query_global_lessons(
+        domains=["https://www.learningzone.eurocontrol.int/course/123"],
+        query_text="打开课程并点击复选框",
+        limit=5,
+        mark_used=True,
+        now=2000.0,
+    )
+    matched_ids = [m["id"] for m in matched]
+    assert matched_ids[0] == domain_l["id"]
+    assert global_l["id"] in matched_ids
+    assert other_l["id"] not in matched_ids
+    assert matched[0]["last_used_at"] == 2000.0
+
+    # 3. Retire excludes lesson from active query; purge_bot keeps global_lessons intact
+    retired = muse.retire_global_lesson(domain_l["id"], now=2100.0)
+    assert retired is not None and retired["status"] == "retired"
+    after_retire = muse.query_global_lessons(
+        domains=["learningzone.eurocontrol.int"],
+        query_text="复选框",
+        limit=5,
+        mark_used=False,
+    )
+    assert domain_l["id"] not in [m["id"] for m in after_retire]
+
+    muse.purge_bot("analyst")
+    remaining = muse.list_global_lessons(status="active")
+    assert global_l["id"] in [m["id"] for m in remaining]
+
+
+def test_muse_solve_script_proliferation_guard_blocks_third_new_file_allows_edit(tmp_path, monkeypatch):
+    from deepheart.workflows.muse import MuseSolveStep, SandboxCodePlan, _FileEdit, _GeneratedFile
+
+    channels, _store, _binding = _bind_qq(tmp_path)
+    solve_calls = {"n": 0}
+    sandbox_calls = {"n": 0}
+    prompts_seen: list[dict[str, object]] = []
+
+    def fake_structured(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        if stage == "muse-solve":
+            p = json.loads(prompt)
+            prompts_seen.append(p)
+            idx = solve_calls["n"]
+            solve_calls["n"] += 1
+            if idx == 0:
+                return MuseSolveStep(action="sandbox_code", project="guard-proj", code_goal="write helper 1", command=["python", "-m", "py_compile", "s1.py"])
+            if idx == 1:
+                return MuseSolveStep(action="sandbox_code", project="guard-proj", code_goal="write helper 2", command=["python", "-m", "py_compile", "s2.py"])
+            if idx == 2:
+                return MuseSolveStep(action="sandbox_code", project="guard-proj", code_goal="write another script", command=["python", "-m", "py_compile", "s3.py"])
+            if idx == 3:
+                return MuseSolveStep(action="sandbox_code", project="guard-proj", code_goal="fix bug in s1.py", command=["python", "-m", "py_compile", "s1.py"])
+            return MuseSolveStep(action="finish", answer="护栏放行已有文件编辑并顺利完成")
+
+        if stage == "muse-sandbox-code":
+            sb_idx = sandbox_calls["n"]
+            sandbox_calls["n"] += 1
+            if sb_idx == 0:
+                return SandboxCodePlan(
+                    files=[_GeneratedFile(path="s1.py", content="X = 1\n")],
+                    test_command=[sys.executable, "-m", "py_compile", "s1.py"],
+                    summary="created s1",
+                )
+            if sb_idx == 1:
+                return SandboxCodePlan(
+                    files=[_GeneratedFile(path="s2.py", content="Y = 2\n")],
+                    test_command=[sys.executable, "-m", "py_compile", "s2.py"],
+                    summary="created s2",
+                )
+            if sb_idx == 2:
+                assert "STRICT LIMIT: Do NOT create any new files" in system
+                return SandboxCodePlan(
+                    files=[_GeneratedFile(path="s3.py", content="Z = 3\n")],
+                    test_command=[sys.executable, "-m", "py_compile", "s3.py"],
+                    summary="attempted s3",
+                )
+            return SandboxCodePlan(
+                edits=[_FileEdit(path="s1.py", target="X = 1", replacement="X = 42")],
+                test_command=[sys.executable, "-m", "py_compile", "s1.py"],
+                summary="edited s1",
+            )
+        raise AssertionError(f"unexpected stage {stage}")
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_structured)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "测试防脚本泛滥护栏",
+        "tool_call": {"tool": "muse.solve", "arguments": {"goal": "测试防脚本泛滥护栏"}},
+    }, task_id="muse-script-guard", pool="light")
+    res = CodingWorker(tmp_path, "w-sguard", lambda: None, pool="light", sweep_background=False).run_once()
+    assert res is not None and res.status == "completed"
+    steps = res.result["steps"]
+    assert steps[2]["observation"]["blocked"] is True
+    assert steps[2]["observation"]["reason"] == "script_proliferation_guard"
+    proj_dir = tmp_path / "muse-projects" / "guard-proj"
+    assert not (proj_dir / "s3.py").exists()
+    assert "X = 42" in (proj_dir / "s1.py").read_text(encoding="utf-8")
+
+
+def test_muse_solve_strategy_pivot_alert_and_loop_break_guard(tmp_path, monkeypatch):
+    from deepheart.workflows import muse as muse_mod
+    from deepheart.workflows.muse import MuseSolveStep
+
+    channels, _store, _binding = _bind_qq(tmp_path)
+    monkeypatch.setattr(muse_mod, "_validate_public_url", lambda url: url)
+
+    commands_seen: list[dict[str, object]] = []
+    prompts_seen: list[dict[str, object]] = []
+
+    class FakeSession:
+        backend = "playwright_mcp"
+
+        def __init__(self, state_dir, session_name: str, *, expected_auth_cookies=None):
+            self.session_name = session_name
+            self.last_url = "https://portal.example.org/quiz"
+            self.last_title = "Quiz"
+
+        def start(self, *, timeout: float = 30.0, cancel=None) -> None:
+            pass
+
+        def command(self, payload, *, timeout: float = 35.0, cancel=None):
+            commands_seen.append(payload)
+            if payload.get("op") == "click":
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "backend": "playwright_mcp",
+                    "op": "click",
+                    "final_url": self.last_url,
+                    "error": "TimeoutError: click e9 intercepted by overlay",
+                }
+            return {
+                "ok": True,
+                "status": "completed",
+                "backend": "playwright_mcp",
+                "op": payload.get("op"),
+                "action_note": "eval DOM click succeeded",
+                "final_url": self.last_url,
+                "title": self.last_title,
+                "eval_result": "clicked",
+            }
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        muse_mod,
+        "_create_muse_browser_session",
+        lambda state_dir, session_name, expected_auth_cookies=None: FakeSession(state_dir, session_name, expected_auth_cookies=expected_auth_cookies),
+    )
+
+    turn = {"i": 0}
+
+    def fake_structured(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        prompts_seen.append(json.loads(prompt))
+        i = turn["i"]
+        turn["i"] += 1
+        if i in {0, 1, 2}:
+            # Steps 0 & 1 both fail on click e9; step 2 attempts click e9 again and must be hard-blocked without calling command()
+            return MuseSolveStep(action="browser_act", browser_op="click", element_ref="e9", url="https://portal.example.org/quiz")
+        if i == 3:
+            return MuseSolveStep(action="browser_act", browser_op="eval", input_value="document.querySelector('#ok').click()")
+        return MuseSolveStep(action="finish", answer="已切换 DOM eval 绕过卡点并完成")
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_structured)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "点击 https://portal.example.org/quiz 的选项",
+        "tool_call": {"tool": "muse.solve", "arguments": {"goal": "点击 https://portal.example.org/quiz 的选项"}},
+    }, task_id="muse-loop-break", pool="light")
+    res = CodingWorker(tmp_path, "w-lbreak", lambda: None, pool="light", sweep_background=False).run_once()
+    assert res is not None and res.status == "completed"
+    # Before step 2 (3rd attempt), prompt must inject strategy_pivot_alert
+    assert "strategy_pivot_alert" in prompts_seen[2]
+    assert prompts_seen[2]["strategy_pivot_alert"]["blocked_next_action"] == "browser_act:click:e9"
+    # Step 2 must be blocked by loop_break_guard BEFORE invoking session.command
+    assert res.result["steps"][2]["observation"]["blocked"] is True
+    assert res.result["steps"][2]["observation"]["reason"] == "loop_break_guard"
+    assert [c["op"] for c in commands_seen] == ["click", "click", "eval"]
+
+
+def test_muse_solve_cross_bot_shared_lessons_extraction_redaction_and_injection(tmp_path, monkeypatch):
+    from deepheart.workflows import muse as muse_mod
+    from deepheart.workflows.muse import MuseSolveStep
+
+    channels, _store, _binding = _bind_qq(tmp_path)
+    engine = RelayEngine(tmp_path)
+    engine.require_readonly_bot("analyst")
+    engine._stores.registry().upsert(
+        BotCard(
+            bot_id="helper_bot",
+            name="小助手",
+            duty="跨站点协助",
+            system_prompt="你是协作助手。",
+            is_readonly_role=True,
+            status="active",
+        )
+    )
+    monkeypatch.setattr(muse_mod, "_validate_public_url", lambda url: url)
+
+    class FakeLessonSession:
+        backend = "playwright_mcp"
+
+        def __init__(self, state_dir, session_name: str, *, expected_auth_cookies=None):
+            self.session_name = session_name
+            self.last_url = "https://learningzone.eurocontrol.int/mod/quiz/view.php"
+            self.last_title = "Quiz"
+
+        def start(self, *, timeout: float = 30.0, cancel=None) -> None:
+            pass
+
+        def command(self, payload, *, timeout: float = 35.0, cancel=None):
+            op = payload.get("op")
+            if op == "click":
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "backend": "playwright_mcp",
+                    "op": "click",
+                    "final_url": self.last_url,
+                    "error": "TimeoutError using sk-1234567890abcdefghijklmnop at /home/fdl/.config/secret.env label overlay",
+                }
+            return {
+                "ok": True,
+                "status": "completed",
+                "backend": "playwright_mcp",
+                "op": op,
+                "action_note": "DOM click fallback clicked target option",
+                "final_url": self.last_url,
+                "title": self.last_title,
+                "eval_result": "selected",
+            }
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        muse_mod,
+        "_create_muse_browser_session",
+        lambda state_dir, session_name, expected_auth_cookies=None: FakeLessonSession(state_dir, session_name, expected_auth_cookies=expected_auth_cookies),
+    )
+
+    # 1. Bot A runs and hits overlay click failure + secret/path in error, then recovers via eval & finishes
+    bot_a_turn = {"n": 0}
+
+    def fake_bot_a(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        n = bot_a_turn["n"]
+        bot_a_turn["n"] += 1
+        if n == 0:
+            return MuseSolveStep(action="browser_act", browser_op="click", element_ref="e5", url="https://learningzone.eurocontrol.int/mod/quiz/view.php")
+        if n == 1:
+            return MuseSolveStep(action="browser_act", browser_op="eval", input_value="document.querySelector('label input').click()")
+        return MuseSolveStep(action="finish", answer="Bot A 已通过 DOM 点击完成")
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_bot_a)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "analyst",
+        "request": "完成 https://learningzone.eurocontrol.int 答题",
+        "tool_call": {"tool": "muse.solve", "arguments": {"goal": "完成 https://learningzone.eurocontrol.int 答题"}},
+    }, task_id="muse-lesson-a", pool="light")
+    res_a = CodingWorker(tmp_path, "w-la", lambda: None, pool="light", sweep_background=False).run_once()
+    assert res_a is not None and res_a.status == "completed"
+
+    saved_lessons = MuseStore(tmp_path).list_global_lessons(scope="learningzone.eurocontrol.int")
+    assert len(saved_lessons) >= 1
+    serialized_lessons = json.dumps(saved_lessons, ensure_ascii=False)
+    assert "sk-1234567890" not in serialized_lessons
+    assert "/home/fdl/" not in serialized_lessons
+
+    # 2. Bot B starts a brand-new task on the same domain and automatically sees Bot A's shared_lessons
+    bot_b_prompts: list[dict[str, object]] = []
+
+    def fake_bot_b(self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs):
+        bot_b_prompts.append(json.loads(prompt))
+        return MuseSolveStep(action="finish", answer="已参考全员经验避坑")
+
+    monkeypatch.setattr(ControllerModels, "structured", fake_bot_b)
+    channels.queue.submit({
+        "kind": "connection",
+        "bot_id": "helper_bot",
+        "request": "协助处理 https://learningzone.eurocontrol.int/course/1 考试",
+        "tool_call": {"tool": "muse.solve", "arguments": {"goal": "协助处理 https://learningzone.eurocontrol.int/course/1 考试"}},
+    }, task_id="muse-lesson-b", pool="light")
+    res_b = CodingWorker(tmp_path, "w-lb", lambda: None, pool="light", sweep_background=False).run_once()
+    assert res_b is not None and res_b.status == "completed"
+    assert bot_b_prompts and "shared_lessons" in bot_b_prompts[0]
+    injected_scopes = [item["scope"] for item in bot_b_prompts[0]["shared_lessons"]]
+    assert "learningzone.eurocontrol.int" in injected_scopes
+
+
+
 
 
 

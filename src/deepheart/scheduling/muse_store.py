@@ -8,6 +8,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from deepheart.runtime.storage.store import _SQLite
 from deepheart.scheduling.notifications import identity
@@ -17,7 +18,12 @@ _MAX_INTERVAL_MINUTES = 10080
 _MAX_CUSTOM_TOOLS_PER_BOT = 30
 _MAX_CHANNEL_PROBES = 50
 _MAX_PROBE_SEEN_PER_PROBE = 500
+_MAX_GLOBAL_LESSONS = 200
 _SAFE_TOOL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,48}$")
+_VALID_LESSON_CATEGORIES = frozenset({"browser", "script", "auth", "workflow", "general"})
+_SAFE_LESSON_SCOPE_RE = re.compile(r"^[a-z0-9._:-]{1,120}$")
+_ASCII_TOKEN_RE = re.compile(r"[a-z0-9_-]{3,40}")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS bot_heartbeats (
@@ -206,6 +212,22 @@ CREATE TABLE IF NOT EXISTS bot_backlog_items (
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_bot_backlog_bot_status ON bot_backlog_items (bot_id, status, priority ASC, created_at ASC);
+CREATE TABLE IF NOT EXISTS global_lessons (
+    id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL DEFAULT 'global',
+    category TEXT NOT NULL DEFAULT 'general',
+    symptom TEXT NOT NULL,
+    fix TEXT NOT NULL,
+    fingerprint TEXT NOT NULL UNIQUE,
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    helpful_count INTEGER NOT NULL DEFAULT 0,
+    source_bot_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('active', 'retired')) DEFAULT 'active',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    last_used_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_global_lessons_scope_status ON global_lessons (status, scope, hit_count DESC, updated_at DESC);
 """
 
 
@@ -245,6 +267,39 @@ def _probe_dict(row: Any) -> dict[str, Any]:
     data["config"] = parsed if isinstance(parsed, dict) else {}
     data["enabled"] = bool(data.get("enabled"))
     return data
+
+
+def _normalize_lesson_scope(scope: str) -> str:
+    raw = str(scope or "").strip().lower()
+    if not raw or raw in {"global", "*"}:
+        return "global"
+    if raw.startswith(("http://", "https://")):
+        parsed = urlparse(raw)
+        raw = (parsed.hostname or "").strip().lower()
+    else:
+        raw = raw.split("/", 1)[0].split(":", 1)[0].strip()
+    if raw.startswith("www.") and len(raw) > 4:
+        raw = raw[4:]
+    raw = raw.strip("./ ")
+    if not raw or raw in {"global", "*"}:
+        return "global"
+    if _SAFE_LESSON_SCOPE_RE.fullmatch(raw):
+        return raw
+    return "global"
+
+
+def _lesson_fingerprint(scope: str, category: str, symptom: str) -> str:
+    normalized = re.sub(r"[\s\W_]+", " ", str(symptom or "")[:160].lower()).strip()
+    return identity("global_lesson", scope, category, normalized)[:24]
+
+
+def _lesson_tokens(text: str) -> set[str]:
+    sample = str(text or "")[:400].lower()
+    tokens: set[str] = set(_ASCII_TOKEN_RE.findall(sample))
+    for run in _CJK_RUN_RE.findall(sample):
+        for i in range(len(run) - 1):
+            tokens.add(run[i : i + 2])
+    return tokens
 
 
 _HEARTBEAT_MIGRATIONS = (
@@ -1850,6 +1905,191 @@ class MuseStore:
             "stagnation_reason": stagnation_reason,
             "recommended_action": recommended_action,
         }
+
+    def upsert_global_lesson(
+        self,
+        *,
+        scope: str = "global",
+        category: str = "general",
+        symptom: str,
+        fix: str,
+        source_bot_id: str = "",
+        fingerprint: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Insert or reinforce a cross-bot reusable lesson in global_lessons."""
+        clean_symptom = str(symptom or "").strip()[:240]
+        clean_fix = str(fix or "").strip()[:360]
+        if not clean_symptom or not clean_fix:
+            raise ValueError("共享经验教训的 symptom 和 fix 均不能为空。")
+        norm_scope = _normalize_lesson_scope(scope)
+        raw_cat = str(category or "").strip().lower()
+        norm_cat = raw_cat if raw_cat in _VALID_LESSON_CATEGORIES else "general"
+        clean_bot = str(source_bot_id or "").strip()[:64]
+        fp = (
+            fingerprint.strip()[:80]
+            if fingerprint and fingerprint.strip()
+            else _lesson_fingerprint(norm_scope, norm_cat, clean_symptom)
+        )
+        ts = time.time() if now is None else float(now)
+        with self._db.write() as conn:
+            existing = conn.execute(
+                "SELECT id FROM global_lessons WHERE fingerprint = ?",
+                (fp,),
+            ).fetchone()
+            if existing is not None:
+                conn.execute(
+                    """
+                    UPDATE global_lessons
+                    SET symptom = ?, fix = ?, hit_count = hit_count + 1, status = 'active', updated_at = ?
+                    WHERE fingerprint = ?
+                    """,
+                    (clean_symptom, clean_fix, ts, fp),
+                )
+            else:
+                lesson_id = identity("glesson", fp)[:20]
+                conn.execute(
+                    """
+                    INSERT INTO global_lessons (
+                        id, scope, category, symptom, fix, fingerprint,
+                        hit_count, helpful_count, source_bot_id, status,
+                        created_at, updated_at, last_used_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, 'active', ?, ?, NULL)
+                    """,
+                    (lesson_id, norm_scope, norm_cat, clean_symptom, clean_fix, fp, clean_bot, ts, ts),
+                )
+            active_count_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM global_lessons WHERE status = 'active'"
+            ).fetchone()
+            active_count = int(active_count_row["cnt"]) if active_count_row is not None else 0
+            if active_count > _MAX_GLOBAL_LESSONS:
+                overflow = active_count - _MAX_GLOBAL_LESSONS
+                conn.execute(
+                    """
+                    UPDATE global_lessons
+                    SET status = 'retired', updated_at = ?
+                    WHERE id IN (
+                        SELECT id FROM global_lessons
+                        WHERE status = 'active'
+                        ORDER BY hit_count ASC, COALESCE(last_used_at, created_at) ASC, updated_at ASC
+                        LIMIT ?
+                    )
+                    """,
+                    (ts, overflow),
+                )
+            row = conn.execute(
+                "SELECT * FROM global_lessons WHERE fingerprint = ?",
+                (fp,),
+            ).fetchone()
+        assert row is not None
+        return _row_dict(row)
+
+    def query_global_lessons(
+        self,
+        *,
+        domains: tuple[str, ...] | list[str] = (),
+        query_text: str = "",
+        limit: int = 5,
+        mark_used: bool = True,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query top matching active cross-bot lessons ranked by domain match, keywords, and hit count."""
+        norm_domains = tuple(
+            dict.fromkeys(
+                d for d in (_normalize_lesson_scope(item) for item in domains) if d != "global"
+            )
+        )
+        query_tokens = _lesson_tokens(query_text)
+        capped_limit = max(1, min(10, int(limit)))
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM global_lessons WHERE status = 'active'"
+            ).fetchall()
+
+        scored: list[tuple[tuple[int, int, float], dict[str, Any]]] = []
+        for raw_row in rows:
+            item = _row_dict(raw_row)
+            row_scope = str(item.get("scope") or "global")
+            score = 0
+            if row_scope in norm_domains:
+                score += 100
+            elif row_scope != "global" and any(
+                d.endswith("." + row_scope) or row_scope.endswith("." + d)
+                for d in norm_domains
+            ):
+                score += 65
+            elif row_scope == "global":
+                score += 25
+            else:
+                # Unrelated non-global domain: require strong keyword overlap before including.
+                overlap_pre = len(query_tokens & _lesson_tokens(f"{item['symptom']} {item['fix']}")) if query_tokens else 0
+                if overlap_pre < 2:
+                    continue
+                score += 10
+
+            overlap = len(query_tokens & _lesson_tokens(f"{item['symptom']} {item['fix']}")) if query_tokens else 0
+            score += 12 * min(overlap, 4)
+            hit_count = int(item.get("hit_count") or 1)
+            score += min(hit_count, 10) * 2
+            if score < 25:
+                continue
+            scored.append(((score, hit_count, float(item.get("updated_at") or 0.0)), item))
+
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        selected = [item for _, item in scored[:capped_limit]]
+        if mark_used and selected:
+            ts = time.time() if now is None else float(now)
+            ids = [item["id"] for item in selected]
+            placeholders = ",".join("?" for _ in ids)
+            with self._db.write() as conn:
+                conn.execute(
+                    f"UPDATE global_lessons SET last_used_at = ? WHERE id IN ({placeholders})",
+                    (ts, *ids),
+                )
+            for item in selected:
+                item["last_used_at"] = ts
+        return selected
+
+    def list_global_lessons(
+        self,
+        *,
+        status: str | None = "active",
+        scope: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """List global cross-bot lessons ordered by hit count and recency."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status in {"active", "retired"}:
+            clauses.append("status = ?")
+            params.append(status)
+        if scope is not None and scope.strip():
+            clauses.append("scope = ?")
+            params.append(_normalize_lesson_scope(scope))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(200, int(limit))))
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM global_lessons {where} ORDER BY hit_count DESC, updated_at DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [_row_dict(r) for r in rows]
+
+    def retire_global_lesson(self, lesson_id: str, *, now: float | None = None) -> dict[str, Any] | None:
+        """Retire a global lesson by ID."""
+        clean_id = str(lesson_id or "").strip()
+        if not clean_id:
+            return None
+        ts = time.time() if now is None else float(now)
+        with self._db.write() as conn:
+            cur = conn.execute(
+                "UPDATE global_lessons SET status = 'retired', updated_at = ? WHERE id = ?",
+                (ts, clean_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute("SELECT * FROM global_lessons WHERE id = ?", (clean_id,)).fetchone()
+        return _row_dict(row) if row is not None else None
 
     def purge_bot(self, bot_id: str) -> dict[str, int]:
         """Remove scheduled probes, heartbeats, health alerts, tools, playbooks, and logs for a deleted bot."""

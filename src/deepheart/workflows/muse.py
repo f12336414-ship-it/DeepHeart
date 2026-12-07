@@ -2024,6 +2024,8 @@ def _execute_sandbox_code(
     task: Task,
     args: MuseSandboxCodeArgs,
     cancel: Any,
+    *,
+    allow_new_files: bool = True,
 ) -> dict[str, Any]:
     project_dir = _safe_project_dir(state_dir, args.project)
     existing = _snapshot_project_files(project_dir)
@@ -2040,6 +2042,11 @@ def _execute_sandbox_code(
         "Preserve all existing CLI modes/exports unless explicitly asked to remove them, and NEVER modify or delete protected *.contract.test.* or test_*_contract.py files. "
         "Never emit shell=True patterns, hardcoded secrets, or paths outside the project root."
     )
+    if not allow_new_files:
+        system += (
+            "\nSTRICT LIMIT: Do NOT create any new files in this call; "
+            "ONLY modify existing files via `edits` or overwriting an existing path in `existing_files`."
+        )
     prompt = json.dumps(
         {
             "project": args.project,
@@ -2067,6 +2074,28 @@ def _execute_sandbox_code(
                 + "\nPrevious output failed SandboxCodePlan validation. Return ONLY one JSON object with top-level keys files/edits, test_command, and summary."
             )
     assert plan is not None
+
+    if not allow_new_files:
+        attempted_new = [
+            item.path
+            for item in plan.files
+            if not _safe_rel_path(project_dir, item.path).exists()
+        ]
+        if attempted_new:
+            return {
+                "tool": "muse.sandbox_code",
+                "project": args.project,
+                "project_dir": str(project_dir),
+                "blocked": True,
+                "reason": "script_proliferation_guard",
+                "attempted_new_files": attempted_new,
+                "files": [],
+                "test_returncode": 1,
+                "error": (
+                    f"防脚本泛滥护栏拦截：本轮已达到新建脚本上限，禁止继续新建文件（{', '.join(attempted_new[:4])}）。"
+                    "请直接修改已有脚本（edits 或覆盖已有文件），或改用 browser_act（eval/run_code）直接排查页面。"
+                ),
+            }
 
     written, patch_errors = _apply_sandbox_plan(project_dir, plan)
     cmd = _default_test_command(project_dir, args.test_command or plan.test_command)
@@ -3378,6 +3407,291 @@ def _build_browser_act_obs(
     return {k: v for k, v in obs.items() if v is not None}
 
 
+_MAX_NEW_SANDBOX_FILES_PER_TURN = 2
+_THROWAWAY_SCRIPT_GOAL_RE = re.compile(
+    r"\b(?:inspect|debug|probe|dump|explore|temp|tmp|check|test_?\d*)[_-]?[a-z0-9_-]*\.(?:cjs|mjs|js|py)\b"
+    r"|(?:新建|再写|创建一个?).{0,8}(?:临时|排查|调试|测试)?脚本"
+    r"|create\s+(?:a\s+)?new\s+(?:debug|inspect|probe|temp|throwaway)?\s*(?:script|file)",
+    re.IGNORECASE,
+)
+_HOST_PATH_STRIP_RE = re.compile(r"(?:/(?:home|Users|root|var|tmp|etc|opt)/[^\s\"'`,;)]+|[A-Za-z]:\\[^\s\"'`,;)]+)")
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>)\]]+", re.IGNORECASE)
+
+
+def _list_project_script_files(project_dir: Path) -> set[str]:
+    if not project_dir.is_dir():
+        return set()
+    excluded = {".venv", "node_modules", "__pycache__", ".git"}
+    found: set[str] = set()
+    for p in project_dir.rglob("*"):
+        if not p.is_file() or p.suffix.lower() not in {".py", ".cjs", ".mjs", ".js"}:
+            continue
+        rel_parts = p.relative_to(project_dir).parts
+        if any(part in excluded for part in rel_parts):
+            continue
+        found.add(p.relative_to(project_dir).as_posix())
+    return found
+
+
+def _decision_action_key(decision: MuseSolveStep) -> str:
+    if decision.action == "browser_act":
+        batch = list(decision.browser_actions or [])
+        if batch:
+            first = batch[0]
+            op = str(first.get("browser_op") or first.get("op") or ("goto" if str(first.get("url") or "").strip() else "snapshot")).strip().lower()
+            target = str(first.get("element_ref") or first.get("target") or first.get("selector") or "").strip()[:40]
+        else:
+            op = str(decision.browser_op or ("goto" if decision.url.strip() else "snapshot")).strip().lower()
+            target = str(decision.element_ref or decision.selector or "").strip()[:40]
+        if op in {"click", "fill", "select"} and target:
+            return f"browser_act:{op}:{target}"
+        return f"browser_act:{op}"
+    if decision.action == "run_script":
+        return f"run_script:{decision.project.strip()}:{' '.join(decision.command[:2])[:60]}"
+    if decision.action == "sandbox_code":
+        return f"sandbox_code:{decision.project.strip() or 'muse-work'}"
+    return str(decision.action)
+
+
+def _normalize_domain_candidate(raw_url_or_host: str) -> str:
+    text = str(raw_url_or_host or "").strip()
+    if not text:
+        return ""
+    parsed = urlparse(text if "://" in text else f"https://{text}")
+    host = (parsed.hostname or "").strip().lower()
+    if host.startswith("www.") and len(host) > 4:
+        host = host[4:]
+    return host.strip(".")
+
+
+def _extract_domains_from_context(
+    goal: str,
+    steps: list[dict[str, Any]],
+    live_sessions: list[dict[str, str]] | None = None,
+) -> list[str]:
+    domains: list[str] = []
+
+    def _add_from_url(url_val: Any) -> None:
+        host = _normalize_domain_candidate(str(url_val or ""))
+        if host and "." in host and host not in domains:
+            domains.append(host)
+
+    for match in _URL_IN_TEXT_RE.findall(str(goal or "")):
+        _add_from_url(match)
+        if len(domains) >= 6:
+            return domains
+    if live_sessions:
+        for sess in live_sessions:
+            if isinstance(sess, dict) and sess.get("last_url"):
+                _add_from_url(sess["last_url"])
+    for entry in reversed(steps):
+        if not isinstance(entry, dict):
+            continue
+        obs = entry.get("observation")
+        if not isinstance(obs, dict):
+            continue
+        for key in ("final_url", "resume_url"):
+            if obs.get(key):
+                _add_from_url(obs[key])
+        if len(domains) >= 6:
+            break
+    return domains[:6]
+
+
+def _sanitize_lesson_text(text: str, *, max_len: int) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    cleaned = _redact_egress_text(raw)
+    cleaned = _HOST_PATH_STRIP_RE.sub("[PATH]", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()[:max_len]
+    if not cleaned:
+        return ""
+    if _scan_egress_secrets(cleaned, include_paths=True):
+        return ""
+    return cleaned
+
+
+def _maybe_record_solve_lessons(
+    muse_store: MuseStore,
+    *,
+    bot_id: str,
+    goal: str,
+    steps: list[dict[str, Any]],
+    timed_out_reason: str = "",
+    autonomous_restricted: bool = False,
+    evolution_mode: bool = False,
+    strategy_pivot_mode: bool = False,
+) -> list[dict[str, Any]]:
+    """Deterministically distill 1-2 sanitized cross-bot lessons when friction occurred."""
+    if evolution_mode or strategy_pivot_mode or not steps:
+        return []
+    try:
+        domains = _extract_domains_from_context(goal, steps)
+        primary_domain = domains[0] if domains else "global"
+        candidates: list[dict[str, str]] = []
+        seen_fps: set[str] = set()
+
+        def _add_candidate(
+            *,
+            scope: str,
+            category: str,
+            fingerprint: str,
+            symptom: str,
+            fix: str,
+        ) -> None:
+            if fingerprint in seen_fps or len(candidates) >= 2:
+                return
+            clean_symptom = _sanitize_lesson_text(symptom, max_len=240)
+            clean_fix = _sanitize_lesson_text(fix, max_len=360)
+            if not clean_symptom or not clean_fix:
+                return
+            seen_fps.add(fingerprint)
+            candidates.append({
+                "scope": scope or "global",
+                "category": category,
+                "fingerprint": fingerprint,
+                "symptom": clean_symptom,
+                "fix": clean_fix,
+            })
+
+        # 1. Explicit guardrails or known browser pitfall telemetry (prioritize highest signal).
+        for entry in steps:
+            obs = entry.get("observation") if isinstance(entry, dict) else None
+            if not isinstance(obs, dict):
+                continue
+            step_domain = _normalize_domain_candidate(str(obs.get("final_url") or "")) or primary_domain
+            reason = str(obs.get("reason") or "")
+            action_note = str(obs.get("action_note") or "")
+            batch_notes = " | ".join(str(x) for x in (obs.get("batch_notes") or []) if x)
+            err_txt = str(obs.get("error") or "")
+
+            if reason == "script_proliferation_guard":
+                _add_candidate(
+                    scope=step_domain,
+                    category="script",
+                    fingerprint=f"script_proliferation:{step_domain}",
+                    symptom="单轮任务连续新建多个临时排查脚本触发防泛滥护栏",
+                    fix="交互探索和页面排查优先使用 browser_act（含 eval/run_code 热会话代码），或直接修改已有脚本，禁止新建多个一次性 inspect/debug 脚本。",
+                )
+            elif reason == "loop_break_guard":
+                blocked_key = str(obs.get("blocked_action_key") or entry.get("action") or "action")
+                _add_candidate(
+                    scope=step_domain,
+                    category="workflow",
+                    fingerprint=f"loop_break:{step_domain}:{blocked_key[:40]}",
+                    symptom=f"操作 {blocked_key} 连续失败触发死循环熔断",
+                    fix="同一操作连续失败 2 次必须立即切换策略（用 eval/run_code 检查 DOM/接口、换入口 URL，或向主人说明卡点）。",
+                )
+            elif "DOM click fallback" in action_note or "DOM click fallback" in batch_notes:
+                _add_candidate(
+                    scope=step_domain,
+                    category="browser",
+                    fingerprint=f"browser_dom_click_fallback:{step_domain}",
+                    symptom="页面自定义标签或遮罩拦截了常规鼠标点击（触发 DOM 点击兜底）",
+                    fix="在该站点遇到选项/按钮点击拦截或超时时，直接使用 browser_act eval/run_code 执行 DOM 点击或表单勾选。",
+                )
+            elif "strict mode violation" in err_txt.lower():
+                _add_candidate(
+                    scope=step_domain,
+                    category="browser",
+                    fingerprint=f"browser_strict_mode:{step_domain}",
+                    symptom="页面存在多个同名/重复控件触发 strict mode violation",
+                    fix="优先使用 snapshot 精确 ref 或用 browser_act eval/run_code 按父容器/索引精准定位元素。",
+                )
+
+        # 2. Recovered error transition: step i failed, subsequent step j recovered with a different tactic.
+        if len(candidates) < 2:
+            for idx, entry in enumerate(steps):
+                if len(candidates) >= 2:
+                    break
+                if not isinstance(entry, dict) or entry.get("step", 0) <= 0:
+                    continue
+                obs = entry.get("observation")
+                if not isinstance(obs, dict):
+                    continue
+                reason = str(obs.get("reason") or "")
+                if reason in {"script_proliferation_guard", "loop_break_guard", "evolution_airgap", "autonomous_eval_lock", "autonomous_code_lock"}:
+                    continue
+                err_txt = str(obs.get("error") or "").strip()
+                rc = obs.get("returncode")
+                has_err = bool(err_txt) or (isinstance(rc, int) and rc != 0) or obs.get("ok") is False
+                if not has_err:
+                    continue
+                failed_act = str(entry.get("action") or "")
+                failed_op = str(obs.get("op") or "")
+                failed_label = f"{failed_act}:{failed_op}" if failed_op else failed_act
+                err_brief = (err_txt or str(obs.get("output") or "") or f"returncode={rc}")[:120]
+                step_domain = _normalize_domain_candidate(str(obs.get("final_url") or "")) or primary_domain
+
+                for later in steps[idx + 1 : idx + 5]:
+                    if not isinstance(later, dict) or later.get("progress") is not True:
+                        continue
+                    later_obs = later.get("observation")
+                    if not isinstance(later_obs, dict):
+                        continue
+                    rec_act = str(later.get("action") or "")
+                    rec_op = str(later_obs.get("op") or "")
+                    rec_label = f"{rec_act}:{rec_op}" if rec_op else rec_act
+                    if rec_label == failed_label:
+                        continue
+                    rec_note = str(later_obs.get("action_note") or later_obs.get("file") or rec_label)[:60]
+                    category = "browser" if "browser" in failed_act else ("script" if failed_act in {"sandbox_code", "run_script"} else "workflow")
+                    _add_candidate(
+                        scope=step_domain,
+                        category=category,
+                        fingerprint=f"recovered:{step_domain}:{failed_label}:{rec_label}",
+                        symptom=f"{failed_label} 报错：{err_brief}",
+                        fix=f"改用 {rec_label}（{rec_note}）可绕过该报错并继续推进。",
+                    )
+                    break
+
+        # 3. Unresolved no_progress stall: record top failing pattern so next bot avoids dead end.
+        if not candidates and timed_out_reason == "no_progress":
+            err_counts: dict[str, tuple[int, str, str]] = {}
+            for entry in steps:
+                if not isinstance(entry, dict) or entry.get("step", 0) <= 0:
+                    continue
+                obs = entry.get("observation")
+                if not isinstance(obs, dict):
+                    continue
+                err_txt = str(obs.get("error") or "").strip()
+                if not err_txt:
+                    continue
+                act = str(entry.get("action") or "")
+                op = str(obs.get("op") or "")
+                label = f"{act}:{op}" if op else act
+                key = f"{label}:{err_txt[:60]}"
+                prev = err_counts.get(key)
+                err_counts[key] = ((prev[0] + 1) if prev else 1, label, err_txt[:120])
+            if err_counts:
+                count, top_label, top_err = max(err_counts.values(), key=lambda item: item[0])
+                if count >= 2:
+                    _add_candidate(
+                        scope=primary_domain,
+                        category="browser" if "browser" in top_label else "workflow",
+                        fingerprint=f"stall:{primary_domain}:{top_label}",
+                        symptom=f"{top_label} 重复失败导致任务停滞：{top_err}",
+                        fix="提前改用 browser_act eval/run_code 诊断元素/接口状态或向主人确认前置条件，避免重复尝试相同失败步骤。",
+                    )
+
+        saved: list[dict[str, Any]] = []
+        for cand in candidates[:2]:
+            saved.append(
+                muse_store.upsert_global_lesson(
+                    scope=cand["scope"],
+                    category=cand["category"],
+                    symptom=cand["symptom"],
+                    fix=cand["fix"],
+                    source_bot_id=bot_id,
+                    fingerprint=cand["fingerprint"],
+                )
+            )
+        return saved
+    except Exception:  # noqa: BLE001
+        return []
+
+
 class _MuseBrowserSessionPool:
     """Manage live interactive browser sessions across steps inside one muse.solve turn."""
 
@@ -3563,6 +3877,16 @@ def _run_muse_solve(
                         completed_refs.append(str(obs["final_url"]))
                 ref_note = f"（已抓取：{'、'.join(completed_refs[:3])}）" if completed_refs else ""
                 reason = getattr(deadline_cancel, "timeout_reason", "") or "no_progress"
+                _maybe_record_solve_lessons(
+                    MuseStore(state_dir),
+                    bot_id=lease.task.payload.get("bot_id", "analyst"),
+                    goal=args.goal,
+                    steps=steps,
+                    timed_out_reason=reason,
+                    autonomous_restricted=autonomous_restricted,
+                    evolution_mode=evolution_mode,
+                    strategy_pivot_mode=strategy_pivot_mode,
+                )
                 if (
                     reason == "max_duration"
                     and not unlimited
@@ -3836,6 +4160,11 @@ def _run_muse_solve_loop(
         "- browser_read: one-shot headless/headed Chromium snapshot (`url`, `session_name`, `headed`, `scroll_steps`) for quick single-page reads or headed user login handoff. "
         "If headless browser_read/browser_act returns login_suspected=true, call again with headed=true to ask the user to log in.\n"
         "  AUTH & INTEGRATION PRIORITY: Before asking for browser login, always check whether the target platform has an official MCP server (see sandbox_runtime.auth_and_clis.mcp_publishers or capability_discovery leads), an official CLI (e.g. gh), or an API/Token method. Prefer MCP -> CLI -> API/Token -> headed browser window login. For QR/SMS-first sites (CSDN, Xiaohongshu, Liepin), never tell users to enter a static password.\n"
+        "- PROBLEM-SOLVING PRIORITY LADDER (STRICT):\n"
+        "  1. Official MCP / CLI / API first when available.\n"
+        "  2. Interactive UI & DOM/API probing: use `browser_act` (`snapshot`, `click`/`fill` batch, `eval`, or `run_code` hot-session JS/Playwright) directly on the live page — NEVER write throwaway `inspect_*.cjs` / `debug_*.cjs` files.\n"
+        "  3. `sandbox_code`: ONLY for reusable scheduled tools, multi-step persistent automation, or complex local file/data processing; max 2 brand-new script files per turn (modify existing files via edits thereafter).\n"
+        "  4. Always check `shared_lessons` (proven pitfalls & fixes across all Bots) before acting, and if `strategy_pivot_alert` appears, immediately stop the failing tactic and switch approach.\n"
         "- sandbox_code: write & test reusable Python/Node scripts inside muse-projects/<project> (project, code_goal, command as optional test argv). Reserve `sandbox_code` + `run_script` for reusable automation scripts or local data processing rather than one-off UI clicking (use `browser_act` for interactive clicking!).\n"
         "  When automating logged-in websites (such as X) via a script, check sandbox_runtime.browser_automation and prefer Node.js (.cjs) with the preinstalled playwright-core, Chromium, and DEEPHEART_BROWSER_PROFILES_DIR/<session> (zero install needed).\n"
         "- draft_article: compose a cohesive, deep, tutorial-grade Markdown article (2,500–5,000 chars) using the long-form writer model and save it to `muse-projects/<project>/drafts/<name>.md` (`project`, `article_filename`, `article_brief`). NEVER stuff a long blog article inline into `run_script --content` — call `draft_article` first, then pass `--content-file <returned file>` to `run_script`.\n"
@@ -3876,6 +4205,13 @@ def _run_muse_solve_loop(
     evolve_calls = 0
     delegation_calls = 0
     sandbox_code_timeouts = 0
+    sandbox_new_files_created: set[str] = set()
+    sandbox_guard_hits = 0
+    consecutive_same_fail_key = ""
+    consecutive_same_fail_count = 0
+    blocked_repeat_key = ""
+    last_dispatched_action_key = ""
+    marked_lesson_ids: set[str] = set()
     specialists = _available_specialists(stores, bot_id) if (delegation_depth == 0 and not evolution_mode and not strategy_pivot_mode) else []
     no_progress_limit = (
         float(getattr(cancel, "no_progress_seconds", 0) or 0)
@@ -3935,10 +4271,21 @@ def _run_muse_solve_loop(
                 if made_progress:
                     last_progress_at = time.monotonic()
                     consecutive_no_progress = 0
+                    consecutive_same_fail_key = ""
+                    consecutive_same_fail_count = 0
+                    blocked_repeat_key = ""
                     if hasattr(cancel, "touch_progress"):
                         cancel.touch_progress()
                 else:
                     consecutive_no_progress += 1
+                    fail_key = last_dispatched_action_key or str(step_entry.get("action") or "")
+                    if fail_key == consecutive_same_fail_key:
+                        consecutive_same_fail_count += 1
+                    else:
+                        consecutive_same_fail_key = fail_key
+                        consecutive_same_fail_count = 1
+                    if consecutive_same_fail_count >= 2:
+                        blocked_repeat_key = fail_key
                 _emit_progress(
                     last_action=str(step_entry.get("action") or ""),
                     last_thought=last_step_thought,
@@ -3975,6 +4322,42 @@ def _run_muse_solve_loop(
         active_backlog = muse_store.list_backlog_items(bot_id, include_done=False, limit=12)
         growth_diag = muse_store.growth_diagnosis(bot_id) if (evolution_mode or strategy_pivot_mode) else None
         live_sessions = browser_pool.summary()
+        shared_lessons_payload: list[dict[str, Any]] = []
+        if not evolution_mode and not strategy_pivot_mode:
+            target_domains = _extract_domains_from_context(goal, steps, live_sessions)
+            matched_lessons = muse_store.query_global_lessons(
+                domains=target_domains,
+                query_text=goal,
+                limit=5,
+                mark_used=False,
+            )
+            unmarked_ids = [item["id"] for item in matched_lessons if item.get("id") and item["id"] not in marked_lesson_ids]
+            if unmarked_ids:
+                muse_store.query_global_lessons(
+                    domains=target_domains,
+                    query_text=goal,
+                    limit=5,
+                    mark_used=True,
+                )
+                marked_lesson_ids.update(unmarked_ids)
+            shared_lessons_payload = [
+                {
+                    "scope": item["scope"],
+                    "category": item["category"],
+                    "symptom": item["symptom"],
+                    "fix": item["fix"],
+                }
+                for item in matched_lessons
+            ]
+        strategy_pivot_alert: dict[str, Any] | None = None
+        if consecutive_no_progress >= 2 or consecutive_same_fail_count >= 2:
+            strategy_pivot_alert = {
+                "consecutive_no_progress": consecutive_no_progress,
+                "repeated_failure_action": consecutive_same_fail_key,
+                "repeated_failure_count": consecutive_same_fail_count,
+                **({"blocked_next_action": blocked_repeat_key} if blocked_repeat_key else {}),
+                "instruction": "已连续多次未取得实质进展，禁止重复尝试相同失败动作。请分析根因并立即切换策略（例如改用 browser_act eval/run_code 探测页面与接口、换入口 URL，或整理阻塞原因直接 finish 汇报主人）。",
+            }
         prompt = json.dumps(
             {
                 "goal": goal,
@@ -3983,6 +4366,9 @@ def _run_muse_solve_loop(
                 "seconds_without_progress": int(max(0.0, time.monotonic() - last_progress_at)),
                 "no_progress_limit_seconds": int(no_progress_limit),
                 "consecutive_no_progress_steps": consecutive_no_progress,
+                **({"shared_lessons": shared_lessons_payload} if shared_lessons_payload else {}),
+                **({"strategy_pivot_alert": strategy_pivot_alert} if strategy_pivot_alert else {}),
+                **({"sandbox_new_files_remaining": max(0, _MAX_NEW_SANDBOX_FILES_PER_TURN - len(sandbox_new_files_created))} if sandbox_new_files_created else {}),
                 **({"working_memo": working_memo} if working_memo else {}),
                 **({"unlimited_mode": True} if unlimited else {}),
                 **({"active_browser_sessions": live_sessions} if live_sessions else {}),
@@ -4018,7 +4404,36 @@ def _run_muse_solve_loop(
         if decision.working_memo.strip():
             working_memo = decision.working_memo.strip()[:600]
 
+        current_action_key = _decision_action_key(decision)
+        last_dispatched_action_key = current_action_key
+        if decision.action != "finish" and blocked_repeat_key:
+            if current_action_key == blocked_repeat_key:
+                steps.append({
+                    "step": len(steps) + 1,
+                    "action": decision.action,
+                    "observation": {
+                        "blocked": True,
+                        "reason": "loop_break_guard",
+                        "blocked_action_key": blocked_repeat_key,
+                        "error": (
+                            f"死循环熔断护栏拦截：操作 `{blocked_repeat_key}` 已连续失败 {consecutive_same_fail_count} 次且无进展。"
+                            "请立即分析根因并切换策略（例如改用 browser_act eval/run_code、更换入口，或向主人说明卡点），禁止重复相同失败调用。"
+                        ),
+                    },
+                })
+                continue
+            blocked_repeat_key = ""
+
         if decision.action == "finish":
+            _maybe_record_solve_lessons(
+                muse_store,
+                bot_id=bot_id,
+                goal=goal,
+                steps=steps,
+                autonomous_restricted=autonomous_restricted,
+                evolution_mode=evolution_mode,
+                strategy_pivot_mode=strategy_pivot_mode,
+            )
             summary = _redact_egress_text(decision.answer.strip() or "已完成当前目标的处理。")
             return queue.finish(lease, {"tool": "muse.solve", "summary": summary, "steps": steps}, steer_version=0)
 
@@ -4321,13 +4736,54 @@ def _run_muse_solve_loop(
             if not _SAFE_NAME_RE.fullmatch(proj):
                 proj = "muse-work"
             try:
+                project_dir = _safe_project_dir(state_dir, proj)
+                before_scripts = _list_project_script_files(project_dir)
+                cap_reached = len(sandbox_new_files_created) >= _MAX_NEW_SANDBOX_FILES_PER_TURN
+                if cap_reached and _THROWAWAY_SCRIPT_GOAL_RE.search(decision.code_goal or ""):
+                    sandbox_guard_hits += 1
+                    steps.append({
+                        "step": len(steps) + 1,
+                        "action": "sandbox_code",
+                        "observation": {
+                            "blocked": True,
+                            "reason": "script_proliferation_guard",
+                            "created_files": sorted(sandbox_new_files_created),
+                            "error": (
+                                f"防脚本泛滥护栏拦截：本轮已新建 {len(sandbox_new_files_created)} 个脚本"
+                                f"（{', '.join(sorted(sandbox_new_files_created))}），禁止继续创建一次性排查脚本。"
+                                "请直接修改已有脚本（edits），或改用 browser_act（eval/run_code）直接操作页面。"
+                            ),
+                        },
+                    })
+                    continue
                 code_res = _execute_sandbox_code(
                     state_dir,
                     stores,
                     task,
                     MuseSandboxCodeArgs(project=proj, goal=decision.code_goal or goal, test_command=decision.command),
                     cancel,
+                    allow_new_files=not cap_reached,
                 )
+                if code_res.get("blocked"):
+                    sandbox_guard_hits += 1
+                    steps.append({
+                        "step": len(steps) + 1,
+                        "action": "sandbox_code",
+                        "observation": {
+                            "blocked": True,
+                            "reason": code_res.get("reason") or "script_proliferation_guard",
+                            "project": proj,
+                            "attempted_new_files": code_res.get("attempted_new_files") or [],
+                            "error": code_res.get("error") or "防脚本泛滥护栏已拦截新建文件。",
+                        },
+                    })
+                    continue
+                after_scripts = _list_project_script_files(project_dir)
+                for rel in sorted(after_scripts - before_scripts):
+                    sandbox_new_files_created.add(f"{proj}/{rel}")
+                for rel in code_res.get("files") or []:
+                    if rel not in before_scripts:
+                        sandbox_new_files_created.add(f"{proj}/{rel}")
                 steps.append({
                     "step": len(steps) + 1,
                     "action": "sandbox_code",
@@ -4876,6 +5332,15 @@ def _run_muse_solve_loop(
             steps.append({"step": len(steps) + 1, "action": "request_approval", "observation": {"error": "incomplete approval arguments"}})
 
     total_steps_so_far = prior_steps_offset + len([s for s in steps if s.get("step", 0) > 0])
+    _maybe_record_solve_lessons(
+        muse_store,
+        bot_id=bot_id,
+        goal=goal,
+        steps=steps,
+        autonomous_restricted=autonomous_restricted,
+        evolution_mode=evolution_mode,
+        strategy_pivot_mode=strategy_pivot_mode,
+    )
     if (
         not unlimited
         and not autonomous_restricted
