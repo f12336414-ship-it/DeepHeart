@@ -2263,6 +2263,7 @@ def _maybe_ingest_profile_kpi(muse_store: MuseStore, bot_id: str, output: str) -
     obj = _parse_trailing_json_object(output)
     if not obj or obj.get("mode") != "profile" or obj.get("ok") is not True:
         return None
+    channel = str(obj.get("channel") or "x").strip()[:32] or "x"
     metrics = obj.get("metrics") if isinstance(obj.get("metrics"), dict) else {}
     followers = metrics.get("followers")
     following = metrics.get("following")
@@ -2275,7 +2276,11 @@ def _maybe_ingest_profile_kpi(muse_store: MuseStore, bot_id: str, output: str) -
                 followers = _parse_compact_count(s)
             elif following is None and ("following" in low or "正在关注" in s):
                 following = _parse_compact_count(s)
-    tweets = obj.get("recent_tweets") if isinstance(obj.get("recent_tweets"), list) else []
+    tweets = (
+        obj.get("recent_tweets")
+        if isinstance(obj.get("recent_tweets"), list)
+        else (obj.get("recent_articles") if isinstance(obj.get("recent_articles"), list) else [])
+    )
     sample_posts = int(metrics.get("sample_posts") if metrics.get("sample_posts") is not None else len(tweets))
     total_views = int(metrics.get("total_views") if metrics.get("total_views") is not None else sum(int(t.get("views") or 0) for t in tweets if isinstance(t, dict)))
     avg_views = float(metrics.get("avg_views") if metrics.get("avg_views") is not None else (total_views / sample_posts if sample_posts > 0 else 0.0))
@@ -2290,7 +2295,7 @@ def _maybe_ingest_profile_kpi(muse_store: MuseStore, bot_id: str, output: str) -
     )
     return muse_store.record_kpi_snapshot(
         bot_id,
-        "x",
+        channel,
         handle=str(obj.get("handle") or ""),
         followers=int(followers or 0),
         following=int(following or 0),
@@ -4267,6 +4272,28 @@ def _run_autonomous_wake(
                 task_goal_text = (
                     "本地工具测试当前健康或已触发连续自进化熔断，跳过重复 evolve，"
                     "改为围绕盈利与涨粉目标执行一轮高价值调研探索。"
+                )
+
+        if intent == "act" and action_type == "review":
+            recent_non_trivial = [
+                r for r in recent
+                if r.get("action_type") not in {"rest", "health_heal", "health_ok"}
+            ]
+            consecutive_reviews = 0
+            for r in recent_non_trivial:
+                if r.get("action_type") == "review" and r.get("status") == "ok":
+                    consecutive_reviews += 1
+                else:
+                    break
+            if consecutive_reviews >= 2:
+                action_type = "post" if (max_posts == 0 or today_stats["posts"] < max_posts) else "research"
+                task_goal_text = (
+                    f"已连续完成 {consecutive_reviews} 轮复盘，禁止继续重复 review；"
+                    + (
+                        "本轮改为直接产出并发布一篇高质量技术文章（如有待发草稿且今日额度充足，优先发布草稿或撰文发布）。"
+                        if action_type == "post"
+                        else "本轮改为调研新选题并整理待发布素材。"
+                    )
                 )
 
         if intent == "act" and action_type == "post":

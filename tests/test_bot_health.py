@@ -716,5 +716,43 @@ def test_worker_run_once_marks_task_failed_instead_of_crashing_on_unhandled_erro
     assert "AcpTurnTimeout" in str(res.error or "")
 
 
+def test_maybe_ingest_profile_kpi_supports_csdn_channel_and_clears_refresh_flag(tmp_path):
+    import json
+    from deepheart.scheduling.muse_store import MuseStore
+    from deepheart.workflows.muse import _maybe_ingest_profile_kpi
+
+    _seed_bots(tmp_path, ("auto-csdn",))
+    store = MuseStore(tmp_path)
+    before = store.growth_diagnosis("auto-csdn")
+    assert before["needs_kpi_refresh"] is True
+
+    out = json.dumps(
+        {
+            "ok": True,
+            "mode": "profile",
+            "channel": "csdn",
+            "handle": "m0_59392335",
+            "logged_in": True,
+            "metrics": {
+                "followers": 0,
+                "following": 4,
+                "sample_posts": 3,
+                "total_views": 556,
+                "avg_views": 185.3,
+                "total_engagements": 18,
+            },
+            "recent_articles": [{"article_id": "171933365"}],
+        },
+        ensure_ascii=False,
+    )
+    snap = _maybe_ingest_profile_kpi(store, "auto-csdn", out)
+    assert snap is not None
+    assert snap["channel"] == "csdn"
+    assert snap["total_views"] == 556
+    after = store.growth_diagnosis("auto-csdn")
+    assert after["needs_kpi_refresh"] is False
+    assert after["latest_kpi"]["channel"] == "csdn"
+
+
 
 

@@ -130,9 +130,74 @@ function loadContent(args) {
   return raw;
 }
 
+function parseCompactCnNumber(raw) {
+  const s = String(raw || '').replace(/,/g, '').trim();
+  const m = s.match(/(\d+(?:\.\d+)?)\s*([万wW千kK])?/);
+  if (!m) return 0;
+  let val = Number(m[1] || 0);
+  const unit = m[2] || '';
+  if (unit === '万' || unit.toLowerCase() === 'w') val *= 10000;
+  else if (unit === '千' || unit.toLowerCase() === 'k') val *= 1000;
+  return Math.round(val);
+}
+
+function parseProfileStats(statItems, handle, recentArticles) {
+  const items = Array.isArray(statItems) ? statItems.map(s => String(s || '').trim()).filter(Boolean) : [];
+  let totalViews = 0;
+  let samplePosts = 0;
+  let followers = 0;
+  let following = 0;
+  let likes = 0;
+  let comments = 0;
+  let collects = 0;
+
+  for (let i = 0; i < items.length; i++) {
+    const cur = items[i];
+    const prev = i > 0 ? items[i - 1] : '';
+    if (/^总访问量$/.test(cur) && /\d/.test(prev)) totalViews = parseCompactCnNumber(prev);
+    else if (/^原创$/.test(cur) && /\d/.test(prev)) samplePosts = parseCompactCnNumber(prev);
+    else if (/^粉丝$/.test(cur) && /\d/.test(prev)) followers = parseCompactCnNumber(prev);
+    else if (/^关注$/.test(cur) && /\d/.test(prev)) following = parseCompactCnNumber(prev);
+    else if (/点赞/.test(cur)) likes = parseCompactCnNumber(cur);
+    else if (/评论/.test(cur)) comments = parseCompactCnNumber(cur);
+    else if (/收藏/.test(cur)) collects = parseCompactCnNumber(cur);
+  }
+  const articles = Array.isArray(recentArticles) ? recentArticles : [];
+  if (samplePosts === 0 && articles.length > 0) samplePosts = articles.length;
+  const totalEngagements = likes + comments + collects;
+  const avgViews = samplePosts > 0 ? Number((totalViews / samplePosts).toFixed(1)) : 0;
+  return {
+    ok: true,
+    mode: 'profile',
+    channel: 'csdn',
+    handle: String(handle || ''),
+    logged_in: true,
+    metrics: {
+      followers,
+      following,
+      sample_posts: samplePosts,
+      total_views: totalViews,
+      avg_views: avgViews,
+      total_engagements: totalEngagements,
+      likes,
+      comments,
+      collects,
+    },
+    recent_articles: articles,
+  };
+}
+
 function validateDryRun(args) {
-  if (!['check', 'articles', 'draft', 'publish', 'comment'].includes(args.mode)) {
+  const supported = ['check', 'articles', 'drafts', 'profile', 'draft', 'publish', 'publish_draft', 'comment'];
+  if (!supported.includes(args.mode)) {
     return { ok: false, error: `Unsupported mode: ${args.mode}` };
+  }
+  if (args.mode === 'publish_draft') {
+    const aid = extractArticleId(args.articleId || args.url);
+    if (!aid) {
+      return { ok: false, error: 'publish_draft 模式需要提供有效的 --article-id 或含 articleId 的 --url。' };
+    }
+    return { ok: true, dry_run: true, mode: args.mode, article_id: aid };
   }
   if (args.mode === 'draft' || args.mode === 'publish') {
     const title = args.title.trim();
@@ -257,49 +322,114 @@ async function isLoggedIn(ctx, page) {
   return hasToken && !isLoginUrl;
 }
 
+async function extractManageCards(page, limit) {
+  return page.evaluate(maxItems => {
+    const items = [];
+    const seen = new Set();
+    const cards = Array.from(document.querySelectorAll('.article-list-item-mp, .article-list-item, .list-item-mp'));
+    for (const card of cards) {
+      const editAnchors = Array.from(card.querySelectorAll('a[href*="editor.csdn.net/md"]'));
+      const detailsAnchor = card.querySelector('a[href*="/article/details/"]');
+      const editHref = (editAnchors[0] && editAnchors[0].href) || '';
+      const detailsHref = detailsAnchor ? detailsAnchor.href.split('?')[0] : '';
+      const idMatch =
+        detailsHref.match(/\/article\/details\/(\d+)/) || editHref.match(/[?&]articleId=(\d+)/);
+      const aid = idMatch ? idMatch[1] : '';
+      const key = aid || detailsHref || editHref;
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+
+      let title = '';
+      for (const a of editAnchors) {
+        const t = (a.innerText || a.getAttribute('title') || '').trim();
+        if (t && !['编辑', '预览', '删除', '同步多平台', '数据', '推广'].includes(t)) {
+          title = t;
+          break;
+        }
+      }
+      if (!title) {
+        const tEl = card.querySelector('.article-list-item-txt, .list-item-title, .title, h4, h3');
+        title = tEl ? (tEl.innerText || '').trim() : '';
+      }
+      if (!title) {
+        const firstLine = (card.innerText || '')
+          .split('\n')
+          .map(s => s.trim())
+          .find(Boolean);
+        title = firstLine || '';
+      }
+      items.push({
+        article_id: aid,
+        title: title.slice(0, 120),
+        url: detailsHref || (aid ? `https://blog.csdn.net/article/details/${aid}` : ''),
+        edit_url: editHref || (aid ? `https://editor.csdn.net/md/?articleId=${aid}` : ''),
+      });
+      if (items.length >= maxItems) break;
+    }
+    return items;
+  }, limit);
+}
+
 async function fetchRecentArticles(page, limit) {
   await page.goto('https://mp.csdn.net/mp_blog/manage/article', { waitUntil: 'domcontentloaded', timeout: 30000 });
   await delay(3000);
   if (/passport\.csdn\.net\/login/i.test(page.url())) {
     return { logged_in: false, articles: [] };
   }
-  const articles = await page.evaluate(maxItems => {
-    const items = [];
-    const seen = new Set();
-    for (const a of document.querySelectorAll('a[href*="/article/details/"]')) {
-      const href = a.href.split('?')[0];
-      if (seen.has(href)) continue;
-      seen.add(href);
-      const card = a.closest('.article-list-item, .list-item-mp, li, tr') || a.parentElement;
-      let title = '';
-      if (card) {
-        const tEl = card.querySelector('.article-list-item-txt, .list-item-title, .title, h4, h3');
-        title = tEl ? (tEl.innerText || '').trim() : '';
-      }
-      if (!title || title === '浏览' || title === '编辑') {
-        title = (a.getAttribute('title') || a.innerText || '').trim();
-      }
-      const idMatch = href.match(/\/article\/details\/(\d+)/);
-      items.push({
-        article_id: idMatch ? idMatch[1] : '',
-        title: title.slice(0, 120),
-        url: href,
-      });
-      if (items.length >= maxItems) break;
-    }
-    return items;
-  }, limit);
+  const articles = await extractManageCards(page, limit);
   return { logged_in: true, articles };
 }
 
+async function fetchDrafts(page, limit) {
+  await page.goto('https://mp.csdn.net/mp_blog/manage/article', { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await delay(3000);
+  if (/passport\.csdn\.net\/login/i.test(page.url())) {
+    return { logged_in: false, drafts: [] };
+  }
+  const draftTab = page.locator('li.nav-item, .el-tabs__item, a').filter({ hasText: /草稿箱/ }).first();
+  if ((await draftTab.count()) > 0) {
+    await draftTab.click().catch(() => {});
+    await delay(2500);
+  }
+  const drafts = await extractManageCards(page, limit);
+  return { logged_in: true, drafts };
+}
+
+async function runProfile(ctx, page, limit) {
+  const recent = await fetchRecentArticles(page, limit);
+  if (!recent.logged_in) {
+    return { ok: false, mode: 'profile', channel: 'csdn', logged_in: false, error: 'CSDN 会话未登录，请重新弹窗登录。' };
+  }
+  const cookies = await ctx.cookies('https://mp.csdn.net').catch(() => []);
+  const userCookie = cookies.find(c => c.name === 'UserName' && String(c.value || '').trim());
+  const firstUrl = recent.articles[0] ? String(recent.articles[0].url || '') : '';
+  const urlHandleMatch = firstUrl.match(/blog\.csdn\.net\/([^/]+)\/article\/details\//);
+  const handle = (userCookie && String(userCookie.value).trim()) || (urlHandleMatch && urlHandleMatch[1]) || '';
+  if (!handle) {
+    return parseProfileStats([], '', recent.articles);
+  }
+  await page.goto(`https://blog.csdn.net/${encodeURIComponent(handle)}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+  await delay(3000);
+  const statItems = await page.evaluate(() =>
+    Array.from(
+      document.querySelectorAll(
+        '.user-profile-statistics-num, .user-profile-statistics-name, .aside-common-box-achievement li'
+      )
+    ).map(el => (el.innerText || '').trim())
+  );
+  return parseProfileStats(statItems, handle, recent.articles);
+}
+
 async function runPublishOrDraft(ctx, page, args, paths) {
-  const title = args.title.trim();
-  const content = loadContent(args).replace(/\r\n?/g, '\n').trim();
+  const isPublishDraft = args.mode === 'publish_draft';
+  const rawTitle = args.title.trim();
+  const hasExplicitContent = Boolean(args.contentFile || args.content.trim());
+  const rawContent = hasExplicitContent ? loadContent(args).replace(/\r\n?/g, '\n').trim() : '';
   const tags = normalizeTags(args.tags);
-  const hash = contentHash(title, content);
   const editArticleId = extractArticleId(args.articleId || args.url);
 
   if (args.mode === 'publish' && !args.force && !editArticleId) {
+    const hash = contentHash(rawTitle, rawContent);
     const history = loadHistory(paths.historyPath);
     const dup = history.find(h => h.hash === hash && h.mode === 'publish' && h.url);
     if (dup) {
@@ -307,7 +437,7 @@ async function runPublishOrDraft(ctx, page, args, paths) {
         ok: true,
         deduplicated: true,
         mode: 'publish',
-        title,
+        title: rawTitle,
         article_id: dup.article_id || '',
         url: dup.url,
         note: '相同标题与正文已在本地记录中发布过（传入 --force 可强制重发）。',
@@ -346,36 +476,47 @@ async function runPublishOrDraft(ctx, page, args, paths) {
   }
   const titleInput = page.locator('input.article-bar__title--input, input[placeholder*="文章标题"]').first();
   await titleInput.waitFor({ state: 'visible', timeout: 10000 });
-  await titleInput.click();
-  await titleInput.fill(title);
-  await titleInput.evaluate((el, val) => {
-    if (el.value !== val) {
-      el.value = val;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
-    }
-  }, title);
-  await delay(400);
+  let effectiveTitle = rawTitle;
+  if (effectiveTitle) {
+    await titleInput.click();
+    await titleInput.fill(effectiveTitle);
+    await titleInput.evaluate((el, val) => {
+      if (el.value !== val) {
+        el.value = val;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }, effectiveTitle);
+    await delay(400);
+  } else {
+    effectiveTitle = (await titleInput.inputValue().catch(() => '')).trim();
+  }
 
-  // Fill markdown body via ClipboardEvent paste so StackEdit preserves newlines & block structure
+  // Fill markdown body via ClipboardEvent paste unless publishing an existing draft verbatim
   const bodyEl = page.locator('pre.editor__inner.markdown-highlighting[contenteditable="true"]').first();
   await bodyEl.waitFor({ state: 'visible', timeout: 10000 });
-  await bodyEl.click();
-  await page.keyboard.press('Control+A');
-  await page.keyboard.press('Backspace');
-  await delay(250);
-  if (((await bodyEl.textContent().catch(() => '')) || '').trim().length > 0) {
+  let effectiveContent = rawContent;
+  if (hasExplicitContent || !isPublishDraft) {
+    await bodyEl.click();
     await page.keyboard.press('Control+A');
-    await page.keyboard.press('Delete');
-    await delay(200);
+    await page.keyboard.press('Backspace');
+    await delay(250);
+    if (((await bodyEl.textContent().catch(() => '')) || '').trim().length > 0) {
+      await page.keyboard.press('Control+A');
+      await page.keyboard.press('Delete');
+      await delay(200);
+    }
+    await bodyEl.evaluate((el, md) => {
+      el.focus();
+      const dt = new DataTransfer();
+      dt.setData('text/plain', md);
+      el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    }, effectiveContent);
+    await delay(1200);
+  } else {
+    effectiveContent = ((await bodyEl.textContent().catch(() => '')) || '').replace(/\r\n?/g, '\n').trim();
   }
-  await bodyEl.evaluate((el, md) => {
-    el.focus();
-    const dt = new DataTransfer();
-    dt.setData('text/plain', md);
-    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-  }, content);
-  await delay(1200);
+  const hash = contentHash(effectiveTitle, effectiveContent);
 
   const formatStats = await page.evaluate(() => {
     const pre = document.querySelector('pre.editor__inner.markdown-highlighting');
@@ -394,7 +535,7 @@ async function runPublishOrDraft(ctx, page, args, paths) {
       listCount: preview ? preview.querySelectorAll('ul, ol').length : 0,
     };
   });
-  const fmtCheck = checkMarkdownFormatting(content, formatStats);
+  const fmtCheck = checkMarkdownFormatting(effectiveContent, formatStats);
   if (!fmtCheck.ok) {
     return {
       ok: false,
@@ -424,8 +565,8 @@ async function runPublishOrDraft(ctx, page, args, paths) {
         api_response: saveResponsePayload,
       };
     }
-    saveHistoryEntry(paths.historyPath, { mode: 'draft', hash, title, article_id: aid, url: draftUrl });
-    return { ok: true, mode: 'draft', title, article_id: aid, url: draftUrl };
+    saveHistoryEntry(paths.historyPath, { mode: 'draft', hash, title: effectiveTitle, article_id: aid, url: draftUrl });
+    return { ok: true, mode: 'draft', title: effectiveTitle, article_id: aid, url: draftUrl };
   }
 
   // Publish flow: open modal
@@ -552,11 +693,11 @@ async function runPublishOrDraft(ctx, page, args, paths) {
     };
   }
 
-  saveHistoryEntry(paths.historyPath, { mode: 'publish', hash, title, tags, article_id: aid, url: finalUrl });
+  saveHistoryEntry(paths.historyPath, { mode: 'publish', hash, title: effectiveTitle, tags, article_id: aid, url: finalUrl });
   return {
     ok: true,
-    mode: 'publish',
-    title,
+    mode: args.mode,
+    title: effectiveTitle,
     tags,
     article_id: aid,
     url: finalUrl,
@@ -721,7 +862,18 @@ async function main() {
         recent_articles: res.articles,
         ...(res.logged_in ? {} : { error: 'CSDN 会话未登录，请重新弹窗登录。' }),
       };
-    } else if (args.mode === 'draft' || args.mode === 'publish') {
+    } else if (args.mode === 'drafts') {
+      const res = await fetchDrafts(page, args.limit);
+      out = {
+        ok: res.logged_in,
+        mode: 'drafts',
+        logged_in: res.logged_in,
+        drafts: res.drafts,
+        ...(res.logged_in ? {} : { error: 'CSDN 会话未登录，请重新弹窗登录。' }),
+      };
+    } else if (args.mode === 'profile') {
+      out = await runProfile(ctx, page, args.limit);
+    } else if (args.mode === 'draft' || args.mode === 'publish' || args.mode === 'publish_draft') {
       out = await runPublishOrDraft(ctx, page, args, paths);
     } else if (args.mode === 'comment') {
       out = await runComment(ctx, page, args);
@@ -746,6 +898,7 @@ module.exports = {
   extractArticleId,
   detectCaptchaResponse,
   checkMarkdownFormatting,
+  parseProfileStats,
   loadContent,
   contentHash,
   validateDryRun,

@@ -148,3 +148,33 @@ test('loadContent unescapes literal backslash-n for inline CLI payloads', () => 
     '## 标题\n\n保留原有换行'
   );
 });
+
+test('parseProfileStats parses CSDN profile counters and engagement totals cleanly', () => {
+  const res = poster.parseProfileStats(
+    ['556', '总访问量', '3', '原创', '0', '粉丝', '4', '关注', '获得6次点赞', '内容获得1次评论', '获得11次收藏'],
+    'm0_59392335',
+    [{ article_id: '171933365', title: 'LangGraph 实战', url: 'https://blog.csdn.net/m0_59392335/article/details/171933365' }]
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.mode, 'profile');
+  assert.equal(res.channel, 'csdn');
+  assert.equal(res.handle, 'm0_59392335');
+  assert.equal(res.metrics.total_views, 556);
+  assert.equal(res.metrics.sample_posts, 3);
+  assert.equal(res.metrics.followers, 0);
+  assert.equal(res.metrics.following, 4);
+  assert.equal(res.metrics.total_engagements, 18);
+  assert.equal(res.metrics.avg_views, 185.3);
+});
+
+test('validateDryRun validates profile, drafts, and publish_draft modes', () => {
+  assert.equal(poster.validateDryRun(poster.parseArgs(['--mode', 'profile', '--dry-run'])).ok, true);
+  assert.equal(poster.validateDryRun(poster.parseArgs(['--mode', 'drafts', '--dry-run'])).ok, true);
+  const badPubDraft = poster.validateDryRun(poster.parseArgs(['--mode', 'publish_draft', '--dry-run']));
+  assert.equal(badPubDraft.ok, false);
+  const okPubDraft = poster.validateDryRun(
+    poster.parseArgs(['--mode', 'publish_draft', '--article-id', '171934175', '--dry-run'])
+  );
+  assert.equal(okPubDraft.ok, true);
+  assert.equal(okPubDraft.article_id, '171934175');
+});
