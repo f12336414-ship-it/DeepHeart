@@ -3848,6 +3848,99 @@ def test_muse_solve_dynamic_prompt_pruning_and_delta_continuation_and_usage_log(
         assert l_resp.json()["token_usage_24h"]["totals"]["reused_calls"] == 2
 
 
+def test_validate_public_url_allows_teredo_poisoned_fqdn_and_proxy_while_blocking_ssrf(monkeypatch):
+    import socket
+    from deepheart.workflows import muse as muse_mod
+    from deepheart.workflows.muse import _validate_public_url, _web_search
+
+    # Clear proxy vars for direct DNS resolution checks
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy", "NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(k, raising=False)
+
+    # Literal internal / metadata / loopback IPs & local hostnames must always fail
+    for bad in (
+        "http://127.0.0.1:8765/",
+        "http://169.254.169.254/latest",
+        "http://10.0.0.1/",
+        "http://192.168.1.1/",
+        "http://[::1]/",
+        "http://localhost/",
+        "http://redis:6379/",
+        "http://meta.internal/",
+    ):
+        with pytest.raises(ValueError):
+            _validate_public_url(bad)
+
+    # DNS resolving to GFW Teredo IPv6 (2001::80f2:f0fd) or Clash Fake-IP (198.18.0.1) succeeds
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, *a, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("74.86.12.173", 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001::80f2:f0fd", 0, 0, 0)),
+        ] if host == "html.duckduckgo.com" else [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.1", 0)),
+        ],
+    )
+    assert _validate_public_url("https://html.duckduckgo.com/html/?q=test").startswith("https://")
+    assert _validate_public_url("https://api.github.com/").startswith("https://")
+
+    # DNS resolving to real RFC1918 / loopback / metadata SSRF IPs without proxy must still fail
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.8", 0))],
+    )
+    with pytest.raises(ValueError):
+        _validate_public_url("https://evil.example.org/")
+
+    # When HTTPS_PROXY is configured, FQDN resolution relies on proxy egress while literal IPs/localhost stay blocked
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    assert _validate_public_url("https://evil.example.org/").startswith("https://")
+    with pytest.raises(ValueError):
+        _validate_public_url("http://127.0.0.1:7890/")
+    with pytest.raises(ValueError):
+        _validate_public_url("http://localhost:7890/")
+
+    # _web_search falls back cleanly to GitHub/HN if DDG raises ValueError
+    orig_val = muse_mod._validate_public_url
+
+    def fail_ddg_val(u: str) -> str:
+        if "duckduckgo.com" in u:
+            raise ValueError("ddg blocked")
+        return u
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            pass
+
+        def get(self, url: str):
+            class Resp:
+                status_code = 200
+                text = ""
+
+                def json(self):
+                    if "api.github.com" in url:
+                        return {"items": [{"full_name": "org/repo", "stargazers_count": 99, "html_url": "https://github.com/org/repo", "description": "bounty"}]}
+                    return {"hits": []}
+
+            return Resp()
+
+    monkeypatch.setattr(muse_mod, "_validate_public_url", fail_ddg_val)
+    monkeypatch.setattr("httpx.Client", FakeClient)
+    res = _web_search("bounty", limit=3)
+    assert len(res["items"]) == 1
+    assert res["items"][0]["url"] == "https://github.com/org/repo"
+    monkeypatch.setattr(muse_mod, "_validate_public_url", orig_val)
+
+
+
 
 
 

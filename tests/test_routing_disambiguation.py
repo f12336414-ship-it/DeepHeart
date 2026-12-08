@@ -348,3 +348,41 @@ def test_short_followup_after_url_bot_confirm_preserves_url(tmp_path, monkeypatc
     assert "这个帖子" in task.payload["request"]
 
 
+def test_short_affirmative_reply_to_last_bot_question_routes_directly(tmp_path, monkeypatch):
+    channels, store, _binding = _seed_qq_chat(tmp_path)
+
+    # Prior turns include analyst earlier, then dafeiyu ending with a yes/no question
+    k_a = store.receive("qq-app", "owner", "hist-a", "@analyst 状态", channel="qq")
+    store.pin(k_a, {"entry_bot": "analyst", "bot": "analyst", "ref": None})
+    store.submitted(k_a)
+    store.reply(k_a, "一切正常。", "analyst")
+    _accept_reply(tmp_path, k_a, accepted_at=time.time() - 60.0)
+
+    k_d = store.receive("qq-app", "owner", "hist-d", "你为什么只看github", channel="qq")
+    store.pin(k_d, {"entry_bot": "analyst", "bot": "dafeiyu", "ref": None})
+    store.submitted(k_d)
+    store.reply(k_d, "蟹老板你想让我去别的平台（比如别的赏金网站）也看看吗？", "dafeiyu")
+    _accept_reply(tmp_path, k_d, accepted_at=time.time() - 15.0)
+
+    monkeypatch.setattr(
+        ControllerModels,
+        "structured",
+        lambda self, schema, system, prompt, stopping, adapter, *, stage, long_form=False, **kwargs: schema.model_validate(
+            {
+                "bot": "dafeiyu",
+                "action": "dispatch",
+                "tool": "",
+                "arguments": {},
+                "reply": "",
+            }
+        ),
+    )
+
+    k_yes = store.receive("qq-app", "owner", "yes-1", "是的", channel="qq")
+    message_routing.dispatch(tmp_path, store, channels, k_yes, Event())
+    task = channels.status(k_yes)
+    assert task.payload["bot_id"] == "dafeiyu"
+    assert task.payload["request"] == "是的"
+
+
+

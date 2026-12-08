@@ -415,12 +415,67 @@ class _DuckDuckGoParser(HTMLParser):
         return href
 
 
+_SSRF_BLOCKED_V4 = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("100.64.0.0/10"),
+)
+_SSRF_BLOCKED_V6 = (ipaddress.IPv6Network("fc00::/7"),)
+_NON_SSRF_POISON_OR_TUN_V4 = ipaddress.IPv4Network("198.18.0.0/15")
+_NON_SSRF_TEREDO_V6 = ipaddress.IPv6Network("2001::/32")
+
+
+def _is_local_or_lan_ssrf_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if a DNS-resolved IP targets loopback, link-local, metadata, or RFC1918/ULA LAN."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv4Address) and addr in _NON_SSRF_POISON_OR_TUN_V4:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr in _NON_SSRF_TEREDO_V6:
+        return False
+    if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+        return True
+    if isinstance(addr, ipaddress.IPv4Address):
+        return any(addr in net for net in _SSRF_BLOCKED_V4)
+    return any(addr in net for net in _SSRF_BLOCKED_V6)
+
+
+def _proxy_handles_host(host: str) -> bool:
+    proxy_url = (
+        os.environ.get("HTTPS_PROXY")
+        or os.environ.get("https_proxy")
+        or os.environ.get("HTTP_PROXY")
+        or os.environ.get("http_proxy")
+        or os.environ.get("ALL_PROXY")
+        or os.environ.get("all_proxy")
+        or ""
+    ).strip()
+    if not proxy_url:
+        return False
+    no_proxy = (os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "").strip()
+    if not no_proxy:
+        return True
+    host_l = host.lower().strip(".")
+    for raw_entry in no_proxy.split(","):
+        entry = raw_entry.strip().lower().lstrip(".")
+        if not entry:
+            continue
+        if entry == "*" or host_l == entry or host_l.endswith("." + entry):
+            return False
+    return True
+
+
 def _validate_public_url(url: str) -> str:
     parsed = urlparse(url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError("仅允许公开 HTTP/HTTPS 地址。")
     host = parsed.hostname.strip("[]")
-    if host.lower() in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+    host_l = host.lower().rstrip(".")
+    if (
+        host_l in {"localhost", "localhost.localdomain", "metadata.google.internal"}
+        or host_l.endswith((".local", ".internal", ".localhost", ".home.arpa"))
+    ):
         raise ValueError("禁止访问本地或内网地址。")
     try:
         literal = ipaddress.ip_address(host)
@@ -437,6 +492,10 @@ def _validate_public_url(url: str) -> str:
         ):
             raise ValueError("禁止访问内网或保留 IP 地址。")
         return url.strip()
+    if "." not in host_l:
+        raise ValueError("禁止访问单标签内部主机名。")
+    if _proxy_handles_host(host_l):
+        return url.strip()
     try:
         infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
     except OSError:
@@ -444,14 +503,7 @@ def _validate_public_url(url: str) -> str:
     for info in infos:
         ip_str = info[4][0].split("%", 1)[0]
         addr = ipaddress.ip_address(ip_str)
-        if (
-            addr.is_private
-            or addr.is_loopback
-            or addr.is_link_local
-            or addr.is_reserved
-            or addr.is_multicast
-            or addr.is_unspecified
-        ):
+        if _is_local_or_lan_ssrf_ip(addr):
             raise ValueError("禁止访问解析到内网或保留 IP 的域名。")
     return url.strip()
 
@@ -910,8 +962,8 @@ def _web_search(query: str, limit: int = 5) -> dict[str, Any]:
         seen_urls.add(safe_url)
         items.append({"title": " ".join(title.split())[:180], "url": safe_url, "snippet": " ".join(snippet.split())[:240]})
 
-    ddg_url = _validate_public_url(f"https://html.duckduckgo.com/html/?q={quote_plus(query)}")
     try:
+        ddg_url = _validate_public_url(f"https://html.duckduckgo.com/html/?q={quote_plus(query)}")
         with httpx.Client(timeout=8.0, follow_redirects=True, headers=headers) as client:
             resp = client.get(ddg_url)
             if resp.status_code == 200:
@@ -921,7 +973,7 @@ def _web_search(query: str, limit: int = 5) -> dict[str, Any]:
                     _append_item(row.get("title", ""), row.get("url", ""), row.get("snippet", ""))
             else:
                 errors.append(f"DuckDuckGo HTTP {resp.status_code}")
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, ValueError) as exc:
         errors.append(f"网页检索连接失败: {type(exc).__name__}")
 
     if len(items) < limit:
@@ -932,10 +984,10 @@ def _web_search(query: str, limit: int = 5) -> dict[str, Any]:
         for gh_q in gh_queries:
             if len(items) >= limit:
                 break
-            gh_url = _validate_public_url(
-                f"https://api.github.com/search/repositories?q={quote_plus(gh_q)}&sort=stars&per_page={limit}"
-            )
             try:
+                gh_url = _validate_public_url(
+                    f"https://api.github.com/search/repositories?q={quote_plus(gh_q)}&sort=stars&per_page={limit}"
+                )
                 with httpx.Client(timeout=8.0, follow_redirects=True, headers={**headers, "Accept": "application/vnd.github+json"}) as client:
                     gh_resp = client.get(gh_url)
                     if gh_resp.status_code == 200:
@@ -954,10 +1006,10 @@ def _web_search(query: str, limit: int = 5) -> dict[str, Any]:
                 errors.append(f"GitHub 检索失败: {type(exc).__name__}")
 
     if len(items) < limit:
-        hn_url = _validate_public_url(
-            f"https://hn.algolia.com/api/v1/search?query={quote_plus(query)}&hitsPerPage={limit}"
-        )
         try:
+            hn_url = _validate_public_url(
+                f"https://hn.algolia.com/api/v1/search?query={quote_plus(query)}&hitsPerPage={limit}"
+            )
             with httpx.Client(timeout=8.0, follow_redirects=True, headers=headers) as client:
                 hn_resp = client.get(hn_url)
                 if hn_resp.status_code == 200:
@@ -976,10 +1028,10 @@ def _web_search(query: str, limit: int = 5) -> dict[str, Any]:
 
     if len(items) < limit and (_ARXIV_QUERY_RE.search(query) or not items):
         arxiv_q = _compact_search_keywords(query, max_terms=5)
-        arxiv_url = _validate_public_url(
-            f"https://export.arxiv.org/api/query?search_query=all:{quote_plus(arxiv_q)}&start=0&max_results={limit}"
-        )
         try:
+            arxiv_url = _validate_public_url(
+                f"https://export.arxiv.org/api/query?search_query=all:{quote_plus(arxiv_q)}&start=0&max_results={limit}"
+            )
             with httpx.Client(timeout=8.0, follow_redirects=True, headers=headers) as client:
                 ax_resp = client.get(arxiv_url)
                 if ax_resp.status_code == 200:

@@ -222,6 +222,29 @@ def _build_bot_confirm(
     }
 
 
+_DIRECT_REPLY_RE = re.compile(
+    r"^(?:是的|是|对|对的|好|好的|行|可以|嗯|要|去吧|看看|去看看|不用|不要|算了|不是|yes|yeah|ok|sure|no)[。！!~～吧啊呀]*$",
+    re.IGNORECASE,
+)
+
+
+def _is_direct_reply_to_last_question(
+    request: str,
+    dialogue_turns: list[dict[str, Any]],
+    target_bot: str,
+    paused_bots: set[str],
+) -> bool:
+    clean_req = str(request or "").strip()
+    if not clean_req or len(clean_req) > 20 or not _DIRECT_REPLY_RE.fullmatch(clean_req):
+        return False
+    if not dialogue_turns or dialogue_turns[-1].get("bot") != target_bot:
+        return False
+    if paused_bots - {target_bot}:
+        return False
+    last_assistant = str(dialogue_turns[-1].get("assistant") or "").strip()
+    return last_assistant.endswith(("?", "？"))
+
+
 def _match_clarify_candidates(question: str, cards: list[dict[str, Any]]) -> list[dict[str, str]]:
     q_lower = question.lower()
     hits: list[tuple[int, dict[str, str]]] = []
@@ -585,6 +608,7 @@ def choose(root, channels, message, history, stopping):
             and handoff_bot
             and handoff_bot != acting
             and not outcome.get("question")
+            and not _is_direct_reply_to_last_question(request, dialogue_turns, handoff_bot, paused_bots)
             and (
                 not dialogue_turns
                 or len(competing_active_bots) >= 2
@@ -610,6 +634,7 @@ def choose(root, channels, message, history, stopping):
     if (
         ambiguous_multi_bot
         and decision.bot == acting
+        and not _is_direct_reply_to_last_question(request, dialogue_turns, acting, paused_bots)
         and (
             len(competing_active_bots) >= 2
             or call["tool"] in {"muse.solve", "muse.plan", "capability.discover"}
